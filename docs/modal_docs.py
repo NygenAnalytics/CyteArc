@@ -109,6 +109,9 @@ def add_execution_timings(notebook) -> None:
     retries=0,
     single_use_containers=True,
     include_source=False,
+    # Preemption kills the page's kernel, which nbclient reports only as a
+    # dead kernel; a page runs once, without preemption.
+    nonpreemptible=True,
 )
 def execute_page(source: str) -> str:
     import nbformat
