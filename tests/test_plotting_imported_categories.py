@@ -74,7 +74,7 @@ def imported(tmp_path_factory) -> SimpleNamespace:
                 nthreads=1,
             ).dump()
         finally:
-            reader.h5.close()
+            reader.close()
     store = cytearc.DataStore(
         str(folder / "cells.zarr"), min_features_per_cell=0, zarr_mode="r+"
     )

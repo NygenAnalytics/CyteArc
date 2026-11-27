@@ -2725,7 +2725,7 @@ def test_every_pancreas_lineage_shares_the_progenitor_trunk(
     try:
         H5adToZarr(reader, zarr_loc=str(tmp_path / "pancreas.zarr")).dump()
     finally:
-        reader.h5.close()
+        reader.close()
     ds = DataStore(str(tmp_path / "pancreas.zarr"), default_assay="RNA", nthreads=2)
     run = ds.pipeline.rna(
         filtering=False,

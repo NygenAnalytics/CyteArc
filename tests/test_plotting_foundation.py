@@ -162,7 +162,7 @@ def _imported_plot_store(
             shuffle_cells=False,
         ).dump()
     finally:
-        reader.h5.close()
+        reader.close()
     store = DataStore(
         str(Path(directory) / "plot_inputs.zarr"),
         default_assay="RNA",

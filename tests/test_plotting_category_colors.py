@@ -648,7 +648,7 @@ def test_a_merged_column_draws_the_categories_of_every_store(tmp_path):
     try:
         H5adToZarr(reader, zarr_loc=str(tmp_path / "first.zarr"), nthreads=1).dump()
     finally:
-        reader.h5.close()
+        reader.close()
     write_count_store(
         str(tmp_path / "second.zarr"),
         {"RNA": counts},

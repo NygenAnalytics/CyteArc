@@ -510,7 +510,7 @@ def test_inspect_h5ad_resolves_fixture_and_builds_reader(bastidas_ponce_data):
         assert reader.nCells == inspection.nCells
         assert reader.nFeatures == inspection.nFeatures
     finally:
-        reader.h5.close()
+        reader.close()
 
 
 def test_inspect_h5ad_prefers_dimension_matched_raw_counts(tmp_path):
@@ -599,7 +599,7 @@ def test_inspect_h5ad_prefers_dimension_matched_raw_counts(tmp_path):
             ["A", "B"],
         )
     finally:
-        reader.h5.close()
+        reader.close()
 
 
 def test_inspect_h5ad_ignores_ensembl_biotype_feature_type(tmp_path):
@@ -896,7 +896,7 @@ def test_h5ad_reader_preserves_sparse_batches(tmp_path, values, batch_size):
             values,
         )
     finally:
-        reader.h5.close()
+        reader.close()
 
 
 def test_h5ad_reader_opens_matrix_datasets_once_per_stream(tmp_path, monkeypatch):
@@ -931,7 +931,7 @@ def test_h5ad_reader_opens_matrix_datasets_once_per_stream(tmp_path, monkeypatch
         # reopened for each batch.
         assert stream_opens(1) == stream_opens(len(values))
     finally:
-        reader.h5.close()
+        reader.close()
 
 
 def test_h5ad_reader_converts_csc_sparse_encoding(tmp_path):
@@ -978,7 +978,7 @@ def test_h5ad_reader_converts_csc_sparse_encoding(tmp_path):
         writer = H5adToZarr(reader, zarr_loc=str(zarr_path), shuffle_cells=False)
         writer.dump(batch_size=2)
     finally:
-        reader.h5.close()
+        reader.close()
 
     root = zarr.open_group(str(zarr_path), mode="r")
     np.testing.assert_array_equal(root["RNA/counts"][:], values)
@@ -1014,7 +1014,7 @@ def test_h5ad_to_zarr_preserves_exact_sparse_batch(
         writer = H5adToZarr(reader, zarr_loc=str(zarr_path), shuffle_cells=False)
         writer.dump(batch_size=batch_size)
     finally:
-        reader.h5.close()
+        reader.close()
 
     root = zarr.open_group(str(zarr_path), mode="r")
     np.testing.assert_array_equal(root["RNA/counts"][:], values)
@@ -1221,7 +1221,7 @@ def test_h5ad_reader_dense_matrix_and_group_metadata(tmp_path):
         np.testing.assert_array_equal(chunks[1], [[3, 4]])
     finally:
         logger.remove(sink)
-        reader.h5.close()
+        reader.close()
 
     selected = H5adReader(
         str(file_name),
@@ -1237,7 +1237,7 @@ def test_h5ad_reader_dense_matrix_and_group_metadata(tmp_path):
             [b"resting", b"cycling"],
         )
     finally:
-        selected.h5.close()
+        selected.close()
 
 
 def test_h5ad_reader_streams_compound_obs_cluster_fields(tmp_path):
@@ -1298,7 +1298,7 @@ def test_h5ad_reader_streams_compound_obs_cluster_fields(tmp_path):
         # per cell.
         assert set(dict(reader.get_cell_columns())) == {"batch"}
     finally:
-        reader.h5.close()
+        reader.close()
 
     with pytest.raises(
         TypeError,
@@ -1351,7 +1351,7 @@ def test_h5ad_reader_sizes_axes_from_nullable_columns(tmp_path):
         np.testing.assert_array_equal(cell_columns["nGenes"], [4, 5, 6])
         assert "weight" not in dict(reader.get_feat_columns())
     finally:
-        reader.h5.close()
+        reader.close()
 
 
 def test_h5ad_reader_falls_back_without_metadata_groups(tmp_path):
@@ -1384,7 +1384,7 @@ def test_h5ad_reader_falls_back_without_metadata_groups(tmp_path):
         assert len(chunks) == 1
         np.testing.assert_array_equal(chunks[0].toarray(), [[5, 0], [0, 8]])
     finally:
-        reader.h5.close()
+        reader.close()
 
 
 @pytest.mark.parametrize("include_metadata", [True, False])
@@ -1488,7 +1488,7 @@ def test_h5ad_reader_range_guards(tmp_path) -> None:
         with pytest.raises(ValueError, match="outside the matrix"):
             list(sparse_reader.consume_group(2, row_start=4, row_end=9))
     finally:
-        sparse_reader.h5.close()
+        sparse_reader.close()
 
 
 def _texts(values) -> list[str]:

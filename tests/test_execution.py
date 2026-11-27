@@ -529,7 +529,7 @@ def test_h5ad_import_records_execution_report(tmp_path) -> None:  # type: ignore
         with execution_report_scope() as reports:
             writer.dump()
     finally:
-        reader.h5.close()
+        reader.close()
     # The band import and the countsT transpose each honor the one writer.
     assert [report.unitKind for report in reports] == [
         "countsImportBand",

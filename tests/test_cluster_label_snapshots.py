@@ -86,7 +86,7 @@ def imported_store(
             reader, zarr_loc=str(store), nthreads=1, shuffle_cells=False
         ).dump()
     finally:
-        reader.h5.close()
+        reader.close()
     # One writable open prepares the store for read-only and mounted opens.
     _open(store)
     return store, result.clusterArtifacts, result.cellSelection
