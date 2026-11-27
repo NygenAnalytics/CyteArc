@@ -27,6 +27,9 @@ image = (
             "CYTEARC_WORKERS": "4",
             "CYTEARC_MEM_BUDGET": "6G",
             "MPLBACKEND": "module://matplotlib_inline.backend_inline",
+            # A kernel that crashes prints its Python stack to the logs, where
+            # nbclient reports only that it died.
+            "PYTHONFAULTHANDLER": "1",
             "PYTHONPATH": "/root",
         }
     )
