@@ -48,6 +48,33 @@ PBMC_FILTERS = {
     "highs": [15000, 4000, 15],
     "lows": [1000, 500, 0],
 }
+# The marker genes of each PBMC lineage, as the PBMC analysis tutorial plots
+# them: two or three genes each, so that no name rests on a single gene.
+PBMC_MARKER_PANEL = {
+    "Monocyte": ["LST1", "S100A8", "FCGR3A"],
+    "B cell": ["MS4A1", "CD79A"],
+    "T cell": ["CD3D", "IL7R"],
+    "NK cell": ["NKG7", "GNLY"],
+    "pDC-like": ["GZMB", "JCHAIN"],
+    "Platelet": ["PPBP", "PF4"],
+}
+# The cell type that the tutorials give the clusters of each lineage. A
+# monocyte cluster is named by the marker that is higher there, S100A8 for
+# classical CD14 monocytes or FCGR3A (CD16) for nonclassical ones.
+PBMC_CELL_TYPES = {
+    "B cell": "B cells",
+    "T cell": "T cells",
+    "NK cell": "NK cells",
+    "pDC-like": "pDC-like cells",
+    "Platelet": "platelets",
+}
+# A cluster whose best lineage leads the next by less than this many standard
+# deviations is called mixed, and one in which more than this share of the
+# cells are predicted doublets is called doublets.
+PBMC_MIXED_LEAD = 0.5
+PBMC_DOUBLET_SHARE = 0.5
+PBMC_CELL_TYPE_COLUMN = "cell_type"
+PBMC_UNANALYZED_CELL_TYPE = "Not analyzed"
 
 KANG_CONTROL_DATASET = "kang_15K_pbmc_rnaseq"
 KANG_STIMULATED_DATASET = "kang_14K_ifnb-pbmc_rnaseq"
@@ -412,6 +439,89 @@ def _derive_labeled_kang_store(
     )
 
 
+def _pbmc_cell_type_by_cluster(aggregate: Any, doublet_share: Any) -> Any:
+    """Name each cluster of a standardized PBMC marker dot plot by its cell type.
+
+    ``aggregate`` is the dot plot's ``tables["aggregate"]`` of
+    ``PBMC_MARKER_PANEL`` with ``standardize="feature"``: one row per gene and
+    cluster, whose ``zscore`` is the gene's cluster mean standardized across
+    the clusters. A lineage scores the mean z-score of its genes in a cluster,
+    and the cluster takes the lineage with the highest score. ``doublet_share``
+    is the share of each cluster's cells that are predicted doublets.
+
+    Returns the cell type of each cluster, indexed as the dot plot's groups.
+    """
+    zscores = aggregate.set_index(["group", "feature"])["zscore"]
+    scores = (
+        aggregate.groupby(["group", "feature_group"], observed=True)["zscore"]
+        .mean()
+        .unstack()
+    )
+    if set(scores.columns) != set(PBMC_MARKER_PANEL) or scores.isna().any().any():
+        raise ValueError(
+            "Every lineage of the PBMC marker panel needs a z-score in every "
+            f"cluster; found lineages {sorted(scores.columns)} and missing "
+            f"scores in clusters {scores.index[scores.isna().any(axis=1)].tolist()}"
+        )
+    ranked = np.sort(scores.to_numpy(), axis=1)
+    lead = ranked[:, -1] - ranked[:, -2]
+    lineage = scores.idxmax(axis="columns")
+    names = lineage.map(PBMC_CELL_TYPES)
+    for cluster in lineage.index[lineage == "Monocyte"]:
+        classical = zscores[(cluster, "S100A8")] > zscores[(cluster, "FCGR3A")]
+        names[cluster] = "CD14 monocytes" if classical else "CD16 monocytes"
+    names[lead < PBMC_MIXED_LEAD] = "mixed"
+    share = doublet_share.reindex(names.index)
+    if share.isna().any():
+        raise ValueError(
+            "Every cluster needs a share of predicted doublets; clusters "
+            f"{share.index[share.isna()].tolist()} have none"
+        )
+    names[share > PBMC_DOUBLET_SHARE] = "doublets"
+    return names.rename(PBMC_CELL_TYPE_COLUMN)
+
+
+def _name_pbmc_cell_types(store: Any, run: Any) -> None:
+    """Save each cell's PBMC cell type as the column that the PBMC tutorials read.
+
+    The cells outside the run's analysis are named "Not analyzed".
+    """
+    import pandas as pd
+
+    clusters = run["clusters"]
+    dotplot = store.plots.dotplot(
+        features=PBMC_MARKER_PANEL,
+        groups=clusters,
+        standardize="feature",
+        show=False,
+    )
+    dotplot.close()
+    cluster_labels = store.artifacts.load_values(clusters).to_pandas()
+    predicted_doublets = store.artifacts.load_values(
+        run["doublets"], value="predicted_doublets"
+    ).to_pandas()
+    doublet_share = predicted_doublets.groupby(cluster_labels).mean()
+    cell_type_by_cluster = _pbmc_cell_type_by_cluster(
+        dotplot.tables["aggregate"], doublet_share
+    )
+    cell_types = cluster_labels.map(cell_type_by_cluster)
+    store.cells.insert(
+        PBMC_CELL_TYPE_COLUMN,
+        cell_types.reindex(
+            store.cells.fetch_all("ids"), fill_value=PBMC_UNANALYZED_CELL_TYPE
+        ),
+        overwrite=True,
+    )
+    naming = pd.DataFrame(
+        {
+            "cells": cluster_labels.value_counts(),
+            "doublet share": doublet_share.round(2),
+            PBMC_CELL_TYPE_COLUMN: cell_type_by_cluster,
+        }
+    ).rename_axis("cluster")
+    print(f"Named the clusters of run {run.label!r}:\n{naming.to_string()}")
+
+
 def _analyze_pbmc(store: Any) -> None:
     run = store.pipeline.rna(
         label=RNA_RUN_LABEL,
@@ -439,6 +549,7 @@ def _analyze_pbmc(store: Any) -> None:
         },
         set_selection=True,
     )
+    _name_pbmc_cell_types(store, run)
 
 
 def _analyze_pancreas(store: Any) -> None:
@@ -914,7 +1025,8 @@ RECIPES: dict[str, DatasetRecipe] = {
         analyze=_analyze_pbmc,
         summary=(
             "Manual QC filter, 500 HVGs, PCA 15, k=11 graph, UMAP, "
-            "Leiden 0.5, Paris, doublet scores, markers"
+            "Leiden 0.5, Paris, doublet scores, markers, and each cluster's "
+            "cell type from a marker panel in the cell_type column"
         ),
     ),
     "bastidas-ponce_4K_pancreas-d15_rnaseq": RawDatasetRecipe(

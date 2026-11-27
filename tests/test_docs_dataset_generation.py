@@ -338,6 +338,151 @@ def test_teaseq_analysis_integrates_three_modality_runs(monkeypatch):
     assert not any(selection for _label, _columns, selection in copied)
 
 
+def _pbmc_aggregate(zscores: dict[int, dict[str, float]]) -> pd.DataFrame:
+    """A standardized PBMC dot plot's aggregate table, one row per gene and cluster.
+
+    Each cluster lists the z-scores of some panel genes; the others score 0.
+    """
+    return pd.DataFrame(
+        [
+            {
+                "group": cluster,
+                "feature": gene,
+                "feature_group": lineage,
+                "zscore": genes.get(gene, 0.0),
+            }
+            for cluster, genes in zscores.items()
+            for lineage, panel_genes in generator.PBMC_MARKER_PANEL.items()
+            for gene in panel_genes
+        ]
+    )
+
+
+def test_pbmc_clusters_take_the_lineage_with_the_highest_mean_zscore():
+    aggregate = _pbmc_aggregate(
+        {
+            # NKG7 is the highest gene, but the T-cell genes have the higher mean.
+            1: {"CD3D": 2.0, "IL7R": 1.0, "NKG7": 3.0, "GNLY": -2.0},
+            2: {"S100A8": 3.0, "LST1": 1.0},
+            3: {"FCGR3A": 3.0, "LST1": 2.0, "S100A8": 0.5, "NKG7": 1.0},
+            4: {"PPBP": 2.0, "PF4": 1.0},
+            # The B-cell mean of 1.0 leads the pDC-like mean of 0.6 by 0.4.
+            5: {"MS4A1": 1.0, "CD79A": 1.0, "GZMB": 1.0, "JCHAIN": 0.2},
+            6: {"GZMB": 2.0, "JCHAIN": 2.0},
+            7: {"NKG7": 2.0, "GNLY": 2.0},
+            # A lead of exactly half a standard deviation names the lineage.
+            8: {"MS4A1": 2.0, "CD79A": 2.0, "CD3D": 1.5, "IL7R": 1.5},
+            9: {"GZMB": 2.0, "JCHAIN": 1.0},
+        }
+    )
+    # Half of cluster 7's cells are doublets, which is not most of them.
+    doublet_share = pd.Series(
+        {1: 0.0, 2: 0.1, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.8, 7: 0.5, 8: 0.0, 9: 0.0}
+    )
+
+    names = generator._pbmc_cell_type_by_cluster(aggregate, doublet_share)
+
+    assert names.name == "cell_type"
+    assert names.to_dict() == {
+        1: "T cells",
+        2: "CD14 monocytes",
+        3: "CD16 monocytes",
+        4: "platelets",
+        5: "mixed",
+        6: "doublets",
+        7: "NK cells",
+        8: "B cells",
+        9: "pDC-like cells",
+    }
+
+
+def test_pbmc_cluster_names_need_every_lineage_and_doublet_share():
+    aggregate = _pbmc_aggregate({1: {"CD3D": 2.0}, 2: {"PPBP": 2.0}})
+    shares = pd.Series({1: 0.0, 2: 0.0})
+
+    without_platelets = aggregate[aggregate["feature_group"] != "Platelet"]
+    with pytest.raises(ValueError, match="Every lineage of the PBMC marker panel"):
+        generator._pbmc_cell_type_by_cluster(without_platelets, shares)
+    unscored = aggregate.assign(
+        zscore=aggregate["zscore"].where(aggregate["group"] != 2)
+    )
+    with pytest.raises(ValueError, match=r"missing scores in clusters \[2\]"):
+        generator._pbmc_cell_type_by_cluster(unscored, shares)
+    with pytest.raises(ValueError, match=r"clusters \[2\] have none"):
+        generator._pbmc_cell_type_by_cluster(aggregate, shares.drop(2))
+
+
+def test_pbmc_cell_types_name_every_cell_of_the_store():
+    class Values:
+        def __init__(self, series: pd.Series) -> None:
+            self.series = series
+
+        def to_pandas(self) -> pd.Series:
+            return self.series
+
+    class Store:
+        def __init__(self) -> None:
+            self.dotplots: list[dict[str, object]] = []
+            self.closed = 0
+            self.inserted: dict[str, pd.Series] = {}
+            self.cells = SimpleNamespace(
+                fetch_all=lambda name: np.asarray(["c0", "c1", "c2", "c3", "c4"]),
+                insert=self._insert,
+            )
+            self.plots = SimpleNamespace(dotplot=self._dotplot)
+            self.artifacts = SimpleNamespace(load_values=self._load_values)
+
+        def _dotplot(self, **options: object) -> object:
+            self.dotplots.append(options)
+            aggregate = _pbmc_aggregate({1: {"CD3D": 2.0}, 2: {"PPBP": 2.0}})
+
+            def close() -> None:
+                self.closed += 1
+
+            return SimpleNamespace(tables={"aggregate": aggregate}, close=close)
+
+        def _load_values(self, ref: str, value: str | None = None) -> Values:
+            # Cell c2 is outside the analysis. Two of cluster 2's three cells
+            # are predicted doublets.
+            if ref == "clusters-ref":
+                return Values(pd.Series([1, 2, 2, 2], index=["c0", "c1", "c3", "c4"]))
+            assert (ref, value) == ("doublets-ref", "predicted_doublets")
+            return Values(
+                pd.Series([False, True, True, False], index=["c0", "c1", "c3", "c4"])
+            )
+
+        def _insert(self, name: str, values: pd.Series, *, overwrite: bool) -> None:
+            assert overwrite is True
+            self.inserted[name] = values
+
+    class Run:
+        label = "rna"
+
+        def __getitem__(self, output: str) -> str:
+            return {"clusters": "clusters-ref", "doublets": "doublets-ref"}[output]
+
+    store = Store()
+
+    generator._name_pbmc_cell_types(store, Run())
+
+    assert store.dotplots == [
+        {
+            "features": generator.PBMC_MARKER_PANEL,
+            "groups": "clusters-ref",
+            "standardize": "feature",
+            "show": False,
+        }
+    ]
+    assert store.closed == 1
+    assert store.inserted["cell_type"].to_dict() == {
+        "c0": "T cells",
+        "c1": "doublets",
+        "c2": "Not analyzed",
+        "c3": "doublets",
+        "c4": "doublets",
+    }
+
+
 def _distinct_counts(n_cells: int, n_features: int) -> np.ndarray:
     """Give each cell one count of its own, so a cell out of place shows."""
     values = np.zeros((n_cells, n_features), dtype=np.int32)
