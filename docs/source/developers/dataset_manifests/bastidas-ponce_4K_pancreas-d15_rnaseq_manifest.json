@@ -1,149 +1,149 @@
 {
-  "archiveBytes": 58807413,
-  "archiveSha256": "e686c59df11094aa3d3adf549d054ca6cbe0397481293289bd98fcdcd78e9a68",
+  "archiveBytes": 58787155,
+  "archiveSha256": "889f47c74d73f427f98b1feed8647cd531582f935d74edb054ee0466daf0ad6a",
   "artifacts": [
     {
-      "artifactId": "18f37d35b4408ed0962ca177a967bb272464735925971f0ee3a468efc02bb46d",
-      "assay": null,
-      "kind": "cell_selection",
-      "operation": "snapshot_pipeline_input_selection",
-      "path": "artifacts/cell_selection/18f37d35b4408ed0962ca177a967bb272464735925971f0ee3a468efc02bb46d",
-      "scope": "datastore"
-    },
-    {
-      "artifactId": "45553dbb89eb4941242458752f30a0d84ee5e278434e78771e2e94a89b0e8698",
+      "artifactId": "11db1ee96d426ce32572927d1a756d96bcf94f56a82ff880ccb1f9bd0721aafb",
       "assay": null,
       "kind": "cell_selection",
       "operation": "import_cell_selection",
-      "path": "artifacts/cell_selection/45553dbb89eb4941242458752f30a0d84ee5e278434e78771e2e94a89b0e8698",
+      "path": "artifacts/cell_selection/11db1ee96d426ce32572927d1a756d96bcf94f56a82ff880ccb1f9bd0721aafb",
       "scope": "datastore"
     },
     {
-      "artifactId": "5342828804e071e72daf8de356714946459d400efa9eb1d39eb7405f84dd43e4",
+      "artifactId": "6b911750459ab3813abe260f99cd0d129c1c094e813b52dfbc25974afe04ae8e",
+      "assay": null,
+      "kind": "cell_selection",
+      "operation": "snapshot_pipeline_input_selection",
+      "path": "artifacts/cell_selection/6b911750459ab3813abe260f99cd0d129c1c094e813b52dfbc25974afe04ae8e",
+      "scope": "datastore"
+    },
+    {
+      "artifactId": "5e0bb7063b82d97a4ae5d1de479a75db08ef9d36f0d1eee6ef0aff1332c5b1ba",
       "assay": null,
       "kind": "metadata_snapshot",
       "operation": "snapshot_run_metadata",
-      "path": "artifacts/metadata_snapshot/5342828804e071e72daf8de356714946459d400efa9eb1d39eb7405f84dd43e4",
+      "path": "artifacts/metadata_snapshot/5e0bb7063b82d97a4ae5d1de479a75db08ef9d36f0d1eee6ef0aff1332c5b1ba",
       "scope": "datastore"
     },
     {
-      "artifactId": "47929e78658f7e44d9210316c4003a85989c2a422f2c81c3f642b48d0ffc59f6",
+      "artifactId": "836842bd4cb25255d1d1a47453b7c3435bd9b47d33394bdddd300ef26e430161",
       "assay": "RNA",
       "kind": "ann_index",
       "operation": "build_ann_index",
-      "path": "RNA/artifacts/ann_index/47929e78658f7e44d9210316c4003a85989c2a422f2c81c3f642b48d0ffc59f6",
+      "path": "RNA/artifacts/ann_index/836842bd4cb25255d1d1a47453b7c3435bd9b47d33394bdddd300ef26e430161",
       "scope": "assay"
     },
     {
-      "artifactId": "5c4795dd9ccb1d932e7aad27fadeee842cb701b13d3ea2dcb129a459d879ee0a",
+      "artifactId": "549a6c3c4b418b9a7b6143456adcfecdca3d9cf23bebc18f10fc7ecf6aaf6ea3",
       "assay": "RNA",
       "kind": "cluster_labels",
       "operation": "run_leiden_clustering",
-      "path": "RNA/artifacts/cluster_labels/5c4795dd9ccb1d932e7aad27fadeee842cb701b13d3ea2dcb129a459d879ee0a",
+      "path": "RNA/artifacts/cluster_labels/549a6c3c4b418b9a7b6143456adcfecdca3d9cf23bebc18f10fc7ecf6aaf6ea3",
       "scope": "assay"
     },
     {
-      "artifactId": "aa8ebb5b928e0ca01d7bf95804f8a3cdf6aff70a064e0a6c20310304b4ddd634",
+      "artifactId": "a500f1566f984b77d8e41ae9db387e264eb79ebc34e74adc5e6cfe06708cadb0",
       "assay": "RNA",
       "kind": "cluster_selection",
       "operation": "select_clusters_by_silhouette",
-      "path": "RNA/artifacts/cluster_selection/aa8ebb5b928e0ca01d7bf95804f8a3cdf6aff70a064e0a6c20310304b4ddd634",
+      "path": "RNA/artifacts/cluster_selection/a500f1566f984b77d8e41ae9db387e264eb79ebc34e74adc5e6cfe06708cadb0",
       "scope": "assay"
     },
     {
-      "artifactId": "8bc49ca416b24fb99a5aa267cf0a8222fad1911be6bc50705a013bf967f4d24e",
+      "artifactId": "02a847533fba38909ed2e76fc5c43f85b81a36f7eb3083bd8addbf34d68a282d",
       "assay": "RNA",
       "kind": "connectivity_map",
       "operation": "build_connectivity_map",
-      "path": "RNA/artifacts/connectivity_map/8bc49ca416b24fb99a5aa267cf0a8222fad1911be6bc50705a013bf967f4d24e",
+      "path": "RNA/artifacts/connectivity_map/02a847533fba38909ed2e76fc5c43f85b81a36f7eb3083bd8addbf34d68a282d",
       "scope": "assay"
     },
     {
-      "artifactId": "09f0ca1f390be796e897cd9a43f49aff6b7abd7304fcdb534a3dcd55921ca3b9",
+      "artifactId": "901851b145ae5a5be519c1d60978eb2a91bc880d0ffaac9aa8f0dba4c8909a2c",
       "assay": "RNA",
       "kind": "embedding",
       "operation": "run_umap",
-      "path": "RNA/artifacts/embedding/09f0ca1f390be796e897cd9a43f49aff6b7abd7304fcdb534a3dcd55921ca3b9",
+      "path": "RNA/artifacts/embedding/901851b145ae5a5be519c1d60978eb2a91bc880d0ffaac9aa8f0dba4c8909a2c",
       "scope": "assay"
     },
     {
-      "artifactId": "6cc440043f20422411f600194069bf9824d61d313663fb0a55eee71147102b6c",
+      "artifactId": "a40807323a9686f10a6bdf0e91787046335d8b877a019e3dbd5da4fa54154937",
       "assay": "RNA",
       "kind": "embedding_initialization",
       "operation": "build_embedding_initialization",
-      "path": "RNA/artifacts/embedding_initialization/6cc440043f20422411f600194069bf9824d61d313663fb0a55eee71147102b6c",
+      "path": "RNA/artifacts/embedding_initialization/a40807323a9686f10a6bdf0e91787046335d8b877a019e3dbd5da4fa54154937",
       "scope": "assay"
     },
     {
-      "artifactId": "4a7b294d1683fd576699718d0bec3f695f5cb024cafdb489a32760545c5ca394",
+      "artifactId": "1ed64f3295bc129823b43181a92507ce6bae52071e14a0a9c9b9304f9b323c6b",
       "assay": "RNA",
       "kind": "feature_scaling",
       "operation": "calculate_feature_scaling",
-      "path": "RNA/artifacts/feature_scaling/4a7b294d1683fd576699718d0bec3f695f5cb024cafdb489a32760545c5ca394",
+      "path": "RNA/artifacts/feature_scaling/1ed64f3295bc129823b43181a92507ce6bae52071e14a0a9c9b9304f9b323c6b",
       "scope": "assay"
     },
     {
-      "artifactId": "12eb3c38f818506226b362c9c5042611f716a22fbd80f5ceccafcd6078ca2d18",
-      "assay": "RNA",
-      "kind": "feature_selection",
-      "operation": "create_all_features",
-      "path": "RNA/artifacts/feature_selection/12eb3c38f818506226b362c9c5042611f716a22fbd80f5ceccafcd6078ca2d18",
-      "scope": "assay"
-    },
-    {
-      "artifactId": "cf31027ef2415d36b0749cc56e3e845ef936899e79c9c7ae40246d0060fffd13",
+      "artifactId": "18752941a69f633bbd3087425dd3b9c8e65f431520eb36c8f14e2a18c40c0641",
       "assay": "RNA",
       "kind": "feature_selection",
       "operation": "select_hvgs",
-      "path": "RNA/artifacts/feature_selection/cf31027ef2415d36b0749cc56e3e845ef936899e79c9c7ae40246d0060fffd13",
+      "path": "RNA/artifacts/feature_selection/18752941a69f633bbd3087425dd3b9c8e65f431520eb36c8f14e2a18c40c0641",
       "scope": "assay"
     },
     {
-      "artifactId": "abca8a662501ccfe98a24368cd9303051f3a7d66e8574ae372900e1ee2358cd7",
+      "artifactId": "cbbc4385cd4faafa42a8588a7df39239637be1261e3e53165c6ccbbc83215e9b",
+      "assay": "RNA",
+      "kind": "feature_selection",
+      "operation": "create_all_features",
+      "path": "RNA/artifacts/feature_selection/cbbc4385cd4faafa42a8588a7df39239637be1261e3e53165c6ccbbc83215e9b",
+      "scope": "assay"
+    },
+    {
+      "artifactId": "c763e8fd74404e936c3111c3972a1b30d780cef6859c2291a16bc47bb34947e8",
       "assay": "RNA",
       "kind": "feature_summary",
       "operation": "summarize_rna_features",
-      "path": "RNA/artifacts/feature_summary/abca8a662501ccfe98a24368cd9303051f3a7d66e8574ae372900e1ee2358cd7",
+      "path": "RNA/artifacts/feature_summary/c763e8fd74404e936c3111c3972a1b30d780cef6859c2291a16bc47bb34947e8",
       "scope": "assay"
     },
     {
-      "artifactId": "c33bb587b7a3eb0e8095a0ef19845def2d5e3dee4b02c9e8b7d225f079c056e0",
+      "artifactId": "56d9d7064ae5bed546586237be71f7550875c92a64ff5c1d7e5c14e11f89e716",
       "assay": "RNA",
       "kind": "marker_table",
       "operation": "run_marker_search",
-      "path": "RNA/artifacts/marker_table/c33bb587b7a3eb0e8095a0ef19845def2d5e3dee4b02c9e8b7d225f079c056e0",
+      "path": "RNA/artifacts/marker_table/56d9d7064ae5bed546586237be71f7550875c92a64ff5c1d7e5c14e11f89e716",
       "scope": "assay"
     },
     {
-      "artifactId": "d09795730dc2e895d36da8d4218df6c50d9d861e5124b5891952ec43b4345680",
+      "artifactId": "f9a1be3ace6dbd1976cc60536c1ee86c49b559cbbf926de88136ccd7fa7f5e43",
       "assay": "RNA",
       "kind": "metadata_snapshot",
       "operation": "snapshot_run_metadata",
-      "path": "RNA/artifacts/metadata_snapshot/d09795730dc2e895d36da8d4218df6c50d9d861e5124b5891952ec43b4345680",
+      "path": "RNA/artifacts/metadata_snapshot/f9a1be3ace6dbd1976cc60536c1ee86c49b559cbbf926de88136ccd7fa7f5e43",
       "scope": "assay"
     },
     {
-      "artifactId": "c00b90df5b933028055ad027c381a0f879709337f95ef53a1279a5c5149741c4",
+      "artifactId": "3bdd446bc3047a7338d4527d7a3b24c0f6938ebc52106c7476ce3fa3e36ae999",
       "assay": "RNA",
       "kind": "neighbors",
       "operation": "query_neighbors",
-      "path": "RNA/artifacts/neighbors/c00b90df5b933028055ad027c381a0f879709337f95ef53a1279a5c5149741c4",
+      "path": "RNA/artifacts/neighbors/3bdd446bc3047a7338d4527d7a3b24c0f6938ebc52106c7476ce3fa3e36ae999",
       "scope": "assay"
     },
     {
-      "artifactId": "9929213febd14d238fc25c17de36700eccc681cd28692f75268fa14f58e00379",
+      "artifactId": "536de5e16a43294a9887f9e64ff66af32b598c4116e34390900a950c337cc178",
       "assay": "RNA",
       "kind": "normalized",
       "operation": "run_normalization",
-      "path": "RNA/artifacts/normalized/9929213febd14d238fc25c17de36700eccc681cd28692f75268fa14f58e00379",
+      "path": "RNA/artifacts/normalized/536de5e16a43294a9887f9e64ff66af32b598c4116e34390900a950c337cc178",
       "scope": "assay"
     },
     {
-      "artifactId": "f4a68945310e6c7ac6166e6b4e390acc8a0415eec1eb3b466618133cd964c96a",
+      "artifactId": "8025db831e264e2640c202bb22698ecb75b0b155cf04a48bd0333aceb8ba18c5",
       "assay": "RNA",
       "kind": "reduction",
       "operation": "run_pca",
-      "path": "RNA/artifacts/reduction/f4a68945310e6c7ac6166e6b4e390acc8a0415eec1eb3b466618133cd964c96a",
+      "path": "RNA/artifacts/reduction/8025db831e264e2640c202bb22698ecb75b0b155cf04a48bd0333aceb8ba18c5",
       "scope": "assay"
     }
   ],
@@ -165,16 +165,16 @@
     "ids",
     "names"
   ],
-  "cytearcVersion": "1.3.1.dev208+g8e861f6e7",
+  "cytearcVersion": "1.4.1.dev139+g4e43e6bf9",
   "dataset": "bastidas-ponce_4K_pancreas-d15_rnaseq",
-  "generatedAt": "2026-11-14T01:32:03.234861+00:00",
+  "generatedAt": "2026-11-27T12:57:38.347975+00:00",
   "nCellsActive": 3696,
   "nCellsTotal": 3696,
   "pipelineRuns": [
     {
       "label": "rna",
       "recipe": "rna",
-      "runId": "dbedd008bfeea53a8345c21359f544fff7368365312fc60bb334e9af9f37404b",
+      "runId": "bcaa49b9281ef61df0aba066702fc3a2119552e49a2ee3815879063d8f8e8aac",
       "status": "completed"
     }
   ],
@@ -188,5 +188,5 @@
   "sourceFiles": [
     "data.h5ad"
   ],
-  "storeBytes": 78876090
+  "storeBytes": 78821808
 }
