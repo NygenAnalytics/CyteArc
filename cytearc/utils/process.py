@@ -78,12 +78,16 @@ class _ProcStatus(NamedTuple):
     parent_pid: int | None
     rss_bytes: int | None
     threads: int | None
+    # The ID of the process that a thread belongs to, its own ID for the
+    # thread that leads the process.
+    thread_group_id: int | None = None
 
 
 def _parse_proc_status(value: str) -> _ProcStatus:
     parent_pid: int | None = None
     rss_bytes: int | None = None
     threads: int | None = None
+    thread_group_id: int | None = None
     for line in value.splitlines():
         key, separator, raw_value = line.partition(":")
         if not separator:
@@ -93,6 +97,9 @@ def _parse_proc_status(value: str) -> _ProcStatus:
             continue
         if key == "PPid":
             parent_pid = _nonnegative_int(parts[0])
+        elif key == "Tgid":
+            # No process has ID 0, so a zero names no process.
+            thread_group_id = _nonnegative_int(parts[0]) or None
         elif key == "Threads":
             threads = _nonnegative_int(parts[0])
         elif key == "VmRSS":
@@ -103,7 +110,18 @@ def _parse_proc_status(value: str) -> _ProcStatus:
             scale = {"b": 1, "kb": 1024, "mb": 1024**2}.get(unit)
             if scale is not None:
                 rss_bytes = amount * scale
-    return _ProcStatus(parent_pid, rss_bytes, threads)
+    return _ProcStatus(parent_pid, rss_bytes, threads, thread_group_id)
+
+
+def _process_of(pid: int, status: _ProcStatus) -> int:
+    """Return the process that the listed ID ``pid`` belongs to.
+
+    Linux lists only processes in ``/proc`` and in the ``task/<tid>/children``
+    files. gVisor, which runs Modal's containers, also lists each thread of a
+    child process among the children, and a thread's ``status`` reports the
+    RSS and threads of its whole process, so a thread stands for its process.
+    """
+    return pid if status.thread_group_id is None else status.thread_group_id
 
 
 def _status_rss_bytes(status_path: Path) -> int | None:
@@ -162,23 +180,39 @@ def _task_children(proc_root: Path, pid: int) -> list[int] | None:
     return children
 
 
-def _tree_pids_by_children(proc_root: Path, root_pid: int) -> set[int] | None:
+def _tree_pids_by_children(
+    proc_root: Path,
+    root_pid: int,
+    statuses: dict[int, _ProcStatus] | None = None,
+    text_reader: _ReadText = _default_read_text,
+) -> set[int] | None:
     """Return ``root_pid`` and its descendants from the children files.
 
     Only processes in the tree are read, so the cost follows the tree rather
-    than every process on the host. Returns None when the root's children
-    cannot be listed.
+    than every process on the host. A listed thread of a child process stands
+    for that process, which is read once. Each descendant's status is kept in
+    ``statuses``. Returns None when the root's children cannot be listed.
     """
     root_children = _task_children(proc_root, root_pid)
     if root_children is None:
         return None
+    read = {} if statuses is None else statuses
     tree = {root_pid}
+    seen = {root_pid}
     pending = root_children
     while pending:
         pid = pending.pop()
-        if pid in tree:
+        if pid in seen:
+            continue
+        seen.add(pid)
+        status = _optional_read(proc_root / str(pid) / "status", text_reader)
+        parsed = None if status is None else _parse_proc_status(status)
+        if parsed is not None and _process_of(pid, parsed) != pid:
+            pending.append(_process_of(pid, parsed))
             continue
         tree.add(pid)
+        if parsed is not None:
+            read[pid] = parsed
         # A descendant that exited meanwhile has no children left to list.
         pending.extend(_task_children(proc_root, pid) or ())
     return tree
@@ -208,6 +242,9 @@ def _tree_pids_by_scan(
             continue
         parsed = _parse_proc_status(status)
         statuses[pid] = parsed
+        # A thread listed beside its process is not a child of its own.
+        if _process_of(pid, parsed) != pid:
+            continue
         if parsed.parent_pid is not None:
             children.setdefault(parsed.parent_pid, set()).add(pid)
 
@@ -241,7 +278,8 @@ def _read_process_tree(
 
     The tree is walked through each process's ``task/<tid>/children`` files.
     Where those are unavailable, or when ``list_pids`` is given, every listed
-    process's parent is read instead; both find the same processes. With
+    process's parent is read instead; both find the same processes, and each
+    process counts once, however many of its threads are listed. With
     ``descendant_cpu``, each descendant's ``stat`` file adds its CPU time.
     """
     if isinstance(root_pid, bool) or not isinstance(root_pid, int) or root_pid <= 0:
@@ -249,7 +287,9 @@ def _read_process_tree(
     text_reader = _default_read_text if read_text is None else read_text
     statuses: dict[int, _ProcStatus] = {}
     tree_pids = (
-        None if list_pids is not None else _tree_pids_by_children(proc_root, root_pid)
+        None
+        if list_pids is not None
+        else _tree_pids_by_children(proc_root, root_pid, statuses, text_reader)
     )
     if tree_pids is None:
         tree_pids = _tree_pids_by_scan(
@@ -262,10 +302,9 @@ def _read_process_tree(
         if tree_pids is None:
             return None
     else:
-        for pid in tree_pids:
-            status = _optional_read(proc_root / str(pid) / "status", text_reader)
-            if status is not None:
-                statuses[pid] = _parse_proc_status(status)
+        status = _optional_read(proc_root / str(root_pid) / "status", text_reader)
+        if status is not None:
+            statuses[root_pid] = _parse_proc_status(status)
     found = [statuses[pid] for pid in tree_pids if pid in statuses]
     rss = [status.rss_bytes for status in found if status.rss_bytes is not None]
     threads = [status.threads for status in found if status.threads is not None]
@@ -293,7 +332,8 @@ def read_process_tree_rss_bytes(
 
     The tree is walked through each process's ``task/<tid>/children`` files.
     Where those are unavailable, or when ``list_pids`` is given, every listed
-    process's parent is read instead; both find the same processes.
+    process's parent is read instead; both find the same processes, and each
+    process counts once, however many of its threads are listed.
     """
     reading = _read_process_tree(
         root_pid, proc_root=Path(proc_root), read_text=read_text, list_pids=list_pids
