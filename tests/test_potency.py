@@ -1030,7 +1030,7 @@ def test_both_measures_order_every_pancreas_lineage(
     try:
         H5adToZarr(reader, zarr_loc=str(tmp_path / "pancreas.zarr")).dump()
     finally:
-        reader.h5.close()
+        reader.close()
     ds = DataStore(str(tmp_path / "pancreas.zarr"), default_assay="RNA")
     cells = ds.snapshot_cell_selection("I")
     labels = np.asarray(ds.cells.fetch_all("clusters")).astype(str)

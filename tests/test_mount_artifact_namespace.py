@@ -84,7 +84,7 @@ def _import(h5ad: Path, location: str | Store, *, workspace: str | None = None):
             shuffle_cells=False,
         ).dump()
     finally:
-        reader.h5.close()
+        reader.close()
 
 
 def _prepared_import(tmp_path: Path, location: str | Store, **options):

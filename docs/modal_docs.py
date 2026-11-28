@@ -27,6 +27,9 @@ image = (
             "CYTEARC_WORKERS": "4",
             "CYTEARC_MEM_BUDGET": "6G",
             "MPLBACKEND": "module://matplotlib_inline.backend_inline",
+            # A kernel that crashes prints its Python stack to the logs, where
+            # nbclient reports only that it died.
+            "PYTHONFAULTHANDLER": "1",
             "PYTHONPATH": "/root",
         }
     )
@@ -106,6 +109,9 @@ def add_execution_timings(notebook) -> None:
     retries=0,
     single_use_containers=True,
     include_source=False,
+    # Preemption kills the page's kernel, which nbclient reports only as a
+    # dead kernel; a page runs once, without preemption.
+    nonpreemptible=True,
 )
 def execute_page(source: str) -> str:
     import nbformat

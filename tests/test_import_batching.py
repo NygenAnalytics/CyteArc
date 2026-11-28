@@ -438,7 +438,7 @@ def test_h5ad_and_sparse_preflight_before_source_iteration(
         with pytest.raises(MemoryError, match="one source row"):
             h5ad_writer.dump()
     finally:
-        reader.h5.close()
+        reader.close()
     assert not consumed
 
     tracked = _TrackingCsr(values)
@@ -697,7 +697,7 @@ def test_h5ad_automatic_matches_explicit_for_split_assays(
             assert array_shard_rows(automatic_array) == array_shard_rows(explicit_array)
     finally:
         for reader in readers:
-            reader.h5.close()
+            reader.close()
 
     # Even source features are Gene Expression and odd ones Antibody Capture.
     for store in stores:

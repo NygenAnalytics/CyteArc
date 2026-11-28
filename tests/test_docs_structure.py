@@ -1,3 +1,4 @@
+import ast
 import json
 import re
 import tomllib
@@ -703,4 +704,226 @@ def test_tutorials_do_not_quote_computed_label_numbers() -> None:
     assert quoted == {}, (
         "Describe a cluster, module, clone or state by what identifies it, not by "
         "the number of one execution; see 'Add a tutorial' in contributing.md."
+    )
+
+
+# Code selects a computed cluster, module, clone or state by what identifies it,
+# such as the cluster that expresses a marker, never by the number one execution
+# gave it: such a number keeps working on a rebuilt store and selects other cells.
+_LABEL_NOUNS = frozenset(
+    {
+        "cluster",
+        "clusters",
+        "leiden",
+        "paris",
+        "module",
+        "modules",
+        "clone",
+        "clones",
+        "clonotype",
+        "clonotypes",
+        "state",
+        "states",
+        "community",
+        "communities",
+    }
+)
+# A name of labels ends in a label noun, as in cell_clusters, or in a label
+# noun and one of these words, as in cluster_values.
+_LABEL_SUFFIXES = frozenset({"values", "labels", "label", "ids", "id"})
+# Words that make a name a count or summary of labels, such as n_clusters or
+# clusters_per_type, rather than the labels themselves.
+_SUMMARY_WORDS = frozenset({"n", "by", "per", "size", "sizes", "count", "counts"})
+# Calls that reduce labels to a number, such as len(clusters) or labels.sum().
+_REDUCERS = frozenset(
+    {"len", "sum", "mean", "max", "min", "any", "all", "count", "nunique", "size"}
+)
+_SELECTING_KEYWORDS = frozenset({"include", "groups", "group_id"})
+_COMPARING_METHODS = frozenset({"eq", "ne", "isin"})
+_LABEL_COMPARISONS = (ast.Eq, ast.NotEq, ast.In, ast.NotIn)
+
+
+def _is_label_literal(node: ast.expr) -> bool:
+    """Whether a node types label numbers: an integer, a text of digits, or a collection of them."""
+    if isinstance(node, ast.List | ast.Tuple | ast.Set):
+        return bool(node.elts) and all(_is_label_literal(item) for item in node.elts)
+    if not isinstance(node, ast.Constant) or isinstance(node.value, bool):
+        return False
+    return isinstance(node.value, int) or (
+        isinstance(node.value, str) and node.value.isdecimal()
+    )
+
+
+def _name_kind(name: str) -> str | None:
+    """Whether a name or key reads as labels, as a summary of them, or as neither."""
+    words = [word for word in re.split(r"[^a-z0-9]+", name.lower()) if word]
+    if set(words) & _SUMMARY_WORDS:
+        return "summary"
+    if words and (
+        words[-1] in _LABEL_NOUNS
+        or (
+            len(words) > 1
+            and words[-1] in _LABEL_SUFFIXES
+            and words[-2] in _LABEL_NOUNS
+        )
+    ):
+        return "labels"
+    return None
+
+
+def _names_labels(node: ast.expr) -> bool:
+    """Whether an expression holds labels, such as cluster_values or run["clusters"].
+
+    The outermost name decides: clusters["WNN"] holds labels, while
+    len(clusters), clusters_per_type[mask] and table["clusters led"] do not. A
+    subscript that is not a text key selects from what it subscripts, and a call
+    that reduces nothing passes on the labels of its object or first argument.
+    """
+    if isinstance(node, ast.Name):
+        return _name_kind(node.id) == "labels"
+    if isinstance(node, ast.Attribute):
+        kind = _name_kind(node.attr)
+        return kind == "labels" if kind is not None else _names_labels(node.value)
+    if isinstance(node, ast.Subscript):
+        key = node.slice
+        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+            kind = _name_kind(key.value)
+            if kind is not None:
+                return kind == "labels"
+        return _names_labels(node.value)
+    if not isinstance(node, ast.Call):
+        return False
+    function = node.func
+    if isinstance(function, ast.Attribute):
+        called = function.attr
+    elif isinstance(function, ast.Name):
+        called = function.id
+    else:
+        called = None
+    if called in _REDUCERS:
+        return False
+    if any(
+        isinstance(argument, ast.Constant)
+        and isinstance(argument.value, str)
+        and _name_kind(argument.value) == "labels"
+        for argument in node.args
+    ):
+        return True
+    if isinstance(function, ast.Attribute) and _names_labels(function.value):
+        return True
+    return bool(node.args) and _names_labels(node.args[0])
+
+
+def _typed_label_literals(source: str) -> list[str]:
+    """The code that selects or compares labels by typed numbers."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Compare):
+            if not all(isinstance(op, _LABEL_COMPARISONS) for op in node.ops):
+                continue
+            operands = [node.left, *node.comparators]
+            literals = [operand for operand in operands if _is_label_literal(operand)]
+            if literals and any(
+                _names_labels(operand)
+                for operand in operands
+                if operand not in literals
+            ):
+                found.append(ast.get_source_segment(source, node))
+        elif isinstance(node, ast.Call):
+            for keyword in node.keywords:
+                if keyword.arg in _SELECTING_KEYWORDS and _is_label_literal(
+                    keyword.value
+                ):
+                    found.append(ast.get_source_segment(source, keyword))
+            function = node.func
+            if not isinstance(function, ast.Attribute):
+                continue
+            if function.attr == "isin" and len(node.args) == 2:
+                compared, values = node.args
+            elif function.attr in _COMPARING_METHODS and len(node.args) == 1:
+                compared, values = function.value, node.args[0]
+            else:
+                continue
+            if _is_label_literal(values) and _names_labels(compared):
+                found.append(ast.get_source_segment(source, node))
+    return [segment for segment in found if segment is not None]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "in_cluster_7 = cluster == 7",
+        "selected = cluster_values != 5",
+        'in_cluster_3 = clusters.eq("3")',
+        "lymphocytes = np.isin(cell_clusters, [1, 3, 4, 6])",
+        'split = pd.crosstab(wnn, snn).loc[run["clusters"].isin([10, 14])]',
+        'shown = "3" in cluster_labels',
+        'top = ds.markers.load(marker=markers, group_id="2")',
+        'cells = ds.select_cells(run["clusters"], include=["3", "5"])',
+        "plot = ds.plots.violin(features=genes, groups=[1, 2])",
+        "kept = modules[modules == 4]",
+        'first = clones.loc[clones["clone"] == "1"]',
+        'mask = clusters["WNN"] == 10',
+        'mask = run.cells.fetch("clusters") == 3',
+        "mask = clusters.astype(str) == '3'",
+        "mask = pd.Series(cluster_labels) == 4",
+        "kept = cluster_values not in (1, 2)",
+    ],
+)
+def test_typed_label_literals_are_found(source: str) -> None:
+    assert _typed_label_literals(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "pd.Series(strength == 1).mean()",
+        "unmeasured = used_by_cluster.index[used_by_cluster == 0]",
+        "assert n_clusters == 12",
+        "assert cluster_sizes.min() > 10",
+        "cells = ds.select_cells(doublets, include=[False])",
+        'cells = ds.select_cells(receptors, include=["TCR"])',
+        'plot = ds.plots.violin(features=genes, groups=["control", *shown])',
+        "top = ds.markers.load(marker=markers, group_id=largest)",
+        "in_g2m_cluster = cluster == g2m_cluster",
+        "ok = response.status == 206",
+        'assert set(unpaired["batch"].astype(str)) == {"2", "3"}',
+        "run = ds.clusters.leiden(resolution=1.0)",
+        "first = rows.loc[[1, 2, 3]]",
+        "assert len(nk_clusters) == 2",
+        "assert (snn == snn[cluster]).sum() == 1",
+        "assert (clusters_per_type[one_cluster_types] == 1).all()",
+        'assert (on_10_pcs["clusters led"] == 0).any()',
+        'assert (plot.tables["clones"]["n_early_cells"] == 0).any()',
+        'assert cluster_evidence[("used", name)] == 0',
+        "assert strength[chosen == clusters_of(name)].min() == 1",
+        "assert clusters_led > 1",
+    ],
+)
+def test_typed_label_literals_ignore_names_counts_and_other_values(source: str) -> None:
+    assert _typed_label_literals(source) == []
+
+
+def test_typed_label_literals_name_each_selection() -> None:
+    source = 'a = cluster == 7\nb = ds.select_cells(c, include=["2"])\n'
+    assert _typed_label_literals(source) == ["cluster == 7", 'include=["2"]']
+
+
+def test_tutorial_code_selects_no_label_by_typed_number() -> None:
+    typed = {}
+    for path in _pages():
+        if path.suffix != ".ipynb":
+            continue
+        cells = json.loads(path.read_text())["cells"]
+        for index, cell in enumerate(cells):
+            if cell["cell_type"] != "code":
+                continue
+            source = "".join(cell["source"])
+            if hits := _typed_label_literals(source):
+                typed[f"{path.relative_to(_DOCS_SOURCE).as_posix()}[{index}]"] = hits
+
+    assert typed == {}, (
+        "Select a cluster, module, clone or state in code by what identifies it, "
+        "such as the cluster where a marker peaks, not by the number of one "
+        "execution; see 'Add a tutorial' in contributing.md."
     )

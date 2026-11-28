@@ -117,7 +117,7 @@ def import_nullable_cluster_h5ad(
             shuffle_cells=False,
         ).dump()
     finally:
-        reader.h5.close()
+        reader.close()
     store = DataStore(
         str(directory / "nullable_clusters.zarr"),
         default_assay="RNA",

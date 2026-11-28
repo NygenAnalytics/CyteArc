@@ -64,4 +64,4 @@ def h5ad_reader(bastidas_ponce_data):
 
     reader = H5adReader(bastidas_ponce_data)
     yield reader
-    reader.h5.close()
+    reader.close()

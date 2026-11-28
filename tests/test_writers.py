@@ -384,7 +384,7 @@ def test_h5adtozarr_splits_noncontiguous_feature_types():
             )
             writer.dump(batch_size=2)
         finally:
-            reader.h5.close()
+            reader.close()
 
     root = zarr.open_group(store=store, mode="r")
     assert set(root.group_keys()) == {"artifacts", "cellData", "RNA", "ADT"}
@@ -517,7 +517,7 @@ def test_h5ad_import_returns_cold_loadable_analytical_artifacts(
             shuffle_cells=False,
         ).dump(batch_size=2)
     finally:
-        reader.h5.close()
+        reader.close()
 
     assert isinstance(result, H5adImportResult)
     assert embedding_block_rows and max(embedding_block_rows) <= 2
@@ -613,7 +613,7 @@ def test_h5ad_multi_assay_analytical_import_requires_explicit_assay(tmp_path):
             analysis_assay="RNA",
         ).dump(batch_size=1)
     finally:
-        reader.h5.close()
+        reader.close()
 
     assert result.analysisAssay == "RNA"
     assert result.clusterArtifacts["clusters"].assay == "RNA"
@@ -713,7 +713,7 @@ def test_h5ad_parallel_producers_stop_when_consumer_closes(tmp_path):
         closer.join(timeout=max(0.0, deadline - time.monotonic()))
         assert not closer.is_alive()
     finally:
-        reader.h5.close()
+        reader.close()
 
 
 def test_h5ad_parallel_producer_count_is_memory_admitted(tmp_path):
@@ -735,7 +735,7 @@ def test_h5ad_parallel_producer_count_is_memory_admitted(tmp_path):
             writer._write_counts(batch_size=2)
             return writer._lastImportProducerCount, store
         finally:
-            reader.h5.close()
+            reader.close()
 
     # Producer processes keep buffering while the parent writes, so two of
     # them need both of their reserves beside the parent's write band, and
@@ -1741,7 +1741,7 @@ def test_h5ad_read_width_caps_parallel_producers(tmp_path, encoding):
         assert writer._lastImportProducerCount == 1
         assert writer._lastImportWriteWorkers == 4
     finally:
-        reader.h5.close()
+        reader.close()
 
 
 @pytest.mark.parametrize("encoding", ["csr", "csc", "dense"])
@@ -1759,7 +1759,7 @@ def test_h5adtozarr_writes_shard_bands_for_every_encoding(tmp_path, encoding):
             reader, zarr_loc=store, **_SHARD_BAND_BUDGET, shuffle_cells=False
         ).dump(batch_size=5)
     finally:
-        reader.h5.close()
+        reader.close()
 
     root = zarr.open_group(store=store, mode="r")
     counts = root["RNA/counts"]
@@ -1784,7 +1784,7 @@ def test_h5adtozarr_write_counts_defers_counts_t(tmp_path):
             batch_size=5,
         )
     finally:
-        reader.h5.close()
+        reader.close()
 
     root = zarr.open_group(store=store, mode="r")
     np.testing.assert_array_equal(root["RNA/counts"][:], values)
@@ -1820,7 +1820,7 @@ def test_h5adtozarr_uses_smallest_lossless_dtype_for_float_counts(
             shuffle_cells=False,
         ).dump(batch_size=4)
     finally:
-        reader.h5.close()
+        reader.close()
 
     root = zarr.open_group(store=store, mode="r")
     assert np.dtype(root["RNA/counts"].dtype) == expected_dtype
@@ -1875,7 +1875,7 @@ def test_h5adtozarr_imports_float16_counts_as_float32(
             shuffle_cells=False,
         ).dump(batch_size=4)
     finally:
-        reader.h5.close()
+        reader.close()
 
     root = zarr.open_group(store=store, mode="r")
     assert np.dtype(root["RNA/counts"].dtype) == expected_dtype
@@ -2014,7 +2014,7 @@ def test_h5adtozarr_reads_the_source_once_for_all_assays(tmp_path, monkeypatch):
             shuffle_cells=False,
         ).dump(batch_size=5)
     finally:
-        reader.h5.close()
+        reader.close()
 
     assert consumed
     covered = 0
@@ -2064,7 +2064,7 @@ def test_h5adtozarr_small_assay_does_not_serialize_row_band_writes(
         store.reset()
         writer.dump(batch_size=5)
     finally:
-        reader.h5.close()
+        reader.close()
 
     assert store.max_in_flight > 1
     root = zarr.open_group(store=store, mode="r")
@@ -2088,7 +2088,7 @@ def test_h5adtozarr_propagates_band_write_failure(
         with pytest.raises(RuntimeError, match="injected write failure"):
             writer.dump(batch_size=5)
     finally:
-        reader.h5.close()
+        reader.close()
 
     assert ("set", "RNA/counts/c/2/0") in store.ops
 
@@ -4517,7 +4517,7 @@ def test_h5adtozarr_applies_storage_resources_and_chunk_controls(tmp_path):
             policy=CountMatrixPolicy(unitBytes=20_480, chunkBytes=4_096),
         )
     finally:
-        reader.h5.close()
+        reader.close()
 
     expected = count_array_spec(
         100,

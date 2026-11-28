@@ -1,301 +1,301 @@
 {
-  "archiveBytes": 59972891,
-  "archiveSha256": "920724b2455e24d49446f8b2bf7ed166dee101bef101110f55db1c8620c9e4b8",
+  "archiveBytes": 59971914,
+  "archiveSha256": "2d1bd9fbef2ebbca0e231c7c5380f74cc3fc280c4b0fd187c22cc99f2f453cf3",
   "artifacts": [
     {
-      "artifactId": "78faffd56ef24578eaf95a6250ed78b0b910a3bcda36ba1dcf4fede65c491404",
+      "artifactId": "174107ca7577d2ddfba282174ec4fbccb54ce2f79dc8ab6faf39059538e4bef6",
       "assay": null,
       "kind": "cell_selection",
       "operation": "filter_pipeline_cells",
-      "path": "artifacts/cell_selection/78faffd56ef24578eaf95a6250ed78b0b910a3bcda36ba1dcf4fede65c491404",
+      "path": "artifacts/cell_selection/174107ca7577d2ddfba282174ec4fbccb54ce2f79dc8ab6faf39059538e4bef6",
       "scope": "datastore"
     },
     {
-      "artifactId": "db24e522e85c6f30235463a591d5cc771f36035ee08b925eb9961e8abb0c1afa",
+      "artifactId": "31cea96a0c877fdddc3c0a42b50e9195ea60fe9dc8b03bab23d24c4f7d753f79",
       "assay": null,
       "kind": "cell_selection",
       "operation": "snapshot_pipeline_input_selection",
-      "path": "artifacts/cell_selection/db24e522e85c6f30235463a591d5cc771f36035ee08b925eb9961e8abb0c1afa",
+      "path": "artifacts/cell_selection/31cea96a0c877fdddc3c0a42b50e9195ea60fe9dc8b03bab23d24c4f7d753f79",
       "scope": "datastore"
     },
     {
-      "artifactId": "7e7ff91ede3e27135d24ec23bbc1a8c351c59421e692130636e8e83db6143c4a",
+      "artifactId": "0b672b0ee704c827ed0ae7b18cebe15dd18d700d32ba1eda096afb26e12a5591",
       "assay": null,
       "kind": "cluster_labels",
       "operation": "run_leiden_clustering",
-      "path": "artifacts/cluster_labels/7e7ff91ede3e27135d24ec23bbc1a8c351c59421e692130636e8e83db6143c4a",
+      "path": "artifacts/cluster_labels/0b672b0ee704c827ed0ae7b18cebe15dd18d700d32ba1eda096afb26e12a5591",
       "scope": "datastore"
     },
     {
-      "artifactId": "ff25314b9bc8e83d880e5a234d66aa7ccbceb1686866f057b2db33fc31727ba0",
+      "artifactId": "1d6121e9344cbb040768e5b3ac50089814e6d9b261cf89457bbf98e176805f21",
       "assay": null,
       "kind": "cluster_labels",
       "operation": "run_leiden_clustering",
-      "path": "artifacts/cluster_labels/ff25314b9bc8e83d880e5a234d66aa7ccbceb1686866f057b2db33fc31727ba0",
+      "path": "artifacts/cluster_labels/1d6121e9344cbb040768e5b3ac50089814e6d9b261cf89457bbf98e176805f21",
       "scope": "datastore"
     },
     {
-      "artifactId": "1749883c036bd456d20fa56be0fd437f4ff8674029700fd1e70426aabe01ec7f",
+      "artifactId": "2a28e4bf643f9467f072819cc0cde61a054e0437609b9889b258102a47810df1",
       "assay": null,
       "kind": "embedding",
       "operation": "run_umap",
-      "path": "artifacts/embedding/1749883c036bd456d20fa56be0fd437f4ff8674029700fd1e70426aabe01ec7f",
+      "path": "artifacts/embedding/2a28e4bf643f9467f072819cc0cde61a054e0437609b9889b258102a47810df1",
       "scope": "datastore"
     },
     {
-      "artifactId": "8e0ee435a7bed48a62182631681ca906c6868b8f2696de1bcb04e014bed6a0f7",
+      "artifactId": "3c87a75833fd38e0ef5fee62ff14638b6f5530b442da3831e54c2c960d863251",
       "assay": null,
       "kind": "embedding",
       "operation": "run_umap",
-      "path": "artifacts/embedding/8e0ee435a7bed48a62182631681ca906c6868b8f2696de1bcb04e014bed6a0f7",
+      "path": "artifacts/embedding/3c87a75833fd38e0ef5fee62ff14638b6f5530b442da3831e54c2c960d863251",
       "scope": "datastore"
     },
     {
-      "artifactId": "1bbba65991bba8d5c1e0ccd640f12e3c192fd84e0ec6151aaa54614a3e08c746",
+      "artifactId": "439cf60e668717449e04e93d8f161bd998116d64339a614571d74d47217e9223",
       "assay": null,
       "kind": "integrated_graph",
       "operation": "integrate_assays",
-      "path": "artifacts/integrated_graph/1bbba65991bba8d5c1e0ccd640f12e3c192fd84e0ec6151aaa54614a3e08c746",
+      "path": "artifacts/integrated_graph/439cf60e668717449e04e93d8f161bd998116d64339a614571d74d47217e9223",
       "scope": "datastore"
     },
     {
-      "artifactId": "5dcf5f223a833ef2bb9b8375e0aefcebc0adcc61bc969de5e1bb60469ab5a368",
+      "artifactId": "562c6f30c1cd7464b8edc58d897ac33766f940b59341919f72dcdad8ee016ea8",
       "assay": null,
       "kind": "integrated_graph",
       "operation": "integrate_assays",
-      "path": "artifacts/integrated_graph/5dcf5f223a833ef2bb9b8375e0aefcebc0adcc61bc969de5e1bb60469ab5a368",
+      "path": "artifacts/integrated_graph/562c6f30c1cd7464b8edc58d897ac33766f940b59341919f72dcdad8ee016ea8",
       "scope": "datastore"
     },
     {
-      "artifactId": "83ac67732b3cd4f61fd5bb705733a74025b0a9698f2556cc07fcf732d8f2a973",
+      "artifactId": "1cac7c9e28377e3a0a9c383c787373b8f557fbb98bd686a7950c7e88865eb487",
       "assay": null,
       "kind": "metadata_snapshot",
       "operation": "snapshot_run_metadata",
-      "path": "artifacts/metadata_snapshot/83ac67732b3cd4f61fd5bb705733a74025b0a9698f2556cc07fcf732d8f2a973",
+      "path": "artifacts/metadata_snapshot/1cac7c9e28377e3a0a9c383c787373b8f557fbb98bd686a7950c7e88865eb487",
       "scope": "datastore"
     },
     {
-      "artifactId": "99064a1ccee48135b19545575d760282e557ed7a9cdc89683b2f0eba34561378",
+      "artifactId": "918a534d5f27d179f6919400e7f269603c0a943a1510495bb5744d2035183279",
       "assay": null,
       "kind": "metadata_snapshot",
       "operation": "snapshot_run_metadata",
-      "path": "artifacts/metadata_snapshot/99064a1ccee48135b19545575d760282e557ed7a9cdc89683b2f0eba34561378",
+      "path": "artifacts/metadata_snapshot/918a534d5f27d179f6919400e7f269603c0a943a1510495bb5744d2035183279",
       "scope": "datastore"
     },
     {
-      "artifactId": "26adcbb28704c8c246cc45fc6d21e1a69cd74b4d1077f1758c18a509969de081",
+      "artifactId": "094bf56ed7f6b2bcd40f1562b9d8da3ff1c9779be7ad7697db603311a3c2a592",
       "assay": "ADT",
       "kind": "ann_index",
       "operation": "build_ann_index",
-      "path": "ADT/artifacts/ann_index/26adcbb28704c8c246cc45fc6d21e1a69cd74b4d1077f1758c18a509969de081",
+      "path": "ADT/artifacts/ann_index/094bf56ed7f6b2bcd40f1562b9d8da3ff1c9779be7ad7697db603311a3c2a592",
       "scope": "assay"
     },
     {
-      "artifactId": "fbd5edc255c5301e460aaf4f8093782a0113aadf5be67fb0c63601ceef9ee0ad",
+      "artifactId": "cf88454aebe5118dce589bcf62538dac2653685cd57b962fe38844aadfafcbb2",
       "assay": "ADT",
       "kind": "cluster_labels",
       "operation": "run_leiden_clustering",
-      "path": "ADT/artifacts/cluster_labels/fbd5edc255c5301e460aaf4f8093782a0113aadf5be67fb0c63601ceef9ee0ad",
+      "path": "ADT/artifacts/cluster_labels/cf88454aebe5118dce589bcf62538dac2653685cd57b962fe38844aadfafcbb2",
       "scope": "assay"
     },
     {
-      "artifactId": "19d7c6a7f9f73c2e8ce3bf696a173b524291c328cb68060031f5646853dc5f01",
+      "artifactId": "99e6eb70c0c37a8854a2b46c033124f9cd5eae580dfb03b1c096bf51f2a8a450",
       "assay": "ADT",
       "kind": "cluster_selection",
       "operation": "select_clusters_by_silhouette",
-      "path": "ADT/artifacts/cluster_selection/19d7c6a7f9f73c2e8ce3bf696a173b524291c328cb68060031f5646853dc5f01",
+      "path": "ADT/artifacts/cluster_selection/99e6eb70c0c37a8854a2b46c033124f9cd5eae580dfb03b1c096bf51f2a8a450",
       "scope": "assay"
     },
     {
-      "artifactId": "f00e690b68c72c2923d8d5b719b575f4139f778106f358ce2734bf2d461e2a6c",
+      "artifactId": "d5c8279e5a8bc1467e7c5991727f26f1dfa4816cda169dfafec3632af9642ed6",
       "assay": "ADT",
       "kind": "connectivity_map",
       "operation": "build_connectivity_map",
-      "path": "ADT/artifacts/connectivity_map/f00e690b68c72c2923d8d5b719b575f4139f778106f358ce2734bf2d461e2a6c",
+      "path": "ADT/artifacts/connectivity_map/d5c8279e5a8bc1467e7c5991727f26f1dfa4816cda169dfafec3632af9642ed6",
       "scope": "assay"
     },
     {
-      "artifactId": "a035d7759bca359105ae202e4c55dca74c97bf2c4900263f409ca3a9bf077e7b",
+      "artifactId": "4d9b9ac9197b3633119dd0bd645da7ccd5bedb269a3a24804c1d11c73bab309a",
       "assay": "ADT",
       "kind": "embedding",
       "operation": "run_umap",
-      "path": "ADT/artifacts/embedding/a035d7759bca359105ae202e4c55dca74c97bf2c4900263f409ca3a9bf077e7b",
+      "path": "ADT/artifacts/embedding/4d9b9ac9197b3633119dd0bd645da7ccd5bedb269a3a24804c1d11c73bab309a",
       "scope": "assay"
     },
     {
-      "artifactId": "93f97e7de4d9fcbc35faa8432f0c0783974dd24e4c38abb36a7fdaff44a0df95",
+      "artifactId": "ee88f0d906a765f618bbe0760e64a85323c378b8e4d3ee2c81a27a9bca7e3427",
       "assay": "ADT",
       "kind": "embedding_initialization",
       "operation": "build_embedding_initialization",
-      "path": "ADT/artifacts/embedding_initialization/93f97e7de4d9fcbc35faa8432f0c0783974dd24e4c38abb36a7fdaff44a0df95",
+      "path": "ADT/artifacts/embedding_initialization/ee88f0d906a765f618bbe0760e64a85323c378b8e4d3ee2c81a27a9bca7e3427",
       "scope": "assay"
     },
     {
-      "artifactId": "cae11895f480d99d500d4cb23fb730da8a4b8e8cf6699fa5b817b5117fc0828d",
+      "artifactId": "da073ea3646005cb922c5e25fc816e277e60a9aae5201a441c3f937b81b2bd07",
       "assay": "ADT",
       "kind": "feature_scaling",
       "operation": "calculate_feature_scaling",
-      "path": "ADT/artifacts/feature_scaling/cae11895f480d99d500d4cb23fb730da8a4b8e8cf6699fa5b817b5117fc0828d",
+      "path": "ADT/artifacts/feature_scaling/da073ea3646005cb922c5e25fc816e277e60a9aae5201a441c3f937b81b2bd07",
       "scope": "assay"
     },
     {
-      "artifactId": "7f6a5705f835b158aac2577afba420c901e63ebd004745c5b790a5955f4abcdb",
+      "artifactId": "2ca1f79cfbc5b9e2c644873f16096d3b1f5dc5583b0821e43474c67dd3e0c338",
       "assay": "ADT",
       "kind": "feature_selection",
       "operation": "set_feature_selection",
-      "path": "ADT/artifacts/feature_selection/7f6a5705f835b158aac2577afba420c901e63ebd004745c5b790a5955f4abcdb",
+      "path": "ADT/artifacts/feature_selection/2ca1f79cfbc5b9e2c644873f16096d3b1f5dc5583b0821e43474c67dd3e0c338",
       "scope": "assay"
     },
     {
-      "artifactId": "a2860f57b25a0c12063ca7bb300418b8b8c592dfb4c28a20d343a20e8277b1f4",
+      "artifactId": "7899f2c7ae28f12c0b9dce8ef4ce3783de6dd514bc515b6c9340b901e015c354",
       "assay": "ADT",
       "kind": "feature_selection",
       "operation": "create_all_features",
-      "path": "ADT/artifacts/feature_selection/a2860f57b25a0c12063ca7bb300418b8b8c592dfb4c28a20d343a20e8277b1f4",
+      "path": "ADT/artifacts/feature_selection/7899f2c7ae28f12c0b9dce8ef4ce3783de6dd514bc515b6c9340b901e015c354",
       "scope": "assay"
     },
     {
-      "artifactId": "4a97173c59dcc6be1416b41c3b609df263444b58872dcb34382a8084f75079f6",
+      "artifactId": "cb8d3a292907cd75e8da3734aedd6ededd81228fe5c3126d7cf7af84943ba70b",
       "assay": "ADT",
       "kind": "metadata_snapshot",
       "operation": "snapshot_run_metadata",
-      "path": "ADT/artifacts/metadata_snapshot/4a97173c59dcc6be1416b41c3b609df263444b58872dcb34382a8084f75079f6",
+      "path": "ADT/artifacts/metadata_snapshot/cb8d3a292907cd75e8da3734aedd6ededd81228fe5c3126d7cf7af84943ba70b",
       "scope": "assay"
     },
     {
-      "artifactId": "c0812c6e12cfc5aa5761d7e88a6dc1c1651a614aad5cacdeaa70dfb321b33887",
+      "artifactId": "0a96f087dffd2871f9baa3e0d31140a86c719a3f086dec446527d925c46809ef",
       "assay": "ADT",
       "kind": "neighbors",
       "operation": "query_neighbors",
-      "path": "ADT/artifacts/neighbors/c0812c6e12cfc5aa5761d7e88a6dc1c1651a614aad5cacdeaa70dfb321b33887",
+      "path": "ADT/artifacts/neighbors/0a96f087dffd2871f9baa3e0d31140a86c719a3f086dec446527d925c46809ef",
       "scope": "assay"
     },
     {
-      "artifactId": "4ca54acb56835b04c866a8b4159c0bc00b81fac22ae2568062e3089af8bc1d7b",
+      "artifactId": "3c6e80e80e3fc81bfc7ae5711fe8e4cb58095665d3d6b72f6ae18201c8dbb7a6",
       "assay": "ADT",
       "kind": "normalized",
       "operation": "run_normalization",
-      "path": "ADT/artifacts/normalized/4ca54acb56835b04c866a8b4159c0bc00b81fac22ae2568062e3089af8bc1d7b",
+      "path": "ADT/artifacts/normalized/3c6e80e80e3fc81bfc7ae5711fe8e4cb58095665d3d6b72f6ae18201c8dbb7a6",
       "scope": "assay"
     },
     {
-      "artifactId": "3488cf2f5538a10cd9500a98952dcf3650bacbd87a7275d07356de9da3cb0fd6",
+      "artifactId": "2a761dc09fc8cfda69cd038b568bf7c57c1edfdb5b7819b6066c7e72790c44ce",
       "assay": "ADT",
       "kind": "reduction",
       "operation": "run_pca",
-      "path": "ADT/artifacts/reduction/3488cf2f5538a10cd9500a98952dcf3650bacbd87a7275d07356de9da3cb0fd6",
+      "path": "ADT/artifacts/reduction/2a761dc09fc8cfda69cd038b568bf7c57c1edfdb5b7819b6066c7e72790c44ce",
       "scope": "assay"
     },
     {
-      "artifactId": "791026d416d0d3dc7e0c61b705ef72e3e816b8714e9068e90668e6a4c3bfbb23",
+      "artifactId": "688f8b68e6abaf9e2a17e7763cb79b11f99d5819135d59cd7a5d88c63739464d",
       "assay": "RNA",
       "kind": "ann_index",
       "operation": "build_ann_index",
-      "path": "RNA/artifacts/ann_index/791026d416d0d3dc7e0c61b705ef72e3e816b8714e9068e90668e6a4c3bfbb23",
+      "path": "RNA/artifacts/ann_index/688f8b68e6abaf9e2a17e7763cb79b11f99d5819135d59cd7a5d88c63739464d",
       "scope": "assay"
     },
     {
-      "artifactId": "8ebc2ae050a863a94acde550750d9060aebc3d1b41b22cb214dcbe112f6e248e",
+      "artifactId": "e885a09a0c79afd0c9576a4b278eba3817a18b1c8875269735962a86c260988e",
       "assay": "RNA",
       "kind": "cluster_labels",
       "operation": "run_leiden_clustering",
-      "path": "RNA/artifacts/cluster_labels/8ebc2ae050a863a94acde550750d9060aebc3d1b41b22cb214dcbe112f6e248e",
+      "path": "RNA/artifacts/cluster_labels/e885a09a0c79afd0c9576a4b278eba3817a18b1c8875269735962a86c260988e",
       "scope": "assay"
     },
     {
-      "artifactId": "65b6f4722b9b963b7031a1efa8bfa990494bb844d5691da48c23f47dff880100",
+      "artifactId": "403899531d2c5adda8fc702be11b31abec73695ea5316d7c406f512714b7e02a",
       "assay": "RNA",
       "kind": "cluster_selection",
       "operation": "select_clusters_by_silhouette",
-      "path": "RNA/artifacts/cluster_selection/65b6f4722b9b963b7031a1efa8bfa990494bb844d5691da48c23f47dff880100",
+      "path": "RNA/artifacts/cluster_selection/403899531d2c5adda8fc702be11b31abec73695ea5316d7c406f512714b7e02a",
       "scope": "assay"
     },
     {
-      "artifactId": "28fb5980d2591de617815005b33d970892133db274899b3443834975e608bde2",
+      "artifactId": "35d51e912106a80eeb4884aeec2b226fdc3ab6f4b602561639be02cc5e4f60c7",
       "assay": "RNA",
       "kind": "connectivity_map",
       "operation": "build_connectivity_map",
-      "path": "RNA/artifacts/connectivity_map/28fb5980d2591de617815005b33d970892133db274899b3443834975e608bde2",
+      "path": "RNA/artifacts/connectivity_map/35d51e912106a80eeb4884aeec2b226fdc3ab6f4b602561639be02cc5e4f60c7",
       "scope": "assay"
     },
     {
-      "artifactId": "3ca298beb45cb82ba7d643ec49607d7d829cf25a7e23c400cd71b0fdf1dca3c9",
+      "artifactId": "13ae2c6cdaed4c28b83fc13c328897097c27245afba5b418467235c879f28fda",
       "assay": "RNA",
       "kind": "embedding",
       "operation": "run_umap",
-      "path": "RNA/artifacts/embedding/3ca298beb45cb82ba7d643ec49607d7d829cf25a7e23c400cd71b0fdf1dca3c9",
+      "path": "RNA/artifacts/embedding/13ae2c6cdaed4c28b83fc13c328897097c27245afba5b418467235c879f28fda",
       "scope": "assay"
     },
     {
-      "artifactId": "c4b9483e57beb6a135b5b075da6d45791c49c798d6653251f12751aef76a111a",
+      "artifactId": "40d67dec635695ffd7b9ef0a1c1256c0ccb20c54799ffea91ee21d6ea39990e8",
       "assay": "RNA",
       "kind": "embedding_initialization",
       "operation": "build_embedding_initialization",
-      "path": "RNA/artifacts/embedding_initialization/c4b9483e57beb6a135b5b075da6d45791c49c798d6653251f12751aef76a111a",
+      "path": "RNA/artifacts/embedding_initialization/40d67dec635695ffd7b9ef0a1c1256c0ccb20c54799ffea91ee21d6ea39990e8",
       "scope": "assay"
     },
     {
-      "artifactId": "8163c5d92f1a7554d86b57af0fcdb1dc57ad36d20bba1a415b3ee3fb161fe3e9",
+      "artifactId": "0a00979816e2a48393fe65129b560bb3d8af1748162b9dbea694db0443d3e032",
       "assay": "RNA",
       "kind": "feature_scaling",
       "operation": "calculate_feature_scaling",
-      "path": "RNA/artifacts/feature_scaling/8163c5d92f1a7554d86b57af0fcdb1dc57ad36d20bba1a415b3ee3fb161fe3e9",
+      "path": "RNA/artifacts/feature_scaling/0a00979816e2a48393fe65129b560bb3d8af1748162b9dbea694db0443d3e032",
       "scope": "assay"
     },
     {
-      "artifactId": "458a572dd25715ad6231d8cd75544c47058577a932198a2092896c25249ca204",
+      "artifactId": "14057fec17f7a32da1bf6452493aea912d857fb6bcbf68b853b87037c5811b02",
       "assay": "RNA",
       "kind": "feature_selection",
       "operation": "create_all_features",
-      "path": "RNA/artifacts/feature_selection/458a572dd25715ad6231d8cd75544c47058577a932198a2092896c25249ca204",
+      "path": "RNA/artifacts/feature_selection/14057fec17f7a32da1bf6452493aea912d857fb6bcbf68b853b87037c5811b02",
       "scope": "assay"
     },
     {
-      "artifactId": "f768791cf24445df8195a3e9765b941b2763770786714fd2e8a429f4848ab85a",
+      "artifactId": "bf1f6132d5a140b056f6c228fbef661bb2c325d70417d6c78a14459d0eade7bf",
       "assay": "RNA",
       "kind": "feature_selection",
       "operation": "select_hvgs",
-      "path": "RNA/artifacts/feature_selection/f768791cf24445df8195a3e9765b941b2763770786714fd2e8a429f4848ab85a",
+      "path": "RNA/artifacts/feature_selection/bf1f6132d5a140b056f6c228fbef661bb2c325d70417d6c78a14459d0eade7bf",
       "scope": "assay"
     },
     {
-      "artifactId": "903531d111b6c70114233f7edaac44999a02771701d9983c18fea039f519e558",
+      "artifactId": "84ee582352fc08a63f0ccaab7e4c759e369c12c5e29fc6d2ba5879e6bda0620e",
       "assay": "RNA",
       "kind": "feature_summary",
       "operation": "summarize_rna_features",
-      "path": "RNA/artifacts/feature_summary/903531d111b6c70114233f7edaac44999a02771701d9983c18fea039f519e558",
+      "path": "RNA/artifacts/feature_summary/84ee582352fc08a63f0ccaab7e4c759e369c12c5e29fc6d2ba5879e6bda0620e",
       "scope": "assay"
     },
     {
-      "artifactId": "18c73342452d33012cffd2c716450b44da9fec3c902968a3c8b049a61d59836f",
+      "artifactId": "5b373342b08d8a5842d6e5638577fa83f04d4538114b225f38ae94416fe8cfae",
       "assay": "RNA",
       "kind": "metadata_snapshot",
       "operation": "snapshot_run_metadata",
-      "path": "RNA/artifacts/metadata_snapshot/18c73342452d33012cffd2c716450b44da9fec3c902968a3c8b049a61d59836f",
+      "path": "RNA/artifacts/metadata_snapshot/5b373342b08d8a5842d6e5638577fa83f04d4538114b225f38ae94416fe8cfae",
       "scope": "assay"
     },
     {
-      "artifactId": "a0387b7a398c26b1ad68753000a4362243917d46ab470ac66b3b9f0d610d2c34",
+      "artifactId": "64da533399244cc6860609a0d045f2c25f495ce3a1cb732b6490ea2c59284201",
       "assay": "RNA",
       "kind": "neighbors",
       "operation": "query_neighbors",
-      "path": "RNA/artifacts/neighbors/a0387b7a398c26b1ad68753000a4362243917d46ab470ac66b3b9f0d610d2c34",
+      "path": "RNA/artifacts/neighbors/64da533399244cc6860609a0d045f2c25f495ce3a1cb732b6490ea2c59284201",
       "scope": "assay"
     },
     {
-      "artifactId": "e744a9a39acd917c13e12cb4ca4da8c4586b8ddd8fb46a611f130072323c99ac",
+      "artifactId": "20531b762426ffa97fe04ea860b532d994877b9f4dbdb0f4e3e716daeadf1c6a",
       "assay": "RNA",
       "kind": "normalized",
       "operation": "run_normalization",
-      "path": "RNA/artifacts/normalized/e744a9a39acd917c13e12cb4ca4da8c4586b8ddd8fb46a611f130072323c99ac",
+      "path": "RNA/artifacts/normalized/20531b762426ffa97fe04ea860b532d994877b9f4dbdb0f4e3e716daeadf1c6a",
       "scope": "assay"
     },
     {
-      "artifactId": "66b1230dfb47b357a9d331fa144ba3dbf3e4d25fcc33d2480ca9a52704152a94",
+      "artifactId": "8a72830de1bbb6847a7ebcfc6296eb125c6cc5b11d3cdd7aaf4684568c1942a0",
       "assay": "RNA",
       "kind": "reduction",
       "operation": "run_pca",
-      "path": "RNA/artifacts/reduction/66b1230dfb47b357a9d331fa144ba3dbf3e4d25fcc33d2480ca9a52704152a94",
+      "path": "RNA/artifacts/reduction/8a72830de1bbb6847a7ebcfc6296eb125c6cc5b11d3cdd7aaf4684568c1942a0",
       "scope": "assay"
     }
   ],
@@ -324,34 +324,34 @@
     "ids",
     "names"
   ],
-  "cytearcVersion": "1.3.1.dev208+g8e861f6e7",
+  "cytearcVersion": "1.4.1.dev139+g4e43e6bf9",
   "dataset": "tenx_8K_pbmc_citeseq",
-  "generatedAt": "2026-11-14T01:32:04.232424+00:00",
+  "generatedAt": "2026-11-27T12:57:36.619816+00:00",
   "nCellsActive": 7299,
   "nCellsTotal": 7865,
   "pipelineRuns": [
     {
       "label": "wnn",
       "recipe": "multimodal",
-      "runId": "847dbf937203a0807f54b394aa78b4c2af2ef6502dbd532180b88f90996986de",
+      "runId": "2ad926acf1da462df316b125060d9c5e1b23077897a721684d5ed182a5868644",
       "status": "completed"
     },
     {
       "label": "snn",
       "recipe": "multimodal",
-      "runId": "fcda06bec85a200ac5caf8a44e4c9fe06632b712ac27fddd4ca33dde994fcf50",
+      "runId": "79b1a0cdf6280c0d4ebf4dd7e0fd29f5f8ae55b9021379baea303df5134d4576",
       "status": "completed"
     },
     {
       "label": "adt",
       "recipe": "adt",
-      "runId": "9f91737eca2a73813ee0e13d85afd50a04fcd573cef3c3cc7471cc872a079840",
+      "runId": "e4d9e317792027e1fd2df72818afa107cceacb47b5809cbcc073772cd5a20d32",
       "status": "completed"
     },
     {
       "label": "rna",
       "recipe": "rna",
-      "runId": "8804eec1fd5e56345d95b672c1dc49eed76f73e319f0d31cb9fbaf54dded3bb0",
+      "runId": "202a034c90f5edd92eddf4578e4c5b520256e855ca36ef6a2ea9e3fd42820098",
       "status": "completed"
     }
   ],
@@ -365,5 +365,5 @@
   "sourceFiles": [
     "data.h5"
   ],
-  "storeBytes": 88245838
+  "storeBytes": 88268277
 }
