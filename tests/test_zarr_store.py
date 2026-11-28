@@ -783,7 +783,7 @@ def test_empty_metadata_copy_needs_no_payload_memory(dtype):
 @pytest.mark.parametrize("metadata_path", ["cellData", "RNA/featureData"])
 @pytest.mark.parametrize("selected_rows", [False, True])
 def test_hf_metadata_copy_reuses_one_listing(
-    tmp_path, monkeypatch, metadata_path, selected_rows
+    tmp_path, monkeypatch, hub_offline, metadata_path, selected_rows
 ):
     from huggingface_hub import BucketFile, HfFileSystem
     from zarr.storage import FsspecStore
@@ -809,11 +809,15 @@ def test_hf_metadata_copy_reuses_one_listing(
 
     def open_file(path, mode="rb", **options):
         # Keep HF's real directory-cache lookup, serving actual Zarr bytes locally.
+        # From huggingface_hub 2.5.0, the lookup asks the bucket about a key
+        # that the cached listing lacks, such as the Zarr 2 keys that Zarr
+        # looks for when it opens a group.
         fs.info(path)
         resolved = fs.resolve_path(path)
         return hub.path(resolved.path, resolved.bucket_id).open(mode)
 
     monkeypatch.setattr(fs._api, "list_bucket_tree", list_tree)
+    monkeypatch.setattr(fs._api, "get_bucket_paths_info", hub.get_bucket_paths_info)
     monkeypatch.setattr(fs, "_open", open_file)
     store = FsspecStore.from_mapper(
         fs.get_mapper(f"hf://buckets/{bucket_id}/data.zarr"), read_only=True
@@ -830,6 +834,8 @@ def test_hf_metadata_copy_reuses_one_listing(
         target["values"][:], values if rows is None else values[rows]
     )
     prefix = f"data.zarr/{metadata_path}"
+    # Every key that the copy reads is in a listing, so it looks up none.
+    assert [call for call in hub.calls if call[0] != "list_bucket_tree"] == []
     assert all(
         call[2] == prefix or call[2].startswith(prefix + "/") for call in hub.calls
     )

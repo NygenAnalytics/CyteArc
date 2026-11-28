@@ -11,7 +11,7 @@ import os
 import shutil
 import socket
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -195,6 +195,24 @@ class FakeHub:
             if path.is_file()
             else bucket_folder(path.relative_to(base).as_posix())
             for path in entries
+        ]
+
+    def get_bucket_paths_info(
+        self,
+        bucket_id: str,
+        paths: Iterable[str],
+        *,
+        token: str | bool | None = None,
+    ) -> list[BucketFile]:
+        # Like Hugging Face's function, answer files only and leave out the
+        # paths that name none.
+        paths = list(paths)
+        self.calls.append(("get_bucket_paths_info", bucket_id, paths, token))
+        self._run_hooks("get_bucket_paths_info", bucket_id, paths)
+        return [
+            bucket_file(path, self.path(path, bucket_id).stat().st_size)
+            for path in paths
+            if self.path(path, bucket_id).is_file()
         ]
 
     def download_bucket_files(
