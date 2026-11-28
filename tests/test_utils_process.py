@@ -253,6 +253,30 @@ _PROC_TREES = {
         100: (1, None, {100: [101]}),
         101: (100, None, {101: []}),
     },
+    # gVisor, which runs Modal's containers, lists every thread of a child
+    # process among the children, and each thread's status reports its whole
+    # process: threads 102 and 103 belong to process 101, thread 103 started
+    # process 110, and thread 111 belongs to it.
+    "sandbox_threads": {
+        100: (
+            1,
+            "Tgid:\t100\nVmRSS:\t10 kB\nThreads:\t2\n",
+            {100: [101, 102, 103], 104: []},
+        ),
+        **{
+            pid: (
+                100,
+                "Tgid:\t101\nVmRSS:\t20 kB\nThreads:\t3\n",
+                {101: [], 102: [], 103: [110, 111]},
+            )
+            for pid in (101, 102, 103)
+        },
+        **{
+            pid: (101, "Tgid:\t110\nVmRSS:\t30 kB\nThreads:\t2\n", {110: [], 111: []})
+            for pid in (110, 111)
+        },
+        200: (1, "Tgid:\t200\nVmRSS:\t999 kB\nThreads:\t1\n", {200: []}),
+    },
 }
 
 
@@ -298,6 +322,128 @@ def test_process_tree_walk_reads_only_the_tree(tmp_path: Path, monkeypatch) -> N
 
     assert total == 1024**2 + (2 + 3 + 4) * 1024
     assert sorted(read) == ["100", "101", "102", "103", "104"]
+
+
+def test_process_tree_counts_each_process_once_when_its_threads_are_listed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    proc_root = tmp_path / "proc"
+    _write_proc_tree(proc_root, _PROC_TREES["sandbox_threads"])
+    listed_by: list[str] = []
+    read_bytes = process_module._read_bytes
+
+    def recording_read_bytes(path: Path) -> bytes:
+        if path.name == "children":
+            listed_by.append(path.parents[2].name)
+        return read_bytes(path)
+
+    monkeypatch.setattr(process_module, "_read_bytes", recording_read_bytes)
+    walked = process_module._read_process_tree(100, proc_root=proc_root)
+    children_files = set(listed_by)
+    scanned = process_module._read_process_tree(
+        100, proc_root=proc_root, list_pids=process_module._default_list_pids
+    )
+
+    # The root and processes 101 and 110 count once each, 10 + 20 + 30 kB and
+    # 2 + 3 + 2 threads; adding every listed thread would give 130 kB and 15.
+    assert walked == scanned
+    assert walked is not None
+    assert (walked.rss_bytes, walked.threads) == (60 * 1024, 7)
+    assert process_module._tree_pids_by_children(proc_root, 100) == {100, 101, 110}
+    # The walk reads the children files of processes only, so its cost
+    # follows the processes rather than each thread's copy of the listing.
+    assert children_files == {"100", "101", "110"}
+
+
+def test_process_tree_reaches_a_process_through_a_listed_thread_alone(
+    tmp_path: Path,
+) -> None:
+    proc_root = tmp_path / "proc"
+    tree = dict(_PROC_TREES["sandbox_threads"])
+    # The root's children file names only thread 103 of process 101.
+    tree[100] = (1, "Tgid:\t100\nVmRSS:\t10 kB\nThreads:\t2\n", {100: [103]})
+    _write_proc_tree(proc_root, tree)
+
+    assert process_module._tree_pids_by_children(proc_root, 100) == {100, 101, 110}
+    assert read_process_tree_rss_bytes(100, proc_root=proc_root) == 60 * 1024
+
+
+def test_process_tree_walk_ends_when_listed_threads_name_the_root_or_each_other(
+    tmp_path: Path,
+) -> None:
+    proc_root = tmp_path / "proc"
+    _write_proc_tree(
+        proc_root,
+        {
+            # The root's own thread 104 is listed among its children, and IDs
+            # 101 and 102 each name the other as their process.
+            100: (1, "Tgid:\t100\nVmRSS:\t10 kB\n", {100: [104, 101, 102]}),
+            104: (1, "Tgid:\t100\nVmRSS:\t10 kB\n", {100: [], 104: []}),
+            101: (100, "Tgid:\t102\nVmRSS:\t20 kB\n", {101: []}),
+            102: (100, "Tgid:\t101\nVmRSS:\t30 kB\n", {102: []}),
+        },
+    )
+
+    assert process_module._tree_pids_by_children(proc_root, 100) == {100}
+    assert read_process_tree_rss_bytes(100, proc_root=proc_root) == 10 * 1024
+    assert (
+        read_process_tree_rss_bytes(
+            100, proc_root=proc_root, list_pids=process_module._default_list_pids
+        )
+        == 10 * 1024
+    )
+
+
+def test_process_tree_counts_each_descendant_cpu_time_once(
+    tmp_path: Path, monkeypatch
+) -> None:
+    proc_root = tmp_path / "proc"
+    _write_proc_tree(proc_root, _PROC_TREES["sandbox_threads"])
+    # A thread's stat file, like its status, reports its whole process.
+    for pid, ticks in {101: 300, 102: 300, 103: 300, 110: 50, 111: 50}.items():
+        stat = f"{pid} (p) S 1 1 1 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0"
+        (proc_root / str(pid) / "stat").write_text(stat)
+    monkeypatch.setattr(process_module, "_clock_ticks_per_second", lambda: 100)
+
+    reading = process_module._read_process_tree(
+        100, proc_root=proc_root, descendant_cpu=True
+    )
+
+    # 3.5 s for processes 101 and 110; adding each listed thread would give 10 s.
+    assert reading is not None
+    assert reading.descendant_cpu_seconds == pytest.approx((300 + 50) / 100)
+
+
+def test_sampler_counts_a_child_once_when_its_threads_are_listed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = os.getpid()
+    child, thread = root + 1, root + 2
+    child_status = f"Tgid:\t{child}\nVmRSS:\t40 kB\nThreads:\t2\n"
+    proc_root = tmp_path / "proc"
+    _write_proc_tree(
+        proc_root,
+        {
+            root: (
+                1,
+                f"Tgid:\t{root}\nVmRSS:\t8 kB\nThreads:\t2\n",
+                {root: [child, thread]},
+            ),
+            child: (root, child_status, {child: [], thread: []}),
+            thread: (root, child_status, {child: [], thread: []}),
+        },
+    )
+    monkeypatch.setattr(process_module, "_PROC_ROOT", proc_root)
+    monkeypatch.setattr(process_module, "_has_child_processes", lambda: True)
+
+    with sample_process_resources(interval_seconds=3600.0) as measurement:
+        pass
+
+    # What a pipeline run's report records: 8 + 40 kB and 2 + 2 threads, where
+    # counting the listed thread as a process would give 88 kB and 6 threads.
+    final = measurement()
+    assert final.peak_bytes == 48 * 1024
+    assert final.threads_peak == 4
 
 
 def test_process_tree_walk_skips_processes_and_threads_that_exited(
@@ -847,7 +993,14 @@ def test_a_delayed_sample_leaves_one_long_interval_and_exact_totals() -> None:
 
 def test_proc_files_parse_into_threads_cpu_ticks_and_network_bytes() -> None:
     status = "Name:\tpython\nPPid:\t1\nThreads:\t12\nVmRSS:\t2048 kB\n"
-    assert process_module._parse_proc_status(status) == (1, 2 * 1024**2, 12)
+    assert process_module._parse_proc_status(status) == (1, 2 * 1024**2, 12, None)
+    # Tgid names the process that a thread belongs to; no process has ID 0.
+    assert (
+        process_module._parse_proc_status(f"Tgid:\t40\n{status}").thread_group_id == 40
+    )
+    for tgid in ("0", "-3", "x"):
+        parsed = process_module._parse_proc_status(f"Tgid:\t{tgid}\n{status}")
+        assert parsed.thread_group_id is None
     # The command name may hold spaces and parentheses; fields 14 to 17 are
     # the process's user and system ticks and those of children it waited for.
     stat = "1234 (py (x) y) S 1 1234 1234 0 -1 4194560 100 0 0 0 250 50 7 3 20 0"
