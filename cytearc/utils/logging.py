@@ -8,9 +8,11 @@ from typing import Any
 
 from loguru import logger as _loguru_logger
 
-_CYTEARC_RECORD = "cytearc"
+# The record extra that names the library that logged a record. scarf marks
+# its records with the same key, so each library's sink shows only its own.
+_LIBRARY_EXTRA = "library"
 
-logger = _loguru_logger.bind(**{_CYTEARC_RECORD: True})
+logger = _loguru_logger.bind(**{_LIBRARY_EXTRA: "cytearc"})
 """Loguru's logger, marking each record that CyteArc logs through it."""
 
 
@@ -90,7 +92,7 @@ def _log_format() -> str:
 
 def _cytearc_record(record: Any) -> bool:
     """Return whether CyteArc logged ``record``, the only records its sink shows."""
-    return record["extra"].get(_CYTEARC_RECORD) is True
+    return bool(record["extra"].get(_LIBRARY_EXTRA) == "cytearc")
 
 
 _LOGURU_FILTER = os.environ.get("LOGURU_FILTER")
@@ -99,11 +101,12 @@ _LOGURU_FILTER = os.environ.get("LOGURU_FILTER")
 def _other_record(record: Any) -> bool:
     """Return whether loguru's default handler shows ``record``.
 
-    That handler shows every record that CyteArc did not log, as filtered by
-    ``LOGURU_FILTER``, a module name whose records and whose submodules'
-    records it keeps.
+    That handler leaves out every record marked with a ``library`` extra,
+    whatever library it names, since that library's own sink shows it. It
+    shows the other records as filtered by ``LOGURU_FILTER``, a module name
+    whose records and whose submodules' records it keeps.
     """
-    if _cytearc_record(record):
+    if _LIBRARY_EXTRA in record["extra"]:
         return False
     if not _LOGURU_FILTER:
         return True
@@ -152,16 +155,17 @@ def _install_cytearc_handler() -> None:
     )
 
 
-def _leave_cytearc_records_out_of_loguru_default() -> None:
-    """Keep loguru's default handler for other code, without CyteArc's records.
+def _leave_library_records_out_of_loguru_default() -> None:
+    """Keep loguru's default handler for other code, without libraries' records.
 
     Loguru prints every record on stderr through its default handler 0 until
-    an application removes it. CyteArc shows its own records on stdout, so
-    that handler would print them a second time. When the handler is still
-    installed, it is replaced by one with the same sink and settings that
-    leaves out CyteArc's records; other code keeps its stderr output, level,
-    and format. An application that removed it manages its own handlers, and
-    they are not touched.
+    an application removes it. CyteArc shows its own records on stdout, and
+    scarf shows its records through its own sink, so that handler would print
+    them a second time. When the handler is still installed, it is replaced by
+    one with the same sink and settings that leaves out every record marked
+    with a ``library`` extra; other code keeps its stderr output, level, and
+    format. An application that removed it manages its own handlers, and they
+    are not touched.
     """
     try:
         logger.remove(0)
@@ -181,7 +185,7 @@ def _resolve_level(level: str | None) -> str:
         ) from error
 
 
-_leave_cytearc_records_out_of_loguru_default()
+_leave_library_records_out_of_loguru_default()
 _install_cytearc_handler()
 
 

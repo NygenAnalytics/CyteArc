@@ -92,13 +92,7 @@ mapping. `configure_output(stdlib=False)` restores the stdout sink, or the file 
 `set_verbosity(filepath=...)` chose, and `set_verbosity()` also ends the bridge, because it selects
 stdout or a file. Importing CyteArc does not change the standard-library logging configuration.
 
-CyteArc's sink shows only the records that CyteArc logs, and `configure_output` and
-`set_verbosity` change only that sink, so an application or library that also logs with loguru
-keeps its own handlers, levels, and formats. Loguru prints every record on stderr through its
-default handler until an application removes that handler; while it is still installed, importing
-CyteArc's logging replaces it with a handler of the same sink and settings, including
-`LOGURU_LEVEL`, `LOGURU_FORMAT`, and `LOGURU_FILTER`, that leaves out CyteArc's records, which
-CyteArc's sink already shows. Handlers that an application added receive CyteArc's records as well.
+CyteArc's sink shows only the records that CyteArc logs, which carry `library="cytearc"` in their `extra` mapping, and `configure_output` and `set_verbosity` change only that sink, so an application or library that also logs with loguru keeps its own handlers, levels, and formats. Loguru prints every record on stderr through its default handler until an application removes that handler; while it is still installed, importing CyteArc's logging replaces it with a handler of the same sink and settings, including `LOGURU_LEVEL`, `LOGURU_FORMAT`, and `LOGURU_FILTER`, that leaves out every record whose `extra` mapping has a `library` key, whatever library it names. A library that marks its records this way, as CyteArc and scarf do, shows them through its own sink, so the default handler would otherwise print them a second time. Handlers that an application added receive CyteArc's records as well.
 
 ```{eval-rst}
 .. py:data:: cytearc.logger

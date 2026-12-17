@@ -240,6 +240,23 @@ cytearc.logger.info("cytearc")
     assert result.stdout.splitlines() == ["INFO: cytearc"]
 
 
+def test_the_replaced_default_handler_leaves_out_scarf_records():
+    code = """
+from loguru import logger
+import cytearc.utils.logging
+
+logger.bind(library="scarf").warning("scarf warning")
+logger.warning("host warning")
+"""
+    result = _run_isolated(code)
+    errors = _stderr_lines(result)
+
+    # scarf shows its records through its own sink, so the replaced default
+    # handler leaves them out, and CyteArc's sink shows only CyteArc's records.
+    assert len(errors) == 1 and errors[0].endswith(" - host warning")
+    assert result.stdout == ""
+
+
 def test_default_handler_filter_keeps_only_other_code_records(monkeypatch):
     import cytearc.utils.logging as cytearc_logging
 
@@ -249,12 +266,15 @@ def test_default_handler_filter_keeps_only_other_code_records(monkeypatch):
     keeps = cytearc_logging._other_record
     monkeypatch.setattr(cytearc_logging, "_LOGURU_FILTER", None)
     assert keeps(record("host"))
-    assert not keeps(record("host", cytearc=True))
+    assert not keeps(record("host", library="cytearc"))
+    # The key marks a library's record whatever library it names.
+    assert not keeps(record("host", library="anylib"))
     monkeypatch.setattr(cytearc_logging, "_LOGURU_FILTER", "")
     assert keeps(record(None))
     monkeypatch.setattr(cytearc_logging, "_LOGURU_FILTER", "hostapp")
     assert keeps(record("hostapp")) and keeps(record("hostapp.sub"))
     assert not keeps(record("hostapplication"))
     assert not keeps(record(None))
-    assert cytearc_logging._cytearc_record(record("anything", cytearc=True))
+    assert cytearc_logging._cytearc_record(record("anything", library="cytearc"))
+    assert not cytearc_logging._cytearc_record(record("cytearc", library="scarf"))
     assert not cytearc_logging._cytearc_record(record("cytearc.storage"))
