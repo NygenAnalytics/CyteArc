@@ -248,15 +248,17 @@ def test_the_replaced_default_handler_leaves_out_scarf_records():
 from loguru import logger
 import cytearc.utils.logging
 
-logger.bind(library="scarf").warning("scarf warning")
-logger.warning("host warning")
+logger.bind(emitting_library="scarf").warning("scarf warning")
+logger.warning("host warning for {library}", library="RNA")
 """
     result = _run_isolated(code)
     errors = _stderr_lines(result)
 
     # scarf shows its records through its own sink, so the replaced default
     # handler leaves them out, and CyteArc's sink shows only CyteArc's records.
-    assert len(errors) == 1 and errors[0].endswith(" - host warning")
+    # The host's record stays, though loguru keeps its library keyword as an
+    # extra.
+    assert len(errors) == 1 and errors[0].endswith(" - host warning for RNA")
     assert result.stdout == ""
 
 
@@ -269,15 +271,16 @@ def test_default_handler_filter_keeps_only_other_code_records(monkeypatch):
     keeps = cytearc_logging._other_record
     monkeypatch.setattr(cytearc_logging, "_LOGURU_FILTER", None)
     assert keeps(record("host"))
-    assert not keeps(record("host", library="cytearc"))
+    assert not keeps(record("host", emitting_library="cytearc"))
     # The key marks a library's record whatever library it names.
-    assert not keeps(record("host", library="anylib"))
+    assert not keeps(record("host", emitting_library="anylib"))
     monkeypatch.setattr(cytearc_logging, "_LOGURU_FILTER", "")
     assert keeps(record(None))
     monkeypatch.setattr(cytearc_logging, "_LOGURU_FILTER", "hostapp")
     assert keeps(record("hostapp")) and keeps(record("hostapp.sub"))
     assert not keeps(record("hostapplication"))
     assert not keeps(record(None))
-    assert cytearc_logging._cytearc_record(record("anything", library="cytearc"))
-    assert not cytearc_logging._cytearc_record(record("cytearc", library="scarf"))
-    assert not cytearc_logging._cytearc_record(record("cytearc.storage"))
+    is_cytearc = cytearc_logging._cytearc_record
+    assert is_cytearc(record("anything", emitting_library="cytearc"))
+    assert not is_cytearc(record("cytearc", emitting_library="scarf"))
+    assert not is_cytearc(record("cytearc.storage"))

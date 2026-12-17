@@ -10,7 +10,9 @@ from loguru import logger as _loguru_logger
 
 # The record extra that names the library that logged a record. scarf marks
 # its records with the same key, so each library's sink shows only its own.
-_LIBRARY_EXTRA = "library"
+# Loguru also stores a logging call's format keywords as extras, so the key is
+# one that host code is unlikely to pass as a keyword.
+_LIBRARY_EXTRA = "emitting_library"
 
 logger = _loguru_logger.bind(**{_LIBRARY_EXTRA: "cytearc"})
 """Loguru's logger, marking each record that CyteArc logs through it."""
@@ -101,9 +103,9 @@ _LOGURU_FILTER = os.environ.get("LOGURU_FILTER")
 def _other_record(record: Any) -> bool:
     """Return whether loguru's default handler shows ``record``.
 
-    That handler leaves out every record marked with a ``library`` extra,
-    whatever library it names, since that library's own sink shows it. It
-    shows the other records as filtered by ``LOGURU_FILTER``, a module name
+    That handler leaves out every record marked with an ``emitting_library``
+    extra, whatever library it names, since that library's own sink shows it.
+    It shows the other records as filtered by ``LOGURU_FILTER``, a module name
     whose records and whose submodules' records it keeps.
     """
     if _LIBRARY_EXTRA in record["extra"]:
@@ -163,9 +165,9 @@ def _leave_library_records_out_of_loguru_default() -> None:
     scarf shows its records through its own sink, so that handler would print
     them a second time. When the handler is still installed, it is replaced by
     one with the same sink and settings that leaves out every record marked
-    with a ``library`` extra; other code keeps its stderr output, level, and
-    format. An application that removed it manages its own handlers, and they
-    are not touched.
+    with an ``emitting_library`` extra; other code keeps its stderr output,
+    level, and format. An application that removed it manages its own
+    handlers, and they are not touched.
     """
     try:
         logger.remove(0)
