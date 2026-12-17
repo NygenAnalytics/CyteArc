@@ -224,9 +224,12 @@ logger.remove(host)
 
 
 def test_the_replaced_default_handler_honors_loguru_filter():
+    # The logging module is imported before the host logs, so the replaced
+    # handler filters the host's records; cytearc's lazy facade alone would
+    # load it only at the first use of cytearc.logger.
     code = """
 from loguru import logger
-import cytearc
+import cytearc.utils.logging
 
 logger.patch(lambda record: record.update(name="hostapp.sub")).info("kept")
 logger.patch(lambda record: record.update(name="hostapplication")).info("other")
