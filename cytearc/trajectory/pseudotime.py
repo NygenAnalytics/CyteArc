@@ -44,11 +44,15 @@ _SYMMETRY_CHECK_PRODUCTS = 2
 # The largest error, as _solution_error estimates it, of a solution that
 # pba_potential accepts. It was chosen on 1,656 systems of 12 to 400 cells whose
 # parts are joined by links of 1e-30 to 1, each solved at seven tolerances and
-# compared with a solve in 300-bit arithmetic. No accepted potential was off by
-# more than 3.2% of its range at a solver_tol of 1e-6 or tighter, and at machine
-# precision no link of 1e-11 or stronger was refused. At 0.1, potentials off by
-# up to 42% passed. Neighbor graphs of 3,696 to 1,000,000 cells, solved to machine
-# precision, are estimated below 1e-10.
+# compared with a solve in 300-bit arithmetic. None of their accepted potentials
+# was off by more than 3.2% of its range at a solver_tol of 1e-6 or tighter. At
+# 0.1, potentials off by up to 42% passed.
+#
+# The weakest link that a solve can follow grows with the graph. At machine
+# precision, two neighbor graphs joined by one link are refused at 1e-11 of the
+# other weights with 400 cells in all, at 1e-10 with 6,000 and at 1e-9 with 60,000,
+# and links ten times stronger are scored to within 0.6%. Neighbor graphs of 3,696
+# to 1,000,000 cells without such links are estimated below 1e-10.
 _MOST_SOLUTION_ERROR = 0.03
 
 
@@ -634,6 +638,16 @@ def _solution_error(
     - ``2 eps x.x / b.x``, the rounding of ``L_sym x`` divided by the
       eigenvalue of ``L_sym`` along ``x``, which is as small as the links are
       weak.
+
+    After thousands of iterations, the first can be the only one that shows a
+    wrong ``x``. MINRES ends a solve once ``eps |L_sym| |x|`` reaches ``|b|``,
+    and its estimate of ``|L_sym|`` grows with the iterations, so ``x`` can
+    stay too small for its rounding to pass the limit.
+
+    None of the three shows an error across a link that ``b`` sends little
+    over. Between two neighbor graphs of 3,000 cells, wrong potentials passed
+    when 1e-6 or less of what the sources send crossed the link at machine
+    precision, and 1e-2 or less at a ``solver_tol`` of 1e-6.
     """
     residual = right_hand_side - laplacian(solution)
     size, left = solution @ solution, residual @ residual
@@ -676,10 +690,12 @@ def pba_potential(
     progress bar with its products and logs their count at INFO level every
     30 seconds.
 
-    The solution's error is estimated, and a potential whose error could pass
-    3% is refused. Parts of a graph that only links of about 1e-12 of the
-    other weights or weaker join have no potential that float64 arithmetic can
-    find, and a loose ``solver_tol`` loses stronger links too.
+    The solution's error is estimated, and a potential estimated to be off by
+    more than 3% is refused. That happens where parts of a graph are joined
+    only by links too weak for float64 arithmetic: about 1e-11 of the other
+    weights or weaker among 400 cells, and 1e-9 among 60,000. A set
+    ``solver_tol`` loses stronger links too, and the estimate misses that where
+    sources and sinks lie in one part and send little to the other.
 
     Raises:
         TypeError: If the graph is not a SciPy sparse matrix.
@@ -1038,7 +1054,7 @@ def compute_pseudotime(
             one with the most source cells, or ``"error"`` to refuse the graph.
         solver_tol: Tolerance of the solve, machine precision when None. An
             untruncated potential that is estimated to be off by more than 3%
-            is refused.
+            is refused, and the estimate can miss an error of a set tolerance.
         max_iterations: Bound of the solve, SciPy's default when None.
 
     Returns:

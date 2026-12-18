@@ -1530,14 +1530,14 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 machine precision. For ``method="untruncated"`` it is MINRES's
                 ``rtol``: the solve stops once its residual falls below
                 ``solver_tol`` times the estimated norms of the symmetric
-                Laplacian and of its solution, the potential's error grows
-                smoothly with it, and a potential estimated to be off by more
-                than 3% is refused. For ``method="truncated"`` it is the relative
-                tolerance of the singular values, passed to ``svds`` as
-                ``tol``; a looser tolerance can end the search before it finds
-                the smallest singular values, so the potential can lose modes,
-                and a result without the null mode is refused. A set tolerance
-                is recorded.
+                Laplacian and of its solution. A potential estimated to be off
+                by more than 3% is refused, and the estimate can miss an error
+                of a set tolerance. For ``method="truncated"`` it is the
+                relative tolerance of the singular values, passed to ``svds``
+                as ``tol``; a looser tolerance can end the search before it
+                finds the smallest singular values, so the potential can lose
+                modes, and a result without the null mode is refused. A set
+                tolerance is recorded.
             max_iterations: Bound of the solve: MINRES iterations, one product
                 with the Laplacian each, or for ``method="truncated"`` the
                 implicit restarts of ``svds``, passed as ``maxiter``. None, the

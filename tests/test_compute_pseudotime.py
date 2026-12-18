@@ -995,6 +995,29 @@ def test_parts_joined_by_a_link_that_float64_cannot_follow_are_refused(link):
     assert trajectory.artifacts("pseudotime") == []
 
 
+def test_a_long_solve_is_refused_only_across_a_weak_link():
+    # MINRES takes about 8,000 iterations on this path, whose weights span three
+    # orders of magnitude.
+    weights = 10.0 ** np.random.default_rng(1).uniform(-3, 0, 1999)
+    vector = np.repeat([-1.0, 1.0], 1000)
+    computed = compute_pseudotime(_path(range(2000), 2000, weights), ss_vec=vector)
+
+    # Over each link of a path, V rises by the flow across it divided by its weight,
+    # and the flow is what the cells before the link take up.
+    degree = np.append(weights, 0.0) + np.append(0.0, weights)
+    taken_up = degree * (vector - degree * (degree @ vector) / (degree @ degree))
+    rises = -np.cumsum(taken_up)[:-1] / weights
+    potential = np.append(0.0, np.cumsum(rises))
+    expected = (potential - potential.min()) / np.ptp(potential)
+    np.testing.assert_allclose(computed, expected, rtol=0.0, atol=1e-8)
+
+    # Across a weak link MINRES also reports success, with a solution whose rounding
+    # looks harmless, and scores either half higher by chance.
+    weights[999] = 1e-16
+    with pytest.raises(ValueError, match="estimated relative error is"):
+        compute_pseudotime(_path(range(2000), 2000, weights), ss_vec=vector)
+
+
 @pytest.mark.parametrize("wrong", [0.0, -1.0, 0.9])
 def test_a_solution_that_the_solver_gets_wrong_is_refused(
     scarf_graph, scarf_cells, monkeypatch, wrong
@@ -1094,7 +1117,7 @@ def test_a_reversed_solution_is_refused_at_every_tolerance(solver_tol):
 
 @pytest.mark.parametrize("sizes", [[6, 6], [9, 4], [5, 5, 5]], ids=str)
 @pytest.mark.parametrize("solver_tol", [None, 1e-12, 1e-10, 1e-8, 1e-6])
-def test_no_wrong_pseudotime_is_returned_whatever_the_links_weigh(sizes, solver_tol):
+def test_a_pseudotime_across_weak_links_is_right_or_refused(sizes, solver_tol):
     scored = set()
     for exponent in (-30, -17, -16, -15, -14, -13, -12, -11, -10, -8, -6, -3):
         graph = _chain(sizes, 10.0**exponent)
