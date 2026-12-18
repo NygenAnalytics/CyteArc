@@ -920,6 +920,14 @@ def _both_ways(weight: float) -> csr_matrix:
     return csr_matrix(dense)
 
 
+def _in_halves_that_overflow() -> csr_matrix:
+    """Return the path of five cells with two entries for each weight, each the largest."""
+    largest = np.full(2 * _FIVE.nnz, np.finfo(np.float64).max)
+    return csr_matrix(
+        (largest, np.repeat(_FIVE.indices, 2), 2 * _FIVE.indptr), shape=(5, 5)
+    )
+
+
 def _malformed() -> csr_matrix:
     graph = _FIVE.copy()
     graph.indices[0] = 99
@@ -1037,6 +1045,12 @@ _REFUSED: dict[str, tuple[Any, dict[str, Any], type[Exception], str]] = {
         ValueError,
         "ss_vec must contain only finite values",
     ),
+    "vector-with-a-masked-value": (
+        _FIVE,
+        {"ss_vec": np.ma.masked_array([-1.0, 0, 7.0, 0, 1.0], mask=[0, 0, 1, 0, 0])},
+        ValueError,
+        "ss_vec must contain only finite values",
+    ),
     "unbalanced-vector": (
         _FIVE,
         {"ss_vec": [-1.0, 0, 0, 0, 2.0]},
@@ -1100,6 +1114,12 @@ _REFUSED: dict[str, tuple[Any, dict[str, Any], type[Exception], str]] = {
         _LABELED,
         ValueError,
         "Graph weights must be finite",
+    ),
+    "entries-that-overflow-when-summed": (
+        _in_halves_that_overflow(),
+        _LABELED,
+        ValueError,
+        "^Duplicate entries of graph add up to more than float64 holds$",
     ),
     "three-cells": (
         _path(range(3), 3),

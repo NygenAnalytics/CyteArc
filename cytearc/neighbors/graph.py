@@ -697,6 +697,42 @@ def validate_graph_weights(graph: csr_matrix) -> None:
         raise ValueError("Graph weights must be non-negative")
 
 
+def canonical_graph_copy(graph: csr_matrix) -> csr_matrix:
+    """Return a float64 copy of a symmetric graph in canonical format, or refuse it.
+
+    Duplicate entries are summed and stored zeros dropped: SciPy's component
+    search follows a stored zero as an edge, and the walk does not. The
+    caller's matrix is only read, since SciPy trims the arrays of a matrix
+    whose format it checks, which another thread that shares it would see. The
+    copy is checked before its entries are summed, which SciPy's own cast to
+    float64 would do first.
+    """
+    if isinstance(graph, csr_matrix) and graph.data.dtype.kind in "buif":
+        weights = graph.data.astype(np.float64)
+        try:
+            graph = csr_matrix(
+                (weights, graph.indices.copy(), graph.indptr.copy()), shape=graph.shape
+            )
+        except ValueError as exc:
+            raise ValueError("graph has invalid CSR structure") from exc
+    validate_graph_weights(graph)
+    if graph.shape[0] != graph.shape[1]:
+        raise ValueError(
+            "graph must be square, with a row and a column for each cell, but its "
+            f"shape is {graph.shape}"
+        )
+    graph.sum_duplicates()
+    if not np.isfinite(graph.data).all():
+        raise ValueError("Duplicate entries of graph add up to more than float64 holds")
+    graph.eliminate_zeros()
+    if csr_symmetry_error(graph.indptr, graph.indices, graph.data, True):
+        raise ValueError(
+            "graph must be symmetric, with the same weight on each edge in both "
+            "directions; (graph + graph.T) / 2 removes differences due to rounding"
+        )
+    return graph
+
+
 @njit(cache=True, nogil=True)
 def csr_symmetry_error(
     indptr: np.ndarray,

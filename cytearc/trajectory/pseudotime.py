@@ -16,7 +16,7 @@ from scipy.sparse.linalg import (
 )
 
 from ..neighbors.diffusion import inverse_degree_diagonal
-from ..neighbors.graph import csr_symmetry_error, validate_graph_weights
+from ..neighbors.graph import canonical_graph_copy
 from ..utils.arguments import (
     float_argument,
     integer_argument,
@@ -181,7 +181,7 @@ def validate_source_sink_vector(
         raise ValueError(
             f"Size mismatch between {context} ({vector.shape[0]}) and graph ({n_cells})"
         )
-    if not np.isfinite(vector).all():
+    if np.ma.is_masked(values) or not np.isfinite(vector).all():
         raise ValueError(f"{context} must contain only finite values")
 
     if not _sums_to_zero(vector):
@@ -1013,40 +1013,6 @@ def solve_pseudotime(
     return pseudotime
 
 
-def _own_graph(graph: csr_matrix) -> csr_matrix:
-    """Return a float64 copy of a symmetric graph in canonical format, or refuse it.
-
-    Duplicate entries are summed and stored zeros dropped: SciPy's component
-    search follows a stored zero as an edge, and the walk does not. The
-    caller's matrix is only read, since SciPy trims the arrays of a matrix
-    whose format it checks, which another thread that shares it would see. The
-    copy is checked before its entries are summed, which SciPy's own cast to
-    float64 would do first.
-    """
-    if isinstance(graph, csr_matrix) and graph.data.dtype.kind in "buif":
-        weights = graph.data.astype(np.float64)
-        try:
-            graph = csr_matrix(
-                (weights, graph.indices.copy(), graph.indptr.copy()), shape=graph.shape
-            )
-        except ValueError as exc:
-            raise ValueError("graph has invalid CSR structure") from exc
-    validate_graph_weights(graph)
-    if graph.shape[0] != graph.shape[1]:
-        raise ValueError(
-            "graph must be square, with a row and a column for each cell, but its "
-            f"shape is {graph.shape}"
-        )
-    graph.sum_duplicates()
-    graph.eliminate_zeros()
-    if csr_symmetry_error(graph.indptr, graph.indices, graph.data, True):
-        raise ValueError(
-            "graph must be symmetric, with the same weight on each edge in both "
-            "directions; (graph + graph.T) / 2 removes differences due to rounding"
-        )
-    return graph
-
-
 def compute_pseudotime(
     graph: csr_matrix,
     *,
@@ -1129,7 +1095,7 @@ def compute_pseudotime(
     )
     source_labels = list(parameters["sources"])
     sink_labels = list(parameters["sinks"])
-    graph = _own_graph(graph)
+    graph = canonical_graph_copy(graph)
     n_cells = int(graph.shape[0])
     cell_values: pd.Series | np.ndarray
     if ss_vec is None:
