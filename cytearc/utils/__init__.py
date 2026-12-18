@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     )
     from cytearc.utils.logging import (
         configure_output as configure_output,
+        host_output as host_output,
         logger as logger,
         set_verbosity as set_verbosity,
     )
@@ -32,6 +33,7 @@ __all__ = [
     "tqdmbar",
     "tqdm_params",
     "configure_output",
+    "host_output",
     "set_verbosity",
     "rescale_array",
     "clean_array",
@@ -50,6 +52,7 @@ __getattr__, __dir__ = _lazy_facade(
         "tqdmbar": ".progress",
         "tqdm_params": ".progress",
         "configure_output": ".logging",
+        "host_output": ".logging",
         "set_verbosity": ".logging",
         "rescale_array": ".arrays",
         "clean_array": ".arrays",

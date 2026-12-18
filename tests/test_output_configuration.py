@@ -1,13 +1,24 @@
+import asyncio
+import inspect
 import io
 import json
 import re
 import subprocess
 import sys
+import threading
+from collections.abc import Iterator
 
 import pytest
+from loguru import logger as host_logger
 
-from cytearc.utils import configure_output, logger, set_verbosity
-from cytearc.utils.logging import _config, _OutputConfig, progress_enabled
+from cytearc.storage.parallel import _imap_ordered
+from cytearc.utils import configure_output, host_output, logger, set_verbosity, tqdmbar
+from cytearc.utils.logging import (
+    _config,
+    _OutputConfig,
+    collect_warnings,
+    progress_enabled,
+)
 from tests.conftest import quiet_cytearc_output
 
 
@@ -116,6 +127,153 @@ def test_quieting_the_output_keeps_only_errors_on_stderr(tmp_path, monkeypatch):
 def test_configure_output_requires_boolean_settings(setting):
     with pytest.raises(TypeError, match=f"^{setting} must be a boolean or None$"):
         configure_output(**{setting: 1})
+
+
+@pytest.fixture
+def host_lines() -> Iterator[list[str]]:
+    """The lines of a host library's sink, which shows its own records from WARNING."""
+    lines: list[str] = []
+    sink = host_logger.add(
+        lambda message: lines.append(str(message).rstrip("\n")),
+        level="WARNING",
+        format="{level}: {message}",
+        filter=lambda record: record["extra"].get("emitting_library") == "host",
+    )
+    yield lines
+    host_logger.remove(sink)
+
+
+def test_host_output_gives_records_to_the_sink_of_the_calling_library(
+    host_lines, capsys
+):
+    configure_output(level="DEBUG")
+
+    logger.info("before")
+    with host_output("host", progress=False):
+        logger.info("below the host's level")
+        logger.warning("in the block")
+    logger.warning("after")
+
+    assert host_lines == ["WARNING: in the block"]
+    assert capsys.readouterr().out.splitlines() == ["INFO: before", "WARNING: after"]
+
+
+def test_host_output_restores_what_held_before_also_after_an_error(host_lines, capsys):
+    configure_output(level="INFO", progress=True)
+
+    with pytest.raises(RuntimeError, match="in a nested block"):
+        with host_output("host", progress=False):
+            with host_output("another", progress=True):
+                logger.warning("to another library")
+                assert progress_enabled()
+            logger.warning("to the host again")
+            assert not progress_enabled()
+            raise RuntimeError("in a nested block")
+    logger.warning("to CyteArc again")
+
+    assert progress_enabled()
+    assert host_lines == ["WARNING: to the host again"]
+    assert capsys.readouterr().out == "WARNING: to CyteArc again\n"
+
+
+@pytest.mark.parametrize("own", [True, False])
+@pytest.mark.parametrize("hosts", [True, False])
+def test_the_host_decides_on_progress_bars(own, hosts):
+    configure_output(progress=own)
+
+    with host_output("host", progress=hosts):
+        with tqdmbar(total=1, file=io.StringIO()) as bar:
+            assert bar.disable is not hosts
+    with tqdmbar(total=1, file=io.StringIO()) as bar:
+        assert bar.disable is not own
+    assert _config.progress is own
+
+
+def test_host_output_holds_in_its_own_thread_and_the_workers_of_its_calls(
+    host_lines, capsys
+):
+    configure_output(level="INFO")
+    entered, logged = threading.Event(), threading.Event()
+
+    def beside():
+        entered.wait(10)
+        logger.warning("another thread")
+        logged.set()
+
+    other = threading.Thread(target=beside)
+    other.start()
+    with host_output("host", progress=False):
+        entered.set()
+        assert logged.wait(10)
+        list(
+            _imap_ordered(range(3), lambda k: logger.warning(f"worker {k}"), workers=2)
+        )
+    other.join()
+
+    assert sorted(host_lines) == [f"WARNING: worker {k}" for k in range(3)]
+    assert capsys.readouterr().out == "WARNING: another thread\n"
+
+
+def test_host_output_holds_in_its_own_task(host_lines, capsys):
+    configure_output(level="INFO")
+
+    async def call(name, library=None):
+        if library is None:
+            await asyncio.sleep(0)
+            logger.warning(name)
+            return
+        with host_output(library, progress=False):
+            await asyncio.sleep(0)
+            logger.warning(name)
+
+    async def both():
+        await asyncio.gather(call("the host's", "host"), call("CyteArc's"))
+
+    asyncio.run(both())
+
+    assert host_lines == ["WARNING: the host's"]
+    assert capsys.readouterr().out == "WARNING: CyteArc's\n"
+
+
+def test_a_format_keyword_does_not_change_whose_output_a_record_is(host_lines, capsys):
+    configure_output(level="INFO")
+
+    logger.warning("{emitting_library} {cytearc}", emitting_library="host", cytearc=0)
+    with host_output("host", progress=False):
+        logger.warning("{emitting_library}", emitting_library="cytearc")
+
+    assert capsys.readouterr().out == "WARNING: host 0\n"
+    assert host_lines == ["WARNING: cytearc"]
+
+
+def test_the_warnings_of_cytearc_are_collected_in_the_output_of_a_host(host_lines):
+    # A pipeline stage keeps the warnings that CyteArc logs, and not those of a host's
+    # own code, such as a function that the host passes to CyteArc.
+    with host_output("host", progress=False), collect_warnings() as collected:
+        logger.warning("from CyteArc")
+        host_logger.bind(emitting_library="host").warning("from the host")
+
+    assert collected == ["from CyteArc"]
+    assert host_lines == ["WARNING: from CyteArc", "WARNING: from the host"]
+
+
+@pytest.mark.parametrize("library", [None, "", 7])
+def test_host_output_requires_the_name_of_a_library(library):
+    with pytest.raises(TypeError, match="^library must be a non-empty string$"):
+        with host_output(library, progress=True):
+            pass
+
+
+def test_host_output_requires_a_choice_on_progress_bars():
+    with pytest.raises(TypeError, match="^progress must be a boolean$"):
+        with host_output("host", progress=None):
+            pass
+    # Libraries call it by this signature through CyteArc 1.x.
+    parameters = inspect.signature(host_output).parameters
+    assert [(p.name, p.kind.name, p.default) for p in parameters.values()] == [
+        ("library", "POSITIONAL_OR_KEYWORD", inspect.Parameter.empty),
+        ("progress", "KEYWORD_ONLY", inspect.Parameter.empty),
+    ]
 
 
 def test_loading_tolerates_an_already_removed_default_handler():
@@ -280,7 +438,7 @@ def test_default_handler_filter_keeps_only_other_code_records(monkeypatch):
     assert keeps(record("hostapp")) and keeps(record("hostapp.sub"))
     assert not keeps(record("hostapplication"))
     assert not keeps(record(None))
-    is_cytearc = cytearc_logging._cytearc_record
+    is_cytearc = cytearc_logging._cytearc_output
     assert is_cytearc(record("anything", emitting_library="cytearc"))
     assert not is_cytearc(record("cytearc", emitting_library="scarf"))
     assert not is_cytearc(record("cytearc.storage"))

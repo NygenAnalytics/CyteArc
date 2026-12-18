@@ -8,13 +8,27 @@ from typing import Any
 
 from loguru import logger as _loguru_logger
 
-# The record extra that names the library that logged a record. scarf marks
+# The record extra that names the library whose output a record is. scarf marks
 # its records with the same key, so each library's sink shows only its own.
-# Loguru also stores a logging call's format keywords as extras, so the key is
-# one that host code is unlikely to pass as a keyword.
 _LIBRARY_EXTRA = "emitting_library"
+# The record extra of every record that CyteArc logs, whoever's output it is.
+_LOGGED_EXTRA = "cytearc"
 
-logger = _loguru_logger.bind(**{_LIBRARY_EXTRA: "cytearc"})
+# The library whose output CyteArc's is in this context, and whether it shows
+# progress bars there, or None where CyteArc's own setting decides.
+_HOST: ContextVar[tuple[str, bool | None]] = ContextVar(
+    "cytearc_output_host",
+    default=("cytearc", None),
+)
+
+
+def _mark(record: Any) -> None:
+    """Mark a record that CyteArc logs, once loguru has stored the call's keywords."""
+    library, _ = _HOST.get()
+    record["extra"].update({_LOGGED_EXTRA: True, _LIBRARY_EXTRA: library})
+
+
+logger = _loguru_logger.patch(_mark)
 """Loguru's logger, marking each record that CyteArc logs through it."""
 
 
@@ -92,8 +106,8 @@ def _log_format() -> str:
     return "<level>{level}</level>: {message}"
 
 
-def _cytearc_record(record: Any) -> bool:
-    """Return whether CyteArc logged ``record``, the only records its sink shows."""
+def _cytearc_output(record: Any) -> bool:
+    """Return whether ``record`` is CyteArc's output, which is all its sink shows."""
     return bool(record["extra"].get(_LIBRARY_EXTRA) == "cytearc")
 
 
@@ -136,7 +150,7 @@ def _install_cytearc_handler() -> None:
             colorize=False,
             format="{message}",
             level=_config.level,
-            filter=_cytearc_record,
+            filter=_cytearc_output,
         )
         return
     if _config.filepath is None:
@@ -145,7 +159,7 @@ def _install_cytearc_handler() -> None:
             colorize=None,
             format=_log_format(),
             level=_config.level,
-            filter=_cytearc_record,
+            filter=_cytearc_output,
         )
         return
     _handler_id = logger.add(
@@ -153,7 +167,7 @@ def _install_cytearc_handler() -> None:
         colorize=False,
         format=_log_format(),
         level=_config.level,
-        filter=_cytearc_record,
+        filter=_cytearc_output,
     )
 
 
@@ -192,8 +206,39 @@ _install_cytearc_handler()
 
 
 def progress_enabled() -> bool:
-    """Return whether CyteArc progress reporting is enabled."""
-    return _config.progress
+    """Return whether CyteArc shows progress bars in this context."""
+    _, progress = _HOST.get()
+    return _config.progress if progress is None else progress
+
+
+@contextmanager
+def host_output(library: str, *, progress: bool) -> Iterator[None]:
+    """Make CyteArc's output that of the library that calls it, within a block.
+
+    Each record that CyteArc logs in the block, in this thread or asyncio task
+    and in the threads that CyteArc starts for it, carries
+    ``emitting_library=library`` in loguru's ``extra`` mapping in place of
+    ``emitting_library="cytearc"``. A loguru sink of ``library`` whose filter
+    keeps the records with its name then shows them, at its own level and in
+    its own file, and CyteArc's sink does not. Blocks nest, and the end of a
+    block restores what held before it, also after an error.
+
+    Args:
+        library: Name that marks the calling library's records, such as
+            ``"scarf"``.
+        progress: Whether CyteArc shows progress bars in the block, whatever
+            :func:`configure_output` set.
+    """
+    # Imported when called, so this module still loads alone from its file.
+    from cytearc.utils.arguments import bool_argument
+
+    if not isinstance(library, str) or not library:
+        raise TypeError("library must be a non-empty string")
+    token = _HOST.set((library, bool_argument(progress, "progress")))
+    try:
+        yield
+    finally:
+        _HOST.reset(token)
 
 
 # The warnings that CyteArc logs or issues in the current context, while a
@@ -225,7 +270,7 @@ def collect_warnings() -> Iterator[list[str]]:
 
     def collecting(record: Any) -> bool:
         return (
-            _cytearc_record(record)
+            record["extra"].get(_LOGGED_EXTRA) is True
             and not record["extra"].get(UNCOLLECTED_EXTRA)
             and _WARNINGS.get() is collected
         )
