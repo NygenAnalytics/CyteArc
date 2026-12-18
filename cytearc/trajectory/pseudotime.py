@@ -43,11 +43,10 @@ _BAR_INTERVAL_SECONDS = 0.5
 # symmetric.
 _SYMMETRY_CHECK_PRODUCTS = 2
 # The largest error, as _solution_error estimates it, of a solution that
-# pba_potential accepts. It was chosen on 1,656 systems of 12 to 400 cells whose
-# parts are joined by links of 1e-30 to 1, each solved at seven tolerances and
-# compared with a solve in 300-bit arithmetic. None of their accepted potentials
-# was off by more than 3.2% of its range at a solver_tol of 1e-6 or tighter. At
-# 0.1, potentials off by up to 42% passed.
+# pba_potential accepts. It was chosen on 3,696 solves at the default tolerance, of
+# graphs of 9 to 60,000 cells, most of them parts joined by links of 1e-30 to 1e-2,
+# against references that no weak link limits. No accepted potential was off by more
+# than 1% of its range. At 0.1, potentials off by 3% passed, and at 0.3 by 14%.
 #
 # The weakest link that a solve can follow grows with the graph. At machine
 # precision, two neighbor graphs joined by one link are refused at 1e-11 of the
@@ -625,44 +624,38 @@ def _solution_error(
     solution: np.ndarray,
     right_hand_side: np.ndarray,
 ) -> float:
-    """Estimate the relative error of a solution ``x`` of ``L_sym x = b``.
+    """Estimate the relative error of a solution ``x`` of ``A x = b``.
 
     MINRES also reports success when it stops at a least-squares solution or
     cannot tell the matrix from a singular one, and a small residual does not
     show which: where parts of the graph are weakly joined, a wrong ``x`` is so
-    large that its residual ``r = b - L_sym x`` is small beside it, as small as
-    a right one's. The estimate is the largest of three errors:
+    large that its residual ``r = b - A x`` is small beside it, as small as a
+    right one's. The estimate is the larger of two errors:
 
-    - ``r.x / b.x``, the share of ``b`` along ``x`` that is left unsolved. It
-      is above 1 when ``x`` points the wrong way.
-    - ``|r| / (q |x|)`` with ``q = r.(L_sym r) / r.r``, the least error that
-      ``r`` stands for. ``r`` lies along the weak links when ``x`` leaves them
-      out.
-    - ``2 eps x.x / b.x``, the rounding of ``L_sym x`` divided by the
-      eigenvalue of ``L_sym`` along ``x``, which is as small as the links are
-      weak.
+    - ``(|r.x| + 2 eps x.x) / |b.x|``, the share of ``b`` along ``x`` that is
+      left unsolved, with the rounding of ``A x``. The eigenvalue of ``A``
+      along ``x``, ``b.x / x.x``, is as small as the links are weak.
+    - ``|r| / (q |x|)`` with ``q = r.(A r) / r.r``, the least error that ``r``
+      stands for. It decides only at a set ``solver_tol``, which can leave the
+      weak links out of ``x`` and in ``r``.
 
-    After thousands of iterations, the first can be the only one that shows a
-    wrong ``x``. MINRES ends a solve once ``eps |L_sym| |x|`` reaches ``|b|``,
-    and its estimate of ``|L_sym|`` grows with the iterations, so ``x`` can
-    stay too small for its rounding to pass the limit.
-
-    None of the three shows an error across a link that ``b`` sends little
-    over. Between two neighbor graphs of 3,000 cells, wrong potentials passed
-    when 1e-6 or less of what the sources send crossed the link at machine
-    precision, and 1e-2 or less at a ``solver_tol`` of 1e-6.
+    Neither shows an error across a link that ``b`` sends little over. Between
+    two neighbor graphs of 3,000 cells, wrong potentials passed when 1e-6 or
+    less of what the sources send crossed the link at the default tolerance,
+    and 1e-2 or less at a ``solver_tol`` of 1e-6.
     """
     residual = right_hand_side - laplacian(solution)
     size, left = solution @ solution, residual @ residual
-    along = right_hand_side @ solution
     if left == 0.0:
         return 0.0
+    rounding = 2.0 * np.finfo(np.float64).eps * size
     with np.errstate(divide="ignore", invalid="ignore"):
-        unsolved = np.divide(residual @ solution, along)
+        unsolved = (abs(residual @ solution) + rounding) / abs(
+            right_hand_side @ solution
+        )
         least = np.sqrt(left / size) * left / abs(residual @ laplacian(residual))
-        rounding = 2.0 * np.finfo(np.float64).eps * size / abs(along)
     # A maximum that keeps NaN, which the caller refuses.
-    return float(np.max([unsolved, least, rounding]))
+    return float(np.max([unsolved, least]))
 
 
 def pba_potential(
@@ -682,8 +675,10 @@ def pba_potential(
     to the degree vector, so ``R`` first loses its component along it, as the
     pseudoinverse drops it. ``L V = R`` is then ``L_sym (D^1/2 V) = D^1/2 R``
     for the symmetric Laplacian ``L_sym = I - D^-1/2 W D^-1/2``, which SciPy's
-    ``minres`` solves after it checks that the operator is symmetric. The
-    potential is centered at zero, as the pseudoinverse centers it.
+    ``minres`` solves after it checks that the operator is symmetric. Its null
+    mode takes the eigenvalue 1, which leaves the solution as it is and keeps
+    rounding from growing along the mode. The potential is centered at zero, as
+    the pseudoinverse centers it.
 
     ``solver_tol`` is MINRES's ``rtol``: the solve stops once its residual
     falls below ``solver_tol`` times the estimated norms of ``L_sym`` and of
@@ -748,9 +743,17 @@ def pba_potential(
     inverse_sqrt_degree = 1.0 / sqrt_degree
     right_hand_side = sqrt_degree * projected
 
-    def symmetric_laplacian(vector: np.ndarray) -> np.ndarray:
+    volume = float(degree.sum())
+
+    def laplacian(vector: np.ndarray) -> np.ndarray:
+        # The null mode, along sqrt_degree, gets the eigenvalue 1 in place of 0. The
+        # right-hand side has no part along it, so the solution is the same, but
+        # MINRES no longer divides the rounding that reaches it by zero, which could
+        # drown the solution of a graph solved in a few steps, such as a star.
         return np.asarray(
-            vector - inverse_sqrt_degree * weights.dot(inverse_sqrt_degree * vector)
+            vector
+            - inverse_sqrt_degree * weights.dot(inverse_sqrt_degree * vector)
+            + sqrt_degree * (float(sqrt_degree @ vector) / volume)
         )
 
     progress = _SolveProgress(
@@ -763,7 +766,7 @@ def pba_potential(
 
     def counted(vector: np.ndarray) -> np.ndarray:
         progress.add_product()
-        return symmetric_laplacian(np.asarray(vector, dtype=np.float64).ravel())
+        return laplacian(np.asarray(vector, dtype=np.float64).ravel())
 
     logger.debug(
         f"Pseudotime scoring: solving for the untruncated potential "
@@ -796,7 +799,7 @@ def pba_potential(
         progress.close(converged)
     if not converged:
         residual = np.linalg.norm(
-            symmetric_laplacian(solution) - right_hand_side
+            laplacian(solution) - right_hand_side
         ) / np.linalg.norm(right_hand_side)
         raise PseudotimeConvergenceError(
             method="untruncated",
@@ -807,21 +810,16 @@ def pba_potential(
             solver_tol=solver_tol,
             relative_residual=float(residual),
         )
-    error = _solution_error(symmetric_laplacian, solution, right_hand_side)
+    error = _solution_error(laplacian, solution, right_hand_side)
     if not error <= _MOST_SOLUTION_ERROR:
-        weak = (
-            "parts of the graph are joined only by links too weak for float64 "
-            "arithmetic; select the cells of one part and score them on their own"
-        )
+        tolerance = "" if solver_tol is None else f" at solver_tol={solver_tol:g}"
         raise ValueError(
-            f"The potential's estimated relative error is {error:.2g}, above the "
-            f"{_MOST_SOLUTION_ERROR} that pseudotime scoring accepts"
-            + (
-                f": {weak}"
-                if solver_tol is None
-                else f", at solver_tol={solver_tol:g}. Lower solver_tol or leave it "
-                f"unset. If the error stays, {weak}"
-            )
+            f"The potential's estimated relative error is {error:.2g}{tolerance}, above "
+            f"the {_MOST_SOLUTION_ERROR} that pseudotime scoring accepts. "
+            + ("Lower solver_tol or leave it unset. " if tolerance else "")
+            + "One possible cause is that only links too weak for float64 arithmetic "
+            "join parts of the graph; then select the cells of one part and score them "
+            "on their own"
         )
     potential = solution * inverse_sqrt_degree
     potential -= potential.mean()

@@ -256,6 +256,61 @@ def test_a_vector_may_miss_zero_by_rounding(scale):
         compute_pseudotime(_path(range(5), 5), ss_vec=vector)
 
 
+@pytest.mark.parametrize(
+    ("n_cells", "draws"), [(7, 60), (30, 60), (300, 40), (3_000, 30), (30_000, 8)]
+)
+def test_stars_are_scored_by_their_closed_form(n_cells, draws):
+    # A solve of a star is done after two steps, and one that goes on must not lose
+    # it to rounding.
+    rng = np.random.default_rng(n_cells)
+    all_weights = [rng.integers(1, 10, n_cells - 1) for _ in range(draws)]
+    if n_cells == 7:
+        all_weights[0] = np.array([9, 2, 6, 2, 8, 9])
+    labels = np.array(["hub"] + ["other"] * (n_cells - 1))
+    for weights in all_weights:
+        hub = np.zeros(n_cells - 1, dtype=int)
+        star = _symmetric(np.column_stack((hub, range(1, n_cells))), n_cells, weights)
+
+        computed = compute_pseudotime(star, source_sink=labels, sources=["hub"])
+
+        # Every other cell hangs on the hub alone, so V_i - V_hub is R_i - c d_i, with
+        # R_hub = -1, R_i = 1 / (n - 1) and c = d.R / d.d.
+        degree = np.append(weights.sum(), weights).astype(float)
+        vector = np.append(-1.0, np.full(n_cells - 1, 1.0 / (n_cells - 1)))
+        potential = vector - degree * (degree @ vector) / (degree @ degree)
+        potential[0] = 0.0
+        expected = (potential - potential.min()) / np.ptp(potential)
+        np.testing.assert_allclose(computed, expected, rtol=0.0, atol=1e-9)
+
+
+@pytest.mark.parametrize("kind", ["hub-and-edges", "complete", "bipartite", "regular"])
+def test_graphs_of_few_distinct_modes_are_scored_by_their_pseudoinverse(kind):
+    rng = np.random.default_rng(5)
+    for _ in range(60):
+        n_cells = int(rng.integers(8, 40))
+        adjacency = np.zeros((n_cells, n_cells))
+        if kind == "hub-and-edges":
+            adjacency[0] = rng.integers(1, 10, n_cells)
+            pairs = rng.integers(1, n_cells, (2, 3))
+            adjacency[pairs[0], pairs[1]] = rng.integers(1, 10, 3)
+        elif kind == "complete":
+            adjacency[:] = 1.0
+        elif kind == "bipartite":
+            adjacency[: n_cells // 3, n_cells // 3 :] = 1.0
+        else:
+            adjacency += np.roll(np.eye(n_cells), 1, axis=1)
+            adjacency += np.roll(np.eye(n_cells), 3, axis=1)
+        np.fill_diagonal(adjacency, 0.0)
+        graph = csr_matrix(np.maximum(adjacency, adjacency.T))
+        vector = rng.permutation([-1.0, 1.0] + [0.0] * (n_cells - 2))
+
+        computed = compute_pseudotime(graph, ss_vec=vector)
+
+        expected = _dense_potential(graph, vector, n_cells)
+        expected = (expected - expected.min()) / np.ptp(expected)
+        np.testing.assert_allclose(computed, expected, rtol=0.0, atol=1e-10)
+
+
 # The store's pseudotime
 
 
@@ -1046,9 +1101,9 @@ def test_a_weak_link_that_float64_can_follow_is_scored(link):
 def test_parts_joined_by_a_link_that_float64_cannot_follow_are_refused(link):
     # MINRES reports success here, with the sources scored above the sinks.
     message = (
-        r"estimated relative error is [\d.]+, above the 0.03 .*: parts of the graph are "
-        r"joined only by links too weak for float64 arithmetic; select the cells of one "
-        r"part and score them on their own$"
+        r"estimated relative error is [\d.]+, above the 0.03 .* accepts\. One possible "
+        r"cause is that only links too weak for float64 arithmetic join parts of the "
+        r"graph; then select the cells of one part and score them on their own$"
     )
     for vector in (_ACROSS, -_ACROSS):
         with pytest.raises(ValueError, match=message):
@@ -1085,21 +1140,20 @@ def test_a_long_solve_is_refused_only_across_a_weak_link():
         compute_pseudotime(_path(range(2000), 2000, weights), ss_vec=vector)
 
 
-@pytest.mark.parametrize("wrong", [0.0, -1.0, 0.9])
-def test_a_solution_that_the_solver_gets_wrong_is_refused(
-    scarf_graph, scarf_cells, monkeypatch, wrong
-):
+@pytest.mark.parametrize("link", [1.0, 1e-6])
+@pytest.mark.parametrize("wrong", [0.0, -1.0, 0.9, 1.1])
+def test_a_solution_that_the_solver_gets_wrong_is_refused(monkeypatch, wrong, link):
     def minres(*arguments, **settings):
         solution, _info = solver(*arguments, **settings)
         # A solver that reports success with nothing solved, the solution
-        # reversed, or a tenth of it missing.
+        # reversed, or a tenth of it missing or too much.
         return wrong * solution, 0
 
     solver = pseudotime_module.minres
     monkeypatch.setattr(pseudotime_module, "minres", minres)
 
     with pytest.raises(ValueError, match="estimated relative error is"):
-        compute_pseudotime(scarf_graph, ss_vec=scarf_cells["vector"])
+        compute_pseudotime(_two_groups(link), ss_vec=_ACROSS)
 
 
 def test_a_solution_with_no_error_at_all_is_scored():
@@ -1119,13 +1173,14 @@ def test_a_tolerance_too_loose_for_the_graph_is_refused_by_name(
     compute_pseudotime(scarf_graph, solver_tol=1e-6, **arguments)
 
     with pytest.raises(
-        ValueError, match=r"at solver_tol=0\.05\. Lower solver_tol or leave it unset\."
+        ValueError,
+        match=r"at solver_tol=0\.05, above .* Lower solver_tol or leave it unset\. One",
     ):
         compute_pseudotime(scarf_graph, solver_tol=0.05, **arguments)
 
 
-def _exact_scores(graph: csr_matrix, vector: np.ndarray) -> np.ndarray:
-    """Solve for the potential in rational arithmetic, and scale it to [0, 1]."""
+def _exact_potential(graph: csr_matrix, vector: np.ndarray) -> list[Fraction]:
+    """Solve for the potential in rational arithmetic, with 0 at the last cell."""
     n_cells = graph.shape[0]
     weights = [[Fraction(w) for w in row] for row in graph.toarray().tolist()]
     degree = [sum(row) for row in weights]
@@ -1143,7 +1198,11 @@ def _exact_scores(graph: csr_matrix, vector: np.ndarray) -> np.ndarray:
         for i, row in enumerate(system):
             if i != pivot and row[pivot]:
                 system[i] = [x - row[pivot] * y for x, y in zip(row, top)]
-    potential = [row[-1] for row in system] + [Fraction(0)]
+    return [row[-1] for row in system] + [Fraction(0)]
+
+
+def _exact_scores(graph: csr_matrix, vector: np.ndarray) -> np.ndarray:
+    potential = _exact_potential(graph, vector)
     low, high = min(potential), max(potential)
     return np.array([float((value - low) / (high - low)) for value in potential])
 
@@ -1202,6 +1261,39 @@ def test_a_pseudotime_across_weak_links_is_right_or_refused(sizes, solver_tol):
     # Links that float64 can follow are not refused at machine precision.
     if solver_tol is None:
         assert {-11, -10, -8, -6, -3} <= scored
+
+
+def test_a_raw_potential_across_a_weak_link_is_right_or_refused():
+    # Pairs of random trees whose link is near the weakest that float64 can follow. The
+    # scores are 0 and 1 beside such a link even where the potential's height is off.
+    rng = np.random.default_rng(0)
+    refused = 0
+    for _ in range(400):
+        half = int(rng.integers(4, 7))
+        edges = [
+            (start + int(rng.integers(cell)), start + cell)
+            for start in (0, half)
+            for cell in range(1, half)
+        ]
+        weights = np.append(
+            rng.uniform(0.1, 1.0, len(edges)), 10.0 ** rng.uniform(-15.5, -12.5)
+        )
+        graph = _symmetric([*edges, (half - 1, half)], 2 * half, weights)
+        vector = rng.permutation([-1.0, 1.0] + [0.0] * (2 * half - 2))
+        try:
+            potential = compute_pseudotime(
+                graph, ss_vec=vector, min_max_norm_ptime=False
+            )
+        except ValueError as error:
+            assert "estimated relative error" in str(error)
+            refused += 1
+            continue
+        exact = _exact_potential(graph, vector)
+        mean = sum(exact) / len(exact)
+        expected = np.array([float(value - mean) for value in exact])
+        assert np.abs(potential - expected).max() < 0.02 * np.ptp(expected)
+
+    assert 100 < refused < 390
 
 
 @pytest.mark.parametrize("sizes", [[9, 4], [5, 5, 5], [8, 8], [12, 12]], ids=str)
