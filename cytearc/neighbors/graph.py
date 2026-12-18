@@ -685,12 +685,12 @@ def validate_graph_weights(graph: csr_matrix) -> None:
     """
     if not isinstance(graph, csr_matrix):
         raise TypeError("graph must be a scipy.sparse.csr_matrix")
+    if graph.data.dtype.kind not in "buif":
+        raise TypeError("Graph weights must be real numeric values")
     try:
         graph.check_format(full_check=True)
     except ValueError as exc:
         raise ValueError("graph has invalid CSR structure") from exc
-    if graph.data.dtype.kind not in "buif":
-        raise TypeError("Graph weights must be real numeric values")
     if not np.isfinite(graph.data).all():
         raise ValueError("Graph weights must be finite")
     if np.any(graph.data < 0):

@@ -985,22 +985,24 @@ def solve_pseudotime(
     return pseudotime
 
 
-def _checked_graph(graph: csr_matrix) -> csr_matrix:
-    """Return a symmetric graph in canonical format, or refuse it.
+def _own_graph(graph: csr_matrix) -> csr_matrix:
+    """Return a float64 copy of a symmetric graph in canonical format, or refuse it.
 
-    Duplicate entries are summed and stored zeros dropped, on a copy: SciPy's
-    component search follows a stored zero as an edge, and the walk does not.
+    Duplicate entries are summed and stored zeros dropped: SciPy's component
+    search follows a stored zero as an edge, and the walk does not. The
+    caller's matrix is only read, since SciPy trims the arrays of a matrix
+    whose format it checks, which another thread that shares it would see.
     """
+    if isinstance(graph, csr_matrix) and graph.dtype.kind in "buif":
+        graph = graph.astype(np.float64)
     validate_graph_weights(graph)
     if graph.shape[0] != graph.shape[1]:
         raise ValueError(
             "graph must be square, with a row and a column for each cell, but its "
             f"shape is {graph.shape}"
         )
-    if not graph.has_canonical_format or np.count_nonzero(graph.data) != graph.nnz:
-        graph = graph.astype(np.float64)
-        graph.sum_duplicates()
-        graph.eliminate_zeros()
+    graph.sum_duplicates()
+    graph.eliminate_zeros()
     if csr_symmetry_error(graph.indptr, graph.indices, graph.data, True):
         raise ValueError(
             "graph must be symmetric, with the same weight on each edge in both "
@@ -1090,7 +1092,7 @@ def compute_pseudotime(
     )
     source_labels = list(parameters["sources"])
     sink_labels = list(parameters["sinks"])
-    graph = _checked_graph(graph)
+    graph = _own_graph(graph)
     n_cells = int(graph.shape[0])
     cell_values: pd.Series | np.ndarray
     if ss_vec is None:

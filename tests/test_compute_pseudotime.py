@@ -657,6 +657,48 @@ def test_float32_weights_are_scored_as_the_same_weights_in_float64(sizes, link, 
 
 
 @pytest.mark.parametrize("method", _METHODS)
+def test_arrays_that_view_an_edge_table_are_scored_as_their_copies(
+    scarf_graph, scarf_cells, method
+):
+    # The columns of a table are not contiguous, and SciPy's component search refuses
+    # indices that are not.
+    table = np.repeat(scarf_graph.indices[:, np.newaxis], 2, axis=1)
+    view = csr_matrix(
+        (scarf_graph.data, table[:, 0], scarf_graph.indptr), shape=scarf_graph.shape
+    )
+    assert not view.indices.flags.contiguous
+    arguments = {"method": method, "ss_vec": scarf_cells["vector"]}
+
+    np.testing.assert_array_equal(
+        compute_pseudotime(view, **arguments),
+        compute_pseudotime(scarf_graph, **arguments),
+    )
+
+
+@pytest.mark.parametrize("method", _METHODS)
+def test_the_callers_graph_is_only_read(scarf_graph, scarf_cells, method):
+    # SciPy replaces arrays that are longer than a matrix needs when it checks the
+    # matrix, which another thread that shares it would see.
+    graph = scarf_graph.copy()
+    graph.data = np.append(graph.data, [5.0, 5.0])
+    graph.indices = np.append(graph.indices, graph.indices[:2])
+    arrays = [graph.data, graph.indices, graph.indptr]
+    values = [array.copy() for array in arrays]
+    arguments = {"method": method, "ss_vec": scarf_cells["vector"]}
+
+    computed = compute_pseudotime(graph, **arguments)
+
+    for array, held, value in zip(
+        arrays, (graph.data, graph.indices, graph.indptr), values
+    ):
+        assert held is array
+        np.testing.assert_array_equal(array, value)
+    np.testing.assert_array_equal(
+        computed, compute_pseudotime(scarf_graph, **arguments)
+    )
+
+
+@pytest.mark.parametrize("method", _METHODS)
 def test_a_stored_zero_is_no_edge(method):
     # Cells 4 and 5 are joined by a stored zero, which SciPy's component search
     # follows.
@@ -690,7 +732,7 @@ def test_an_edge_to_the_cell_itself_weighs_in_its_walk(scarf_graph, scarf_cells)
 
 
 @pytest.mark.parametrize("method", _METHODS)
-@pytest.mark.parametrize("dtype", [bool, np.uint8, np.int64, np.float32])
+@pytest.mark.parametrize("dtype", [bool, np.uint8, np.int64, np.float32, np.longdouble])
 def test_an_unweighted_graph_may_hold_any_real_type(dtype, method):
     graph = _path(range(8), 8)
     vector = [-1.0, 0, 0, 0, 0, 0, 0, 1.0]
