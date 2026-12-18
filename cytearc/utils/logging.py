@@ -1,4 +1,3 @@
-import os
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -6,6 +5,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
+import loguru._defaults
 from loguru import logger as _loguru_logger
 
 # The record extra that names the library whose output a record is. scarf marks
@@ -111,25 +111,6 @@ def _cytearc_output(record: Any) -> bool:
     return bool(record["extra"].get(_LIBRARY_EXTRA) == "cytearc")
 
 
-_LOGURU_FILTER = os.environ.get("LOGURU_FILTER")
-
-
-def _other_record(record: Any) -> bool:
-    """Return whether loguru's default handler shows ``record``.
-
-    That handler leaves out every record marked with an ``emitting_library``
-    extra, whatever library it names, since that library's own sink shows it.
-    It shows the other records as filtered by ``LOGURU_FILTER``, a module name
-    whose records and whose submodules' records it keeps.
-    """
-    if _LIBRARY_EXTRA in record["extra"]:
-        return False
-    if not _LOGURU_FILTER:
-        return True
-    name = record["name"]
-    return name is not None and f"{name}.".startswith(f"{_LOGURU_FILTER}.")
-
-
 def _remove_cytearc_handler() -> None:
     global _handler_id
     if _handler_id is None:
@@ -172,22 +153,29 @@ def _install_cytearc_handler() -> None:
 
 
 def _leave_library_records_out_of_loguru_default() -> None:
-    """Keep loguru's default handler for other code, without libraries' records.
+    """Keep libraries' records out of loguru's default handler, which other code keeps.
 
     Loguru prints every record on stderr through its default handler 0 until
     an application removes it. CyteArc shows its own records on stdout, and
     scarf shows its records through its own sink, so that handler would print
-    them a second time. When the handler is still installed, it is replaced by
-    one with the same sink and settings that leaves out every record marked
-    with an ``emitting_library`` extra; other code keeps its stderr output,
-    level, and format. An application that removed it manages its own
-    handlers, and they are not touched.
+    them a second time. It gets a filter that leaves out every record marked
+    with an ``emitting_library`` extra, beside the filter that it has from
+    ``LOGURU_FILTER``, and keeps everything else. Loguru has no public way to
+    do this, so pyproject.toml limits loguru to the versions checked.
     """
-    try:
-        logger.remove(0)
-    except ValueError:
+    default = _loguru_logger._core.handlers.get(0)  # type: ignore[attr-defined]
+    # Loguru adds the handler under these conditions. Otherwise an application's
+    # own first sink has the number 0.
+    if (
+        default is None
+        or not loguru._defaults.LOGURU_AUTOINIT
+        or sys.__stderr__ is None
+    ):
         return
-    logger.add(sys.stderr, filter=_other_record)
+    keeps = default._filter
+    default._filter = lambda record: (
+        _LIBRARY_EXTRA not in record["extra"] and (keeps is None or keeps(record))
+    )
 
 
 def _resolve_level(level: str | None) -> str:

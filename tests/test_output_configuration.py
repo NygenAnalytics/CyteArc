@@ -2,11 +2,13 @@ import asyncio
 import inspect
 import io
 import json
+import os
 import re
 import subprocess
 import sys
 import threading
 from collections.abc import Iterator
+from importlib.metadata import version
 
 import pytest
 from loguru import logger as host_logger
@@ -298,10 +300,8 @@ def test_loading_tolerates_an_already_removed_default_handler():
     logger.remove(module._handler_id)
 
 
-def _run_isolated(code: str, **environment: str) -> subprocess.CompletedProcess:
-    """Run ``code`` in a fresh interpreter whose stderr holds only its own output."""
-    import os
-
+def _environment(**changes: str) -> dict[str, str]:
+    """This process's environment, without what makes a child write to its stderr."""
     # A coverage run measures subprocesses through these variables, and its
     # messages would join the child's stderr.
     inherited = {
@@ -309,12 +309,17 @@ def _run_isolated(code: str, **environment: str) -> subprocess.CompletedProcess:
         for name, value in os.environ.items()
         if not name.startswith(("COVERAGE_", "COV_CORE_"))
     }
+    return {**inherited, **changes}
+
+
+def _run_isolated(code: str, **environment: str) -> subprocess.CompletedProcess:
+    """Run ``code`` in a fresh interpreter whose stderr holds only its own output."""
     return subprocess.run(
         [sys.executable, "-c", code],
         check=True,
         capture_output=True,
         text=True,
-        env={**inherited, **environment},
+        env=_environment(**environment),
     )
 
 
@@ -381,10 +386,9 @@ logger.remove(host)
     assert result.stderr == ""
 
 
-def test_the_replaced_default_handler_honors_loguru_filter():
-    # The logging module is imported before the host logs, so the replaced
-    # handler filters the host's records; cytearc's lazy facade alone would
-    # load it only at the first use of cytearc.logger.
+def test_the_default_handler_keeps_the_filter_of_loguru_filter():
+    # The logging module is imported before the host logs; cytearc's lazy facade
+    # alone would load it only at the first use of cytearc.logger.
     code = """
 from loguru import logger
 import cytearc.utils.logging
@@ -401,43 +405,155 @@ cytearc.logger.info("cytearc")
     assert result.stdout.splitlines() == ["INFO: cytearc"]
 
 
-def test_the_replaced_default_handler_leaves_out_scarf_records():
+def test_the_default_handler_leaves_out_the_records_of_libraries():
+    # scarf shows its records through its own sink, and filters loguru's handler as
+    # CyteArc does, so the handler may get the filter twice.
     code = """
 from loguru import logger
 import cytearc.utils.logging
 
+cytearc.utils.logging._leave_library_records_out_of_loguru_default()
 logger.bind(emitting_library="scarf").warning("scarf warning")
+cytearc.logger.warning("cytearc warning")
 logger.warning("host warning for {library}", library="RNA")
 """
     result = _run_isolated(code)
     errors = _stderr_lines(result)
 
-    # scarf shows its records through its own sink, so the replaced default
-    # handler leaves them out, and CyteArc's sink shows only CyteArc's records.
-    # The host's record stays, though loguru keeps its library keyword as an
-    # extra.
+    # The host's record stays, though loguru keeps its library keyword as an extra.
     assert len(errors) == 1 and errors[0].endswith(" - host warning for RNA")
-    assert result.stdout == ""
+    assert result.stdout.splitlines() == ["WARNING: cytearc warning"]
 
 
-def test_default_handler_filter_keeps_only_other_code_records(monkeypatch):
+def test_an_application_removes_the_default_handler_by_its_number():
+    code = """
+import sys
+from loguru import logger
+import cytearc.utils.logging
+
+logger.remove(0)
+logger.add(sys.stdout, format="HOST {message}")
+logger.warning("host warning")
+"""
+    result = _run_isolated(code)
+
+    assert result.stdout.splitlines() == ["HOST host warning"]
+    assert result.stderr == ""
+
+
+def test_an_import_with_stderr_redirected_loses_no_later_message():
+    code = """
+import contextlib
+import io
+from loguru import logger
+
+with contextlib.redirect_stderr(io.StringIO()):
+    import cytearc.utils.logging
+logger.warning("host warning")
+"""
+    errors = _stderr_lines(_run_isolated(code))
+
+    assert len(errors) == 1 and errors[0].endswith(" - host warning")
+
+
+# Without a handler of loguru's own, the first sink that an application adds is
+# number 0, and it receives every record.
+_OWN_FIRST_SINK = """
+import sys
+from loguru import logger
+
+assert logger.add(sys.stdout, format="HOST {message}") == 0
+import cytearc.utils.logging
+
+logger.warning("host warning")
+cytearc.logger.warning("cytearc warning")
+"""
+_WITHOUT_STDERR = f"""
+import os
+import sys
+
+os.close(2)
+os.execv(sys.executable, [sys.executable, "-c", {_OWN_FIRST_SINK!r}])
+"""
+
+
+@pytest.mark.parametrize(
+    ("code", "environment"),
+    [(_OWN_FIRST_SINK, {"LOGURU_AUTOINIT": "False"}), (_WITHOUT_STDERR, {})],
+    ids=["autoinit-off", "no-stderr"],
+)
+def test_the_first_sink_of_an_application_is_left_as_it_is(code, environment):
+    result = _run_isolated(code, **environment)
+
+    assert result.stdout.splitlines() == [
+        "HOST host warning",
+        "HOST cytearc warning",
+        "WARNING: cytearc warning",
+    ]
+
+
+def test_a_notebook_shows_each_record_once():
+    # In a kernel, sys.stderr is a stream of IPython's, not the process's own. An import
+    # whose output is captured must leave the notebook's later messages in place.
+    from jupyter_client.manager import start_new_kernel
+
+    streams: dict[str, str] = {"stdout": "", "stderr": ""}
+
+    def keep(message):
+        if message["msg_type"] == "stream":
+            streams[message["content"]["name"]] += message["content"]["text"]
+
+    manager, client = start_new_kernel(env=_environment())
+    try:
+        for cell in (
+            "from loguru import logger",
+            "%%capture\nimport cytearc.utils.logging",
+            "cytearc.logger.warning('cytearc warning')\n"
+            "logger.bind(emitting_library='scarf').warning('scarf warning')\n"
+            "logger.warning('notebook warning')",
+        ):
+            reply = client.execute_interactive(cell, timeout=60, output_hook=keep)
+            assert reply["content"]["status"] == "ok", reply["content"]
+    finally:
+        client.stop_channels()
+        manager.shutdown_kernel(now=True)
+
+    assert streams["stdout"].splitlines() == ["WARNING: cytearc warning"]
+    errors = _ANSI_COLOR.sub("", streams["stderr"]).splitlines()
+    assert len(errors) == 1 and errors[0].endswith(" - notebook warning")
+
+
+def test_loguru_has_the_private_names_that_the_filter_of_its_handler_uses():
+    code = """
+from loguru import logger
+try:
+    from loguru import _defaults
+except ImportError:
+    _defaults = None
+
+handlers = getattr(getattr(logger, "_core", None), "handlers", {})
+found = {
+    "Logger._core.handlers": 0 in handlers,
+    "Handler._filter": hasattr(handlers.get(0), "_filter"),
+    "_defaults.LOGURU_AUTOINIT": hasattr(_defaults, "LOGURU_AUTOINIT"),
+}
+print(", ".join(name for name in found if not found[name]))
+"""
+    renamed = _run_isolated(code).stdout.strip()
+
+    assert not renamed, (
+        f"loguru {version('loguru')} no longer has {renamed}; change "
+        "_leave_library_records_out_of_loguru_default in cytearc/utils/logging.py, and "
+        "the versions of loguru that pyproject.toml allows"
+    )
+
+
+def test_a_sink_shows_only_the_output_of_its_library():
     import cytearc.utils.logging as cytearc_logging
 
-    def record(name: str | None, **extra: object) -> dict[str, object]:
+    def record(name: str, **extra: object) -> dict[str, object]:
         return {"name": name, "extra": extra}
 
-    keeps = cytearc_logging._other_record
-    monkeypatch.setattr(cytearc_logging, "_LOGURU_FILTER", None)
-    assert keeps(record("host"))
-    assert not keeps(record("host", emitting_library="cytearc"))
-    # The key marks a library's record whatever library it names.
-    assert not keeps(record("host", emitting_library="anylib"))
-    monkeypatch.setattr(cytearc_logging, "_LOGURU_FILTER", "")
-    assert keeps(record(None))
-    monkeypatch.setattr(cytearc_logging, "_LOGURU_FILTER", "hostapp")
-    assert keeps(record("hostapp")) and keeps(record("hostapp.sub"))
-    assert not keeps(record("hostapplication"))
-    assert not keeps(record(None))
     is_cytearc = cytearc_logging._cytearc_output
     assert is_cytearc(record("anything", emitting_library="cytearc"))
     assert not is_cytearc(record("cytearc", emitting_library="scarf"))

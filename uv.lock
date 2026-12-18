@@ -892,7 +892,7 @@ requires-dist = [
     { name = "ipywidgets", marker = "extra == 'extra'", specifier = ">=8" },
     { name = "jupytext", marker = "extra == 'docs'", specifier = ">=1.19.6" },
     { name = "kneed", marker = "extra == 'extra'", specifier = ">=0.8.1" },
-    { name = "loguru", specifier = ">=0.7" },
+    { name = "loguru", specifier = ">=0.7,<0.9" },
     { name = "matplotlib", marker = "extra == 'extra'", specifier = ">=3.9.2" },
     { name = "myst-parser", marker = "extra == 'docs'" },
     { name = "mystmd", marker = "extra == 'docs'", specifier = "==1.11.0" },

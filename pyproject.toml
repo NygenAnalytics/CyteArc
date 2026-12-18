@@ -34,7 +34,10 @@ classifiers = [
 dependencies = [
     "h5py>=3.12.1",
     "hnswlib>=0.8",
-    "loguru>=0.7",
+    # The filter on loguru's own handler, in cytearc/utils/logging.py, uses its
+    # private names _core.handlers, _filter and _defaults.LOGURU_AUTOINIT,
+    # checked in 0.7.0, 0.7.3 and 0.8.0.
+    "loguru>=0.7,<0.9",
     "networkx>=3",
     "numba>=0.61",
     "numcodecs>=0.16",
