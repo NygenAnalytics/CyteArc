@@ -2564,10 +2564,10 @@ def test_a_result_without_the_null_mode_names_a_set_solver_tolerance(monkeypatch
     monkeypatch.setattr(pseudotime_module, "svds", search_that_missed_the_null_mode)
     source_sink = _first_to_last_source_sink(40)
 
-    with pytest.raises(ValueError, match="null mode$"):
+    with pytest.raises(ValueError, match="did not find the null mode .* random_seed$"):
         _truncated_pba_potential(laplacian_transpose, 5, 7, source_sink)
     with pytest.raises(
-        ValueError, match="can miss at solver_tol=0.01; lower solver_tol or leave"
+        ValueError, match="random_seed, or lower solver_tol=0.01 or leave it unset$"
     ):
         _truncated_pba_potential(
             laplacian_transpose, 5, 7, source_sink, solver_tol=0.01

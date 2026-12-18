@@ -599,14 +599,14 @@ def truncated_pba_potential(
         * max(1.0, float(singular_values.max()))
     )
     if singular_values[0] > max(1e-8, rank_tolerance):
-        message = "The graph Laplacian does not contain the expected null mode"
+        message = (
+            "The truncated solve did not find the null mode of the graph's Laplacian, "
+            "which it can miss for some start vectors; set another random_seed"
+        )
         if solver_tol is not None:
             # A loose tolerance lets the unshifted search stop before it
             # finds the smallest singular values.
-            message += (
-                f", which the solve can miss at solver_tol={solver_tol}; lower "
-                "solver_tol or leave it unset"
-            )
+            message += f", or lower solver_tol={solver_tol} or leave it unset"
         raise ValueError(message)
     if np.any(singular_values[1:] <= rank_tolerance):
         raise ValueError(

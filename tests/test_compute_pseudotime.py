@@ -820,6 +820,29 @@ def test_a_label_that_marks_no_cell_is_missing():
     assert raised.value.missing_sinks == ()
 
 
+def test_a_seed_that_misses_the_null_mode_is_told_to_change():
+    # ARPACK misses the null mode of this path for about a third of the seeds.
+    weights = np.random.default_rng([77, 0]).uniform(0.1, 1.0, 76)
+    path = _path(range(77), 77, weights)
+    vector = np.append(-1.0, np.append(np.zeros(75), 1.0))
+    expected = _dense_potential(path, vector, 30)
+    expected = (expected - expected.min()) / np.ptp(expected)
+
+    refusals = []
+    for seed in range(40):
+        try:
+            computed = compute_pseudotime(
+                path, method="truncated", random_seed=seed, ss_vec=vector
+            )
+        except ValueError as error:
+            refusals.append(str(error))
+            continue
+        np.testing.assert_allclose(computed, expected, rtol=0.0, atol=1e-7)
+
+    assert 0 < len(refusals) < 40
+    for refusal in refusals:
+        assert "did not find the null mode" in refusal
+        assert refusal.endswith("set another random_seed")
 
 
 # Inputs that cannot be scored
