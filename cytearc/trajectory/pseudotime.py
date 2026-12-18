@@ -20,6 +20,7 @@ from ..neighbors.graph import csr_symmetry_error, validate_graph_weights
 from ..utils.arguments import (
     float_argument,
     integer_argument,
+    label_array,
     require_labels_match_their_text,
 )
 from ..utils.compute import process_thread_limit
@@ -85,9 +86,11 @@ def validate_source_sink_labels(
     if overlap:
         raise ValueError(f"Source and sink labels overlap in {context}: {overlap}")
 
-    present = set(pd.unique(labels))
-    missing_sources = [source for source in sources if source not in present]
-    missing_sinks = [sink for sink in sinks if sink not in present]
+    # The match that make_source_sink_vector marks the cells with. Python's equality
+    # can find a label that it does not, such as True among categories 0 and 1.
+    present = pd.Series(pd.unique(labels))
+    missing_sources = [label for label in sources if not present.isin([label]).any()]
+    missing_sinks = [label for label in sinks if not present.isin([label]).any()]
     if missing_sources or missing_sinks:
         message = (
             f"Source/sink labels were not found in {context}. "
@@ -1102,7 +1105,7 @@ def compute_pseudotime(
                 f"source_sink must hold one label for each of the graph's {n_cells} "
                 f"cells, but its shape is {np.shape(source_sink)}"
             )
-        cell_values = pd.Series(source_sink)
+        cell_values = pd.Series(label_array(source_sink))
         validate_source_sink_labels(
             cell_values, source_labels, sink_labels, "the selected cells"
         )

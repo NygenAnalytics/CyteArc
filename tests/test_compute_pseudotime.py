@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+import zarr
 from scipy.sparse import block_diag, coo_matrix, csr_array, csr_matrix
 
 import cytearc.trajectory.pseudotime as pseudotime_module
@@ -30,6 +31,7 @@ from cytearc.trajectory import (
     SourceSinkLabelsError,
     compute_pseudotime,
     pba_potential,
+    validate_source_sink_labels,
 )
 from cytearc.trajectory.errors import describe_component_sizes
 from cytearc.utils import logger
@@ -786,6 +788,38 @@ def test_an_unweighted_graph_may_hold_any_real_type(dtype, method):
         rtol=0.0,
         atol=1e-12,
     )
+
+
+@pytest.mark.parametrize(
+    "holds",
+    [pd.Categorical, pd.Index, zarr.array, lambda labels: labels.tolist()],
+    ids=["categorical", "index", "zarr", "list"],
+)
+@pytest.mark.parametrize(
+    "named", [{"sources": [True]}, {"sources": [1], "sinks": [3]}], ids=["bool", "int"]
+)
+def test_labels_match_alike_whatever_holds_them(holds, named):
+    # True and 1 are equal, so a column of 0 and 1 may name its cells by either.
+    labels = np.array([1, 2, 2, 0, 0, 2, 0, 3])
+    path = _path(range(8), 8)
+
+    np.testing.assert_array_equal(
+        compute_pseudotime(path, source_sink=holds(labels), **named),
+        compute_pseudotime(path, source_sink=labels, **named),
+    )
+
+
+def test_a_label_that_marks_no_cell_is_missing():
+    # pandas does not match True with a category 1, though the two are equal.
+    labels = pd.Series(pd.Categorical([1, 2, 2, 0, 3]))
+    assert not labels.isin([True]).any()
+
+    with pytest.raises(SourceSinkLabelsError) as raised:
+        validate_source_sink_labels(labels, [True], [3], "test cells")
+    assert raised.value.missing_sources == (True,)
+    assert raised.value.missing_sinks == ()
+
+
 
 
 # Inputs that cannot be scored
