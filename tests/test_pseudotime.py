@@ -2841,7 +2841,7 @@ def test_missing_source_and_sink_labels_raise_a_typed_error():
     assert raised.value.missing_from == "scored component"
     assert raised.value.component_sizes == (3, 2)
     assert str(raised.value).endswith(
-        "The graph's connected components hold [3, 2] cells"
+        "The graph's connected components have sizes 3, 2"
     )
 
     # The sizes go with the scored component and only with it.
@@ -2897,9 +2897,9 @@ def test_a_pseudotime_records_its_method_and_the_parameters_of_its_method(method
         "cell_selection",
     }
     # The untruncated potential is revision 2 of pseudotime scoring, and the
-    # truncated potential, which earlier releases computed, revision 1.
+    # truncated potential of three modes or more revision 3.
     assert (status.revision, status.is_current) == (
-        (2, True) if method == "untruncated" else (1, True)
+        (2, True) if method == "untruncated" else (3, True)
     )
     if method == "untruncated":
         # A call that leaves the method unset asks for the same artifact.
@@ -3724,7 +3724,7 @@ def test_saved_default_pseudotimes_are_computed_again_and_truncated_ones_reused(
     provenance["parameters"] = {
         key: value for key, value in provenance["parameters"].items() if key != "method"
     }
-    assert "revision" not in provenance
+    del provenance["revision"]
     group.attrs["provenance"] = provenance
 
     default = store.trajectory.pseudotime(
@@ -3736,7 +3736,7 @@ def test_saved_default_pseudotimes_are_computed_again_and_truncated_ones_reused(
         method="truncated",
     )
 
-    (revision,) = OPERATION_REVISIONS["run_pseudotime_scoring"]
+    revision, _ = OPERATION_REVISIONS["run_pseudotime_scoring"]
     assert len({earlier, default, truncated}) == 3
     old = store.artifacts.inspect(earlier)
     assert (old.revision, old.current_revision, old.is_current) == (1, 2, False)
@@ -3760,7 +3760,7 @@ def test_saved_default_pseudotimes_are_computed_again_and_truncated_ones_reused(
     )
     assert again == truncated
     kept = store.artifacts.inspect(truncated)
-    assert (kept.revision, kept.current_revision, kept.is_current) == (1, 1, True)
+    assert (kept.revision, kept.current_revision, kept.is_current) == (3, 3, True)
     assert kept.superseded_by == ()
     assert (
         store.trajectory.pseudotime(
@@ -3774,7 +3774,9 @@ def test_saved_default_pseudotimes_are_computed_again_and_truncated_ones_reused(
     ("parameters", "expected"),
     [
         (_pseudotime_parameters("untruncated"), 2),
-        (_pseudotime_parameters("truncated"), 1),
+        (_pseudotime_parameters("truncated"), 3),
+        # Two modes were never reduced, since a scored component has 4 cells.
+        (_pseudotime_parameters("truncated", n_singular_vals=2), 1),
         # Records of releases before 1.4.0 hold no method.
         (
             {
@@ -3787,9 +3789,10 @@ def test_saved_default_pseudotimes_are_computed_again_and_truncated_ones_reused(
         # A record of another release may lack any parameter, or hold any value.
         ({}, 2),
         ({"method": ["truncated"]}, 2),
+        ({"method": "truncated"}, 3),
     ],
 )
-def test_the_pseudotime_revision_applies_to_pseudotimes_without_the_truncated_method(
+def test_each_pseudotime_revision_applies_to_the_records_that_it_can_change(
     parameters, expected
 ):
     from cytearc.storage.operation_revisions import (
@@ -3803,8 +3806,52 @@ def test_the_pseudotime_revision_applies_to_pseudotimes_without_the_truncated_me
         effective_revision("run_pseudotime_scoring", "pseudotime", parameters, inputs)
         == expected
     )
-    (revision,) = OPERATION_REVISIONS["run_pseudotime_scoring"]
-    assert (revision.revision, revision.release) == (2, "1.4.0")
+    assert [
+        (revision.revision, revision.release)
+        for revision in OPERATION_REVISIONS["run_pseudotime_scoring"]
+    ] == [(2, "1.4.0"), (3, "1.6.0")]
+
+
+def test_truncated_pseudotimes_of_earlier_releases_are_computed_anew_from_three_modes():
+    from cytearc.storage.artifacts import artifact_group
+
+    from .test_trajectory_record_paths import (
+        _Y_SOURCE_SINK,
+        _trajectory_store,
+        _y_graph,
+    )
+
+    trajectory = _trajectory_store(_y_graph())
+    store = trajectory.store
+    vector = by_cell_id(store.cells, _Y_SOURCE_SINK)
+
+    def score(n_singular_vals):
+        return store.trajectory.pseudotime(
+            trajectory.graph,
+            ss_vec=vector,
+            method="truncated",
+            n_singular_vals=n_singular_vals,
+        )
+
+    saved = {modes: score(modes) for modes in (2, 3)}
+    for ref in saved.values():
+        # Releases before 1.6.0 recorded no revision of a truncated pseudotime.
+        group = artifact_group(store.zw, ref)
+        provenance = dict(group.attrs["provenance"])
+        provenance.pop("revision", None)
+        group.attrs["provenance"] = provenance
+
+    # The predicate leaves out two modes, so that pseudotime is reused.
+    assert score(2) == saved[2]
+    assert store.artifacts.inspect(saved[2]).is_current
+    anew = score(3)
+    assert anew != saved[3]
+    assert store.artifacts.inspect(anew).revision == 3
+    earlier = store.artifacts.inspect(saved[3])
+    assert (earlier.revision, earlier.current_revision) == (1, 3)
+    assert "n_singular_vals + 1 cells" in earlier.superseded_by[0].change
+    # The superseded pseudotime still loads.
+    store.trajectory.load_pseudotime(saved[3])
 
 
 def _two_arm_union(n_arm: int, dtype: type) -> csr_matrix:

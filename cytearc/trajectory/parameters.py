@@ -343,7 +343,7 @@ def resolve_pseudotime_parameters(
         )
     elif not validated["sources"] and not validated["sinks"]:
         raise ValueError(
-            "At least one source or sink label must be provided: name labels of "
-            "source_sink in sources, in sinks, or in both"
+            "At least one source or sink label must be provided, in sources, in "
+            "sinks, or in both"
         )
     return validated

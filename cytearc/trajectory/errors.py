@@ -4,6 +4,7 @@ Each error carries the numbers or labels that a caller acts on, so a caller
 reads its fields instead of parsing its message.
 """
 
+from collections import Counter
 from collections.abc import Sequence
 from typing import Any, Literal
 
@@ -148,6 +149,20 @@ def _restore_pseudotime_convergence_error(
     error = PseudotimeConvergenceError.__new__(error_type)
     PseudotimeConvergenceError.__init__(error, **fields)
     return error
+
+
+def describe_component_sizes(sizes: Sequence[int], most: int = 10) -> str:
+    """List the sizes of a graph's components for a message, such as ``8 (2 times), 5``.
+
+    The largest come first, and at most ``most`` different sizes are listed,
+    since a fragmented graph can have thousands of components.
+    """
+    counts = sorted(Counter(sizes).items(), reverse=True)
+    listed = ", ".join(
+        str(size) if times == 1 else f"{size} ({times} times)"
+        for size, times in counts[:most]
+    )
+    return f"{listed} and smaller" if len(counts) > most else listed
 
 
 class SourceSinkLabelsError(ValueError):

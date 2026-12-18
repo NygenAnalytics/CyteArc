@@ -187,6 +187,21 @@ def _scores_the_default_potential(
     return parameters.get("method") != "truncated"
 
 
+def _asks_for_three_truncated_modes_or_more(
+    kind: str, parameters: Mapping[str, Any], inputs: Mapping[str, Any]
+) -> bool:
+    """Select the truncated pseudotimes that a small scored component can change.
+
+    The component's size is not recorded, so pseudotimes of larger components,
+    which are unchanged, are selected too. A scored component has at least 4
+    cells, from which 2 modes were never reduced.
+    """
+    return (
+        parameters.get("method") == "truncated"
+        and parameters.get("n_singular_vals") != 2
+    )
+
+
 def _finite_number(value: object) -> bool:
     """Return whether a recorded value is a finite number, not a special float."""
     return (
@@ -379,6 +394,18 @@ _OPERATION_REVISIONS: dict[str, tuple[OperationRevision, ...]] = {
                 "computes the earlier potential"
             ),
             applies=_scores_the_default_potential,
+        ),
+        OperationRevision(
+            revision=3,
+            release="1.6.0",
+            change=(
+                "On a scored component of at most n_singular_vals + 1 cells, the "
+                "truncated potential keeps every singular mode but the largest, one "
+                "more than before; affects pseudotimes that record "
+                "method='truncated' and an n_singular_vals other than 2, because "
+                "the component's size is not recorded"
+            ),
+            applies=_asks_for_three_truncated_modes_or_more,
         ),
     ),
     "run_statistical_testing": (_NORMALIZER_CODE,),

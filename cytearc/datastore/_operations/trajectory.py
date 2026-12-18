@@ -193,7 +193,10 @@ from ...trajectory.curves import (
     projection_scratch_bytes,
     smooth_against_progress as _smooth_against_progress_impl,
 )
-from ...trajectory.errors import SourceSinkLabelsError
+from ...trajectory.errors import (
+    SourceSinkLabelsError,
+    describe_component_sizes as _describe_component_sizes,
+)
 from ...trajectory.fate import (
     _validate_sink_groups,
     compute_fate_probabilities as _compute_fate_probabilities_impl,
@@ -1482,7 +1485,8 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
         which SciPy's ``svds`` finds with ARPACK's Lanczos solve
         (``cytearc.trajectory.truncated_pba_potential``); releases before
         1.4.0 computed only this potential, so it reproduces their
-        pseudotimes. Either solve advances a progress bar with its products of
+        pseudotimes, except on a scored component of at most
+        ``n_singular_vals + 1`` cells, where it keeps one mode more. Either solve advances a progress bar with its products of
         the Laplacian and logs their count at INFO level every 30 seconds.
 
         Args:
@@ -1509,6 +1513,8 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 graph or of ``cells``, as a pandas Series indexed by cell ID;
                 values of other cells are left out. It must sum to zero, with
                 negative values for sources and positive values for sinks.
+                Values that do not sum to zero over the scored component of a
+                disconnected graph are scored with a warning.
                 This is mutually exclusive with label-based arguments.
             min_max_norm_ptime: Whether to perform min-max normalization on the final pseudotime values so that values
                                 are in 0 to 1 range. (Default: True)
@@ -1812,8 +1818,6 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             },
             fingerprint_payload=True,
         )
-        if not component.cells.all():
-            logger.warning("Unscored cells contain NaN pseudotime in the artifact")
         logger.info(
             f"Stored pseudotime scores for "
             f"{int(component.cells.sum())}/{len(component.cells)} cells"
@@ -2088,13 +2092,7 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             ref,
             value_name="valid",
         )
-        if source_labels is None:
-            _validate_source_sink_vector_impl(
-                source_vector[expected_valid],
-                int(expected_valid.sum()),
-                "stored source/sink vector restricted to the retained component",
-            )
-        else:
+        if source_labels is not None:
             _validate_source_sink_labels_impl(
                 source_labels.iloc[np.flatnonzero(expected_valid)].reset_index(
                     drop=True
@@ -2503,8 +2501,8 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
         if unscored_sinks:
             raise SourceSinkLabelsError(
                 f"Sink labels were not found in {directed.scored_cells}: "
-                f"{unscored_sinks}. The graph's connected components hold "
-                f"{list(directed.component_sizes)} cells",
+                f"{unscored_sinks}. The graph's connected components have sizes "
+                f"{_describe_component_sizes(directed.component_sizes)}",
                 missing_sources=(),
                 missing_sinks=unscored_sinks,
                 missing_from="scored component",

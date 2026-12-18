@@ -666,7 +666,7 @@ def test_a_source_sink_vector_keyed_by_cell_id_scores_the_cells_of_its_ids() -> 
 
 def test_pseudotime_scoring_requires_a_graph_of_at_least_four_cells() -> None:
     triangle = _trajectory_store(_adjacency(3, [(0, 1), (1, 2), (0, 2)]))
-    with pytest.raises(ValueError, match="must contain at least 4 cells"):
+    with pytest.raises(ValueError, match="at least 4 connected cells"):
         triangle.store.trajectory.pseudotime(
             triangle.graph,
             ss_vec=by_cell_id(triangle.store.cells, np.array([-1.0, 0.0, 1.0])),
@@ -790,9 +790,15 @@ def test_pseudotime_scoring_keeps_requested_modes_and_raw_potential(
 
     parameters = store.artifacts.inspect(raw).parameters or {}
     if method == "truncated":
-        # Five cells support three singular modes, so the default 30 is reduced.
-        assert "Reducing n_singular_vals from 30 to 3 for the retained graph size" in (
+        # Five cells have four singular modes beside the largest, so the default
+        # 30 is reduced.
+        assert (
             messages
+            == [
+                "Reducing n_singular_vals from 30 to 4, because it must be smaller than "
+                "the number of scored cells (5)"
+            ]
+            * 2
         )
         assert parameters["n_singular_vals"] == 30
     else:
@@ -821,8 +827,15 @@ _TWO_COMPONENTS = block_diag((csr_matrix(_y_graph()), csr_matrix(_path(2)))).toa
         pytest.param(
             _TWO_COMPONENTS,
             np.array([0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 1.0]),
-            "Pseudotime calculation produced a constant potential",
+            "ss_vec has the same value, 0, for each of the 5 scored cells",
             id="source-sink-outside-retained-component",
+        ),
+        # Values in the proportions of the cells' degrees leave nothing to score.
+        pytest.param(
+            _TWO_COMPONENTS,
+            np.array([0.2, 0.2, 0.1, 0.2, 0.1, -0.4, -0.4]),
+            "Pseudotime calculation produced a constant potential",
+            id="source-sink-along-the-degrees",
         ),
         # The source/sink validator accepts any finite zero-sum vector, so a
         # potential beyond the float64 range must be refused before writing.
@@ -866,8 +879,15 @@ def test_pseudotime_scoring_refuses_degenerate_potentials(
         pytest.param(
             _TWO_COMPONENTS,
             np.array([0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 1.0]),
-            "Pseudotime calculation produced a constant potential",
+            "ss_vec has the same value, 0, for each of the 5 scored cells",
             id="source-sink-outside-retained-component",
+        ),
+        # Values in the proportions of the cells' degrees leave nothing to score.
+        pytest.param(
+            _TWO_COMPONENTS,
+            np.array([0.2, 0.2, 0.1, 0.2, 0.1, -0.4, -0.4]),
+            "Pseudotime calculation produced a constant potential",
+            id="source-sink-along-the-degrees",
         ),
         # The untruncated potential of the path from -1 to 1 is -1.5, -0.5,
         # 0.5 and 1.5, so 1.5e308 overflows it, and 1e308 only its range.

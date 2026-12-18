@@ -28,6 +28,7 @@ from .errors import (
     PseudotimeConvergenceError,
     SourceSinkLabelsError,
     _check_missing_from,
+    describe_component_sizes,
 )
 from .parameters import resolve_pseudotime_parameters
 
@@ -82,7 +83,8 @@ def validate_source_sink_labels(
         )
         if component_sizes is not None:
             message += (
-                f". The graph's connected components hold {list(component_sizes)} cells"
+                ". The graph's connected components have sizes "
+                f"{describe_component_sizes(component_sizes)}"
             )
         raise SourceSinkLabelsError(
             message,
@@ -127,6 +129,12 @@ def make_source_sink_vector(
     return vector
 
 
+def _sums_to_zero(vector: np.ndarray) -> bool:
+    """Return whether a source-sink vector balances, up to the rounding of its sum."""
+    tolerance = 1e-10 * max(1.0, float(np.abs(vector).sum()))
+    return bool(np.isclose(vector.sum(), 0.0, atol=tolerance, rtol=0.0))
+
+
 def validate_source_sink_vector(
     values: np.ndarray,
     n_cells: int,
@@ -151,8 +159,7 @@ def validate_source_sink_vector(
     if not np.isfinite(vector).all():
         raise ValueError(f"{context} must contain only finite values")
 
-    tolerance = 1e-10 * max(1.0, float(np.abs(vector).sum()))
-    if not np.isclose(vector.sum(), 0.0, atol=tolerance, rtol=0.0):
+    if not _sums_to_zero(vector):
         raise ValueError(f"The values in {context} must sum to zero")
     return vector
 
@@ -226,7 +233,7 @@ def pseudotime_components(
     if n_components > 1 and component_policy == "error":
         raise ValueError(
             f"The selected graph has {n_components} connected components with "
-            f"sizes {list(component_sizes)}"
+            f"sizes {describe_component_sizes(component_sizes)}"
         )
     scored = 0
     if component_policy == "sources":
@@ -740,7 +747,7 @@ class ScoredComponent:
 
     ``cells`` marks the component's cells among the graph's. ``graph`` is the
     graph of those cells alone, and ``source_sink_vector`` holds a value for
-    each of them, which sum to zero.
+    each of them.
     """
 
     cells: np.ndarray
@@ -756,17 +763,19 @@ def choose_scored_component(
     sinks: list[Any],
     component_policy: Literal["largest", "sources", "error"],
 ) -> ScoredComponent:
-    """Choose the component that a pseudotime scores and balance its source-sink vector.
+    """Choose the component that a pseudotime scores, and its source-sink vector.
 
     ``source_sink`` is a Series of the cells' labels, of which ``sources`` and
     ``sinks`` name some, or an array of the cells' source-sink values. The
     caller has checked it over all of the graph's cells with
-    :func:`validate_source_sink_labels` or :func:`validate_source_sink_vector`,
-    which check it here over the component's cells.
+    :func:`validate_source_sink_labels` or :func:`validate_source_sink_vector`.
+    Labels are balanced over the component's cells. Values that do not sum to
+    zero there are kept, with a warning: the potential leaves out the part that
+    cannot be balanced, as the pseudoinverse does.
 
     Raises:
         ValueError: If the component holds fewer than 4 cells, or its
-            source-sink values do not sum to zero.
+            source-sink values are all the same.
         SourceSinkLabelsError: If no cell of the component holds a source or
             sink label.
     """
@@ -790,12 +799,14 @@ def choose_scored_component(
             else "the largest component"
         )
         logger.warning(
-            f"Selected graph components have sizes {list(component_sizes)}. "
-            f"Scoring {chosen} with {n_cells} cells"
+            f"The graph has {len(component_sizes)} connected components, with sizes "
+            f"{describe_component_sizes(component_sizes)}. Scoring {chosen} with "
+            f"{n_cells} cells; the other {len(cells) - n_cells} cells get NaN"
         )
     if n_cells < 4:
         raise ValueError(
-            "The retained graph must contain at least 4 cells for pseudotime scoring"
+            "Pseudotime scoring needs at least 4 connected cells, but the scored "
+            f"component has {n_cells}"
         )
     if isinstance(source_sink, pd.Series):
         labels = source_sink.iloc[np.flatnonzero(cells)].reset_index(drop=True)
@@ -813,9 +824,18 @@ def choose_scored_component(
             "generated source/sink vector",
         )
     else:
-        vector = validate_source_sink_vector(
-            source_sink[cells], n_cells, "ss_vec restricted to the retained component"
-        )
+        vector = source_sink[cells]
+        if vector.min() == vector.max():
+            raise ValueError(
+                f"ss_vec has the same value, {vector[0]:g}, for each of the {n_cells} "
+                "scored cells, so it marks no source and no sink among them"
+            )
+        if not _sums_to_zero(vector):
+            logger.warning(
+                f"The values in ss_vec sum to {vector.sum():.6g} over the {n_cells} "
+                "scored cells, not to zero. They are scored without the part that "
+                "cannot be balanced there"
+            )
     return ScoredComponent(cells, scored_graph, vector)
 
 
@@ -845,11 +865,12 @@ def solve_pseudotime(
         )
     else:
         assert n_singular_vals is not None and random_seed is not None
-        n_modes = min(n_singular_vals, component.graph.shape[0] - 2)
+        n_cells = int(component.graph.shape[0])
+        n_modes = min(n_singular_vals, n_cells - 1)
         if n_modes != n_singular_vals:
             logger.warning(
-                f"Reducing n_singular_vals from {n_singular_vals} to {n_modes} for "
-                "the retained graph size"
+                f"Reducing n_singular_vals from {n_singular_vals} to {n_modes}, because "
+                f"it must be smaller than the number of scored cells ({n_cells})"
             )
         logger.debug("Pseudotime scoring: constructing Laplacian")
         potential = truncated_pba_potential(
@@ -931,14 +952,15 @@ def compute_pseudotime(
             smallest ones (:func:`truncated_pba_potential`).
         n_singular_vals: Number of smallest singular modes, including the null
             mode, for ``method="truncated"`` only, which takes 30 when it is
-            None. A component of fewer than ``n_singular_vals + 2`` cells takes
-            two fewer than its cells, with a warning.
+            None. A component of at most ``n_singular_vals`` cells takes one
+            fewer than its cells, with a warning.
         source_sink: Label of each cell, such as its cluster.
         sources: Labels of the cells where the trajectory starts.
         sinks: Labels of the cells where it ends. The unlabeled cells balance
             the source and sink cells.
         ss_vec: Value of each cell, negative for sources and positive for
-            sinks, which sum to zero.
+            sinks, which sum to zero. Values that do not sum to zero over the
+            scored component alone are scored with a warning.
         min_max_norm_ptime: Whether to scale the scored cells' values to
             between 0 and 1.
         random_seed: Seed of the truncated solve's start vector, for

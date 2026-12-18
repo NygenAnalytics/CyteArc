@@ -11,6 +11,7 @@ import inspect
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from cytearc.trajectory import (
     SourceSinkLabelsError,
     compute_pseudotime,
 )
+from cytearc.trajectory.errors import describe_component_sizes
 from cytearc.utils import logger
 from cytearc.utils.arrays import sorted_places
 from tests import test_trajectory_cells as branching
@@ -48,6 +50,17 @@ def _symmetric(edges: Any, n_cells: int, weights: Any = None) -> csr_matrix:
 def _path(cells: Any, n_cells: int, weights: Any = None) -> csr_matrix:
     """Return the graph that joins each of ``cells`` to the next one."""
     return _symmetric(list(zip(cells[:-1], cells[1:])), n_cells, weights)
+
+
+@pytest.fixture
+def warnings_logged() -> Iterator[list[str]]:
+    """The warnings that CyteArc logs during a test."""
+    messages: list[str] = []
+    sink = logger.add(
+        lambda message: messages.append(message.record["message"]), level="WARNING"
+    )
+    yield messages
+    logger.remove(sink)
 
 
 @pytest.fixture(scope="module")
@@ -113,7 +126,7 @@ def _dense_potential(graph: csr_matrix, vector: Any, n_modes: int) -> np.ndarray
     return right[kept].T @ ((left[:, kept].T @ np.asarray(vector)) / singular[kept])
 
 
-@pytest.mark.parametrize("n_singular_vals", [2, 12, 58, None])
+@pytest.mark.parametrize("n_singular_vals", [2, 12, 59, None])
 def test_the_potential_is_the_dense_pseudoinverse_over_its_modes(
     scarf_graph, scarf_cells, n_singular_vals
 ):
@@ -184,6 +197,43 @@ def test_pseudotimes_of_a_path_derived_by_hand(weights, arguments, expected):
 
     np.testing.assert_allclose(
         compute_pseudotime(graph, **arguments), expected, rtol=0.0, atol=1e-12
+    )
+
+
+@pytest.mark.parametrize(
+    ("n_singular_vals", "expected"),
+    [
+        (3, [0, 0, 1, 1]),
+        (4, [0, 0, 1, 1]),
+        (11, [0, 0, 0.2, 0.4, 0.6, 0.8, 1, 1, 0.8, 0.6, 0.4, 0.2]),
+        (30, [0, 0, 0.2, 0.4, 0.6, 0.8, 1, 1, 0.8, 0.6, 0.4, 0.2]),
+    ],
+)
+def test_a_small_component_keeps_every_mode_but_the_largest(
+    n_singular_vals, expected, warnings_logged
+):
+    # Around a ring, pseudotime rises in equal steps from two neighboring sources
+    # to the two sinks across. The largest mode of a ring changes sign from cell
+    # to cell, so the neighbors cancel along it, and any other mode left out
+    # would show.
+    n_cells = len(expected)
+    ring = _symmetric([(i, (i + 1) % n_cells) for i in range(n_cells)], n_cells)
+    vector = np.zeros(n_cells)
+    vector[:2] = -1.0
+    vector[n_cells // 2 : n_cells // 2 + 2] = 1.0
+
+    computed = compute_pseudotime(
+        ring, method="truncated", n_singular_vals=n_singular_vals, ss_vec=vector
+    )
+
+    np.testing.assert_allclose(computed, expected, rtol=0.0, atol=1e-9)
+    assert warnings_logged == (
+        []
+        if n_singular_vals < n_cells
+        else [
+            f"Reducing n_singular_vals from {n_singular_vals} to {n_cells - 1}, because "
+            f"it must be smaller than the number of scored cells ({n_cells})"
+        ]
     )
 
 
@@ -287,38 +337,63 @@ def test_a_stored_pseudotime_of_some_cells_is_the_pseudotime_of_their_arrays(
     assert np.isnan(computed).any() == (cells != "part")
 
 
-def test_a_reused_pseudotime_warns_of_no_solve():
+@pytest.mark.parametrize("method", _METHODS)
+def test_the_store_scores_and_loads_a_vector_that_its_component_unbalances(
+    method, warnings_logged
+):
+    trajectory = branching._store()
+    store = trajectory.store
+    labels = trajectory.labels[trajectory.graph_rows]
+    # Sinks on the ring, apart from the trajectory, balance the rest of its sources.
+    vector = np.select(
+        [labels == "t1", labels == "a2", labels == "ring"], [-4, 3, 2.25]
+    )
+    assert vector.sum() == 0.0 and vector[labels != "ring"].sum() == -18.0
+
+    ref = store.trajectory.pseudotime(
+        trajectory.graph,
+        ss_vec=by_cell_id(store.cells, vector, rows=trajectory.graph_rows),
+        method=method,
+    )
+    stored, by_store = store.trajectory.load_pseudotime(ref), list(warnings_logged)
+    warnings_logged.clear()
+    computed = compute_pseudotime(
+        store.graph.load(trajectory.graph, symmetric=True), method=method, ss_vec=vector
+    )
+
+    np.testing.assert_array_equal(stored.values, computed)
+    assert np.isnan(computed[labels == "ring"]).all()
+    # Both paths log the same warnings, each once.
+    assert by_store == warnings_logged
+
+
+def test_a_reused_pseudotime_warns_of_no_solve(warnings_logged):
     trajectory = _trajectory_store(_y_graph())
     arguments = {
         "source_sink": trajectory.labels(["root", "x", "A", "x", "B"]),
         "sources": ["root"],
         "method": "truncated",
     }
-    messages: list[str] = []
-    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
-    try:
-        ref = trajectory.store.trajectory.pseudotime(trajectory.graph, **arguments)
-        solved = list(messages)
-        messages.clear()
-        again = trajectory.store.trajectory.pseudotime(trajectory.graph, **arguments)
-    finally:
-        logger.remove(sink)
+    ref = trajectory.store.trajectory.pseudotime(trajectory.graph, **arguments)
+    solved = list(warnings_logged)
+    warnings_logged.clear()
+    again = trajectory.store.trajectory.pseudotime(trajectory.graph, **arguments)
 
     assert again == ref
-    assert len(solved) == 1 and "Reducing n_singular_vals from 30 to 3" in solved[0]
-    assert messages == []
+    assert len(solved) == 1 and "Reducing n_singular_vals from 30 to 4" in solved[0]
+    assert warnings_logged == []
 
 
-def test_a_vector_that_the_scored_component_unbalances_is_not_saved():
+def test_a_vector_that_marks_no_scored_cell_is_not_saved():
     trajectory = _trajectory_store(
         block_diag((_path(range(5), 5), _path(range(4), 4))).toarray()
     )
     store = trajectory.store
     vector = np.zeros(9)
-    vector[[0, 8]] = [-1.0, 1.0]
+    vector[[5, 8]] = [-1.0, 1.0]
     before = store.artifacts.list(kind="metadata_snapshot", scope="datastore")
 
-    with pytest.raises(ValueError, match="ss_vec restricted to the retained component"):
+    with pytest.raises(ValueError, match="ss_vec has the same value, 0, for each"):
         store.trajectory.pseudotime(
             trajectory.graph, ss_vec=by_cell_id(store.cells, vector)
         )
@@ -385,6 +460,50 @@ def test_cells_outside_the_scored_component_change_nothing_in_it(
     np.testing.assert_array_equal(
         computed[9:-1], compute_pseudotime(scarf_graph, source_sink=stage, **arguments)
     )
+
+
+@pytest.mark.parametrize(
+    ("method", "n_modes"), [("untruncated", 60), ("truncated", 30)]
+)
+def test_a_vector_that_its_component_unbalances_is_scored_as_the_pseudoinverse_does(
+    scarf_graph, scarf_cells, method, n_modes, warnings_logged
+):
+    # Cell 62 of a path beside the graph balances 0.75 of cell 0.
+    graph = csr_matrix(block_diag((scarf_graph, _path(range(5), 5))))
+    vector = np.concatenate((scarf_cells["vector"], np.zeros(5)))
+    vector[0] += 0.75
+    vector[62] -= 0.75
+
+    potential = compute_pseudotime(
+        graph, method=method, ss_vec=vector, min_max_norm_ptime=False
+    )
+
+    expected = _dense_potential(scarf_graph, vector[:60], n_modes)
+    close = {"rtol": 0.0, "atol": 1e-10 * np.abs(expected).max()}
+    np.testing.assert_allclose(potential[:60], expected, **close)
+    assert np.isnan(potential[60:]).all()
+    assert warnings_logged == [
+        "The graph has 2 connected components, with sizes 60, 5. Scoring the largest "
+        "component with 60 cells; the other 5 cells get NaN",
+        "The values in ss_vec sum to 0.75 over the 60 scored cells, not to zero. They "
+        "are scored without the part that cannot be balanced there",
+    ]
+
+
+def test_long_lists_of_component_sizes_are_cut():
+    assert describe_component_sizes([5, 3, 8, 3]) == "8, 5, 3 (2 times)"
+    sizes = range(16, 3, -1)
+    graph = csr_matrix(block_diag([_path(range(size), size) for size in sizes]))
+    cut = "sizes 16, 15, 14, 13, 12, 11, 10, 9, 8, 7 and smaller$"
+    labels = ["x"] * (graph.shape[0] - 1) + ["b"]
+
+    with pytest.raises(SourceSinkLabelsError, match=cut) as raised:
+        compute_pseudotime(graph, source_sink=labels, sinks=["b"])
+    assert raised.value.component_sizes == tuple(sizes)
+    with pytest.raises(ValueError, match=f"13 connected components with {cut}"):
+        compute_pseudotime(
+            graph, source_sink=labels, sinks=["b"], component_policy="error"
+        )
 
 
 def test_of_equal_components_the_one_with_the_first_cell_is_scored():
@@ -630,7 +749,7 @@ _REFUSED: dict[str, tuple[Any, dict[str, Any], type[Exception], str]] = {
         {**_LABELED, "source_sink": list("axxxxxxxb")},
         SourceSinkLabelsError,
         r"not found in the retained connected component\. Missing sources: \[\]; "
-        r"missing sinks: \['b'\].* hold \[5, 4\] cells$",
+        r"missing sinks: \['b'\].* have sizes 5, 4$",
     ),
     "vector-of-another-length": (
         _FIVE,
@@ -656,17 +775,17 @@ _REFUSED: dict[str, tuple[Any, dict[str, Any], type[Exception], str]] = {
         ValueError,
         "The values in ss_vec must sum to zero",
     ),
-    "vector-that-the-scored-component-unbalances": (
-        _TWO_PARTS,
-        {"ss_vec": [-1.0, 0, 0, 0, 0, 0, 0, 0, 1.0]},
-        ValueError,
-        "ss_vec restricted to the retained component must sum to zero",
-    ),
     "vector-of-zeros": (
         _FIVE,
         {"ss_vec": np.zeros(5)},
         ValueError,
-        "constant potential",
+        "ss_vec has the same value, 0, for each of the 5 scored cells",
+    ),
+    "vector-constant-on-the-scored-component": (
+        _TWO_PARTS,
+        {"ss_vec": [0.4] * 5 + [-0.5] * 4},
+        ValueError,
+        "ss_vec has the same value, 0.4, for each of the 5 scored cells",
     ),
     # Graphs.
     "dense-graph": (
@@ -718,22 +837,32 @@ _REFUSED: dict[str, tuple[Any, dict[str, Any], type[Exception], str]] = {
         _path(range(3), 3),
         {"ss_vec": [-1.0, 0, 1.0]},
         ValueError,
-        "at least 4 cells",
+        "at least 4 connected cells, but the scored component has 3",
     ),
-    "one-cell": (csr_matrix((1, 1)), {"ss_vec": [0.0]}, ValueError, "at least 4 cells"),
-    "no-cells": (csr_matrix((0, 0)), {"ss_vec": []}, ValueError, "at least 4 cells"),
+    "one-cell": (
+        csr_matrix((1, 1)),
+        {"ss_vec": [0.0]},
+        ValueError,
+        "at least 4 connected cells, but the scored component has 1",
+    ),
+    "no-cells": (
+        csr_matrix((0, 0)),
+        {"ss_vec": []},
+        ValueError,
+        "at least 4 connected cells, but the scored component has 0",
+    ),
     "cells-without-edges": (
         csr_matrix((5, 5)),
         {"ss_vec": np.zeros(5)},
         ValueError,
-        "at least 4 cells",
+        "at least 4 connected cells, but the scored component has 1",
     ),
     # Settings.
     "two-components-refused": (
         _TWO_PARTS,
         {"ss_vec": np.zeros(9), "component_policy": "error"},
         ValueError,
-        r"2 connected components with sizes \[5, 4\]",
+        "2 connected components with sizes 5, 4$",
     ),
     "unknown-policy": (
         _FIVE,
@@ -768,6 +897,17 @@ _REFUSED: dict[str, tuple[Any, dict[str, Any], type[Exception], str]] = {
 }
 
 
+# The refusals of source_sink itself. scarf shows its users every other message as
+# it is, and they give their labels under another name.
+_ABOUT_SOURCE_SINK = {
+    "no-source-or-sink-input",
+    "sources-without-labels",
+    "labels-and-vector",
+    "too-few-labels",
+    "a-table-of-labels",
+}
+
+
 @pytest.mark.parametrize("case", _REFUSED)
 def test_an_input_that_cannot_be_scored_is_refused_by_name(case):
     graph, arguments, error, message = _REFUSED[case]
@@ -775,6 +915,7 @@ def test_an_input_that_cannot_be_scored_is_refused_by_name(case):
     with pytest.raises(error, match=message) as raised:
         compute_pseudotime(graph, **arguments)
     assert type(raised.value) is error
+    assert ("source_sink" in str(raised.value)) == (case in _ABOUT_SOURCE_SINK)
 
 
 @pytest.mark.parametrize(
