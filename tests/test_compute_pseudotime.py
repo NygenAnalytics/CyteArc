@@ -36,6 +36,7 @@ from cytearc.utils.arrays import sorted_places
 from tests import test_trajectory_cells as branching
 from tests.storage_helpers import by_cell_id
 from tests.test_trajectory_record_paths import _trajectory_store, _y_graph
+from tests.thread_helpers import blas_threads, raised_threads
 
 _DATA = Path(__file__).parent / "data" / "pseudotime"
 _METHODS = ("untruncated", "truncated")
@@ -384,6 +385,37 @@ def test_a_reused_pseudotime_warns_of_no_solve(warnings_logged):
     assert again == ref
     assert len(solved) == 1 and "Reducing n_singular_vals from 30 to 4" in solved[0]
     assert warnings_logged == []
+
+
+@pytest.mark.parametrize(
+    ("method", "solver"), [("untruncated", "minres"), ("truncated", "svds")]
+)
+def test_a_store_holds_its_solve_to_its_own_threads(monkeypatch, method, solver):
+    trajectory = _trajectory_store(_y_graph())
+    store = trajectory.store
+    store.nthreads = 2
+    vector = np.array([-1.0, 0.0, 1.0, 0.0, 0.0])
+    solve, seen = getattr(pseudotime_module, solver), []
+
+    def watched(*arguments, **settings):
+        seen.append(blas_threads())
+        return solve(*arguments, **settings)
+
+    monkeypatch.setattr(pseudotime_module, solver, watched)
+    # Three threads around the calls, so the store's two can be neither a limit left
+    # out nor one of a single thread.
+    with raised_threads(blas=3):
+        store.trajectory.pseudotime(
+            trajectory.graph, ss_vec=by_cell_id(store.cells, vector), method=method
+        )
+        # compute_pseudotime leaves the threads to its caller.
+        compute_pseudotime(
+            store.graph.load(trajectory.graph, symmetric=True),
+            ss_vec=vector,
+            method=method,
+        )
+        assert blas_threads() == {3}
+    assert seen == [{2}, {3}]
 
 
 def test_a_vector_that_marks_no_scored_cell_is_not_saved():
