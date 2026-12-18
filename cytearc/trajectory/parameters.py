@@ -40,6 +40,8 @@ PSEUDOTIME_PARAMETERS = frozenset(
 PSEUDOTIME_TRUNCATED_PARAMETERS = frozenset({"n_singular_vals", "random_seed"})
 # The solver bounds that a pseudotime records only when its call set them.
 PSEUDOTIME_SOLVER_PARAMETERS = frozenset({"solver_tol", "max_iterations"})
+# The parameters that every fate map records.
+FATE_PARAMETERS = frozenset({"sinks", "beta", "solver_tol", "max_iterations"})
 # The singular modes and start-vector seed of the truncated potential when a
 # call leaves them unset, the defaults of releases before 1.4.0.
 _TRUNCATED_MODES = 30
@@ -259,6 +261,27 @@ def validate_pseudotime_parameters(parameters: Mapping[str, Any]) -> dict[str, A
         "component_policy": component_policy,
         "solver_tol": solver_tol,
         "max_iterations": max_iterations,
+    }
+
+
+def validate_fate_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
+    require_exact_record_keys(parameters, FATE_PARAMETERS, "Fate-map parameters")
+    return {
+        "sinks": label_parameters(parameters["sinks"], "sinks", required=True),
+        "beta": real_parameter(parameters["beta"], "beta", minimum=0.0),
+        "solver_tol": real_parameter(
+            parameters["solver_tol"],
+            "solver_tol",
+            minimum=0.0,
+            maximum=1.0,
+            minimum_open=True,
+            maximum_open=True,
+        ),
+        "max_iterations": integer_argument(
+            parameters["max_iterations"],
+            "max_iterations",
+            minimum=1,
+        ),
     }
 
 

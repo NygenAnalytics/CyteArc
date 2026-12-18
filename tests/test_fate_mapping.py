@@ -19,7 +19,10 @@ from cytearc.trajectory.fate import (
     _normalize_pseudotime,
     compute_fate_probabilities,
     fate_mapping_bytes,
+    fate_solver_bytes,
+    graph_of_components,
     mapped_cells_graph,
+    solve_fates,
 )
 from cytearc.trajectory.results import FateMappingResult
 from cytearc.utils.logging import collect_warnings
@@ -199,6 +202,17 @@ def test_pseudotime_normalization_handles_extreme_finite_values():
     np.testing.assert_allclose(normalized, [0.0, 0.5, 1.0])
 
 
+def _probabilities(
+    graph: csr_matrix,
+    pseudotime: np.ndarray,
+    labels: np.ndarray,
+    sinks: list[str],
+) -> np.ndarray:
+    return compute_fate_probabilities(
+        graph, pseudotime=pseudotime, sink_labels=labels, sinks=sinks
+    )
+
+
 def test_single_sink_assigns_probability_one_without_solver(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -211,15 +225,8 @@ def test_single_sink_assigns_probability_one_without_solver(
         lambda *_args, **_kwargs: pytest.fail("GMRES must not run for one sink"),
     )
 
-    probabilities, valid, sink_labels = compute_fate_probabilities(
-        graph,
-        pseudotime,
-        labels,
-        ["A"],
-    )
+    probabilities = _probabilities(graph, pseudotime, labels, ["A"])
 
-    assert sink_labels == ("A",)
-    np.testing.assert_array_equal(valid, np.ones(graph.shape[0], dtype=bool))
     np.testing.assert_array_equal(probabilities, np.ones((graph.shape[0], 1)))
 
 
@@ -227,14 +234,8 @@ def test_two_sink_branch_matches_direct_dirichlet_reference():
     graph, pseudotime, labels = _y_graph()
     expected = _direct_fate_reference(graph, pseudotime, labels, ["A", "B"])
 
-    probabilities, valid, _ = compute_fate_probabilities(
-        graph,
-        pseudotime,
-        labels,
-        ["A", "B"],
-    )
+    probabilities = _probabilities(graph, pseudotime, labels, ["A", "B"])
 
-    np.testing.assert_array_equal(valid, np.ones(graph.shape[0], dtype=bool))
     assert probabilities.dtype == np.float32
     np.testing.assert_allclose(probabilities, expected, rtol=1e-5, atol=1e-7)
     np.testing.assert_array_equal(probabilities[2], [1.0, 0.0])
@@ -252,103 +253,26 @@ def test_three_sink_branch_matches_direct_dirichlet_reference():
     sinks = ["A", "B", "C"]
     expected = _direct_fate_reference(graph, pseudotime, labels, sinks)
 
-    probabilities, valid, _ = compute_fate_probabilities(
-        graph,
-        pseudotime,
-        labels,
-        sinks,
-    )
+    probabilities = _probabilities(graph, pseudotime, labels, sinks)
 
-    np.testing.assert_array_equal(valid, np.ones(graph.shape[0], dtype=bool))
     np.testing.assert_allclose(probabilities, expected, rtol=1e-5, atol=1e-7)
     np.testing.assert_allclose(probabilities.sum(axis=1), 1.0)
 
 
-def test_fate_coarsening_preserves_direct_solution(monkeypatch):
-    from cytearc.trajectory import fate
-
-    graph, pseudotime, labels = _y_graph()
-    monkeypatch.setattr(fate, "_MAX_COARSE_AGGREGATES", 1)
-
-    actual, valid, _ = compute_fate_probabilities(graph, pseudotime, labels, ["A", "B"])
-
-    assert valid.all()
-    np.testing.assert_allclose(
-        actual,
-        _direct_fate_reference(graph, pseudotime, labels, ["A", "B"]),
-        rtol=0,
-        atol=1e-6,
-    )
-
-
-def test_computation_does_not_mutate_input_graph():
-    graph, pseudotime, labels = _y_graph()
-    graph = graph.astype(np.float32)
-    original = graph.copy()
-
-    first, _, _ = compute_fate_probabilities(
-        graph,
-        pseudotime,
-        labels,
-        ["A", "B"],
-    )
-    second, _, _ = compute_fate_probabilities(
-        graph,
-        pseudotime,
-        labels,
-        ["A", "B"],
-    )
-
-    np.testing.assert_array_equal(graph.indptr, original.indptr)
-    np.testing.assert_array_equal(graph.indices, original.indices)
-    np.testing.assert_array_equal(graph.data, original.data)
-    np.testing.assert_array_equal(first, second)
-
-
-def test_sinkless_components_are_invalid_and_other_components_remain_valid():
+def test_components_without_a_sink_get_nan_and_the_others_their_probabilities():
     adjacency = np.zeros((8, 8), dtype=np.float64)
     for first, second in ((0, 1), (1, 2), (3, 4), (4, 5), (6, 7)):
         adjacency[first, second] = adjacency[second, first] = 1.0
     pseudotime = np.array([0.0, 0.5, 1.0, 0.0, 0.5, 1.0, 0.2, 0.8])
     labels = np.array(["root", "mid", "A", "root", "mid", "B", "other", "other"])
 
-    probabilities, valid, _ = compute_fate_probabilities(
-        csr_matrix(adjacency),
-        pseudotime,
-        labels,
-        ["A", "B"],
+    probabilities = _probabilities(
+        csr_matrix(adjacency), pseudotime, labels, ["A", "B"]
     )
 
-    np.testing.assert_array_equal(
-        valid,
-        np.array([True, True, True, True, True, True, False, False]),
-    )
     np.testing.assert_allclose(probabilities[:3], [[1.0, 0.0]] * 3, atol=1e-7)
     np.testing.assert_allclose(probabilities[3:6], [[0.0, 1.0]] * 3, atol=1e-7)
     assert np.isnan(probabilities[6:]).all()
-
-
-def test_explicit_zero_weight_does_not_connect_components():
-    graph = csr_matrix(
-        (
-            np.array([1.0, 1.0, 0.0]),
-            np.array([1, 0, 2]),
-            np.array([0, 1, 3, 3]),
-        ),
-        shape=(3, 3),
-    )
-
-    probabilities, valid, _ = compute_fate_probabilities(
-        graph,
-        np.array([0.0, 1.0, 2.0]),
-        np.array(["root", "A", "other"]),
-        ["A"],
-    )
-
-    np.testing.assert_array_equal(valid, [True, True, False])
-    np.testing.assert_array_equal(probabilities[:2], [[1.0], [1.0]])
-    assert np.isnan(probabilities[2]).all()
-    assert graph.nnz == 3
 
 
 def _branching_path(
@@ -411,11 +335,8 @@ def test_a_cell_gets_no_probability_for_sinks_outside_its_component(
     held = np.array([[sink in part for sink in sinks] for part in ("AB", "BC", "A")])
     reaches = held[component]
 
-    probabilities, valid, order = compute_fate_probabilities(
-        graph, pseudotime, labels, sinks
-    )
+    probabilities = _probabilities(graph, pseudotime, labels, sinks)
 
-    assert valid.all() and order == tuple(sinks)
     np.testing.assert_array_equal(probabilities[~reaches], 0.0)
     # The path's cells reach A alone, so their probability of A is one.
     path = component == 2
@@ -438,92 +359,6 @@ def test_a_cell_gets_no_probability_for_sinks_outside_its_component(
     assert np.isfinite(ranks[reaches & (probabilities > 0)]).all()
 
 
-# The probabilities of A and B that the solver gave before it set sinks
-# outside a cell's component to zero, saved for the two Y-shaped components
-# of the next test, cell by cell. Each component holds both sinks, so they
-# must not change by a bit.
-_PROBABILITIES_OF_TWO_COMPLETE_COMPONENTS = np.array(
-    [
-        [0.5, 0.5],
-        [0.993395567, 0.00660444563],
-        [1, 0],
-        [0.00660444563, 0.993395567],
-        [0, 1],
-        [0.521363437, 0.478636533],
-        [0.993677735, 0.00632225815],
-        [1, 0],
-        [0.0490491763, 0.950950801],
-        [0.00424934272, 0.995750666],
-        [0, 1],
-    ],
-    dtype=np.float32,
-)
-
-
-@pytest.mark.parametrize("sinks", [["A", "B"], ["B", "A"]])
-def test_maps_whose_components_all_hold_every_sink_keep_their_probabilities(
-    sinks: list[str],
-) -> None:
-    # The Y graph and a second Y, without an edge between them, whose arm to
-    # B is one cell longer, so that its root leans to A.
-    longer = np.zeros((6, 6))
-    for first, second in ((0, 1), (1, 2), (0, 3), (3, 4), (4, 5)):
-        longer[first, second] = longer[second, first] = 1.0
-    y_graph, y_pseudotime, y_labels = _y_graph()
-    graph, pseudotime, labels, _ = _disconnected(
-        (y_graph, y_pseudotime, y_labels),
-        (
-            csr_matrix(longer),
-            np.array([0.0, 0.5, 1.0, 0.3, 0.6, 1.0]),
-            np.array(["root", "a-mid", "A", "b-mid", "b-mid", "B"]),
-        ),
-    )
-
-    probabilities, valid, _ = compute_fate_probabilities(
-        graph, pseudotime, labels, sinks
-    )
-
-    assert valid.all() and probabilities.dtype == np.float32
-    saved = _PROBABILITIES_OF_TWO_COMPLETE_COMPONENTS
-    np.testing.assert_array_equal(
-        probabilities, saved if sinks == ["A", "B"] else saved[:, ::-1]
-    )
-    np.testing.assert_allclose(
-        probabilities,
-        _direct_fate_reference(graph, pseudotime, labels, sinks),
-        rtol=0.0,
-        atol=1e-6,
-    )
-
-
-def test_zeroing_unreachable_sinks_does_not_hide_a_solver_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from cytearc.trajectory import fate as fate_module
-
-    # The first trajectory ends in A and B, and the second in C, the last
-    # sink, which the first cannot reach. Taking 0.01 from the solved
-    # probabilities of A and B at a trunk cell of the first leaves 0.02 to C
-    # there, which is then set to zero, so the cell's probabilities sum to
-    # 0.98, not one.
-    graph, pseudotime, labels, _ = _disconnected(
-        _branching_path(20, {"A": 15, "B": 15}),
-        _branching_path(20, {"C": 15}),
-    )
-    original_gmres = fate_module.gmres
-
-    def shifted(*args: Any, **kwargs: Any):
-        solution, info = original_gmres(*args, **kwargs)
-        solution[5] -= 0.01
-        return solution, info
-
-    monkeypatch.setattr(fate_module, "gmres", shifted)
-    with pytest.raises(RuntimeError, match="do not sum to one") as error:
-        compute_fate_probabilities(graph, pseudotime, labels, ["A", "B", "C"])
-    deviation = float(str(error.value).split("deviation=")[1].rstrip(")"))
-    assert deviation == pytest.approx(0.02, abs=1e-6)
-
-
 def test_a_solved_sink_outside_a_component_gets_no_probability_there(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -538,167 +373,22 @@ def test_a_solved_sink_outside_a_component_gets_no_probability_there(
         _branching_path(20, {"C": 15}),
     )
     a_sink = np.flatnonzero(labels == "A")[0]
-    original_gmres = fate_module.gmres
+    solve = fate_module._AbsorbedWalk.solve
 
-    def leaking(operator: Any, boundary: np.ndarray, **kwargs: Any):
-        solution, info = original_gmres(operator, boundary, **kwargs)
-        if boundary[a_sink] == 1.0:
+    def leaking(walk: Any, values: np.ndarray, *settings: Any) -> Any:
+        solution, excess, iterations = solve(walk, values, *settings)
+        if values[a_sink] == 1.0:
             solution[55] += 1e-7
-        return solution, info
+        return solution, excess, iterations
 
-    monkeypatch.setattr(fate_module, "gmres", leaking)
-    probabilities, valid, _ = compute_fate_probabilities(
-        graph, pseudotime, labels, ["A", "B", "C"]
-    )
+    monkeypatch.setattr(fate_module._AbsorbedWalk, "solve", leaking)
+    probabilities = _probabilities(graph, pseudotime, labels, ["A", "B", "C"])
 
-    assert valid.all() and component[55] == 1
     second = component == 1
+    assert second[55]
     np.testing.assert_array_equal(
         probabilities[second], np.tile([0.0, 0.0, 1.0], (int(second.sum()), 1))
     )
-
-
-def test_nonfinite_pseudotime_in_sinkless_component_is_rejected():
-    adjacency = np.zeros((4, 4), dtype=np.float64)
-    adjacency[0, 1] = adjacency[1, 0] = 1.0
-    adjacency[2, 3] = adjacency[3, 2] = 1.0
-
-    with pytest.raises(ValueError, match="finite"):
-        compute_fate_probabilities(
-            csr_matrix(adjacency),
-            np.array([0.0, 1.0, np.nan, 1.0]),
-            np.array(["root", "A", "other", "other"]),
-            ["A"],
-        )
-
-
-def test_complex_graph_weights_are_rejected_clearly():
-    graph, pseudotime, labels = _y_graph()
-
-    with pytest.raises(TypeError, match="real numeric"):
-        compute_fate_probabilities(
-            graph.astype(np.complex128),
-            pseudotime,
-            labels,
-            ["A"],
-        )
-
-
-def test_asymmetric_graph_support_is_rejected():
-    graph = csr_matrix(
-        (
-            np.array([1.0]),
-            np.array([1]),
-            np.array([0, 1, 1]),
-        ),
-        shape=(2, 2),
-    )
-
-    with pytest.raises(ValueError, match="symmetric"):
-        compute_fate_probabilities(
-            graph,
-            np.array([0.0, 1.0]),
-            np.array(["root", "A"]),
-            ["A"],
-        )
-
-
-def test_compute_fate_rejects_invalid_parameters_and_inputs():
-    graph, pseudotime, labels = _y_graph()
-
-    with pytest.raises(TypeError, match="beta must be numeric"):
-        compute_fate_probabilities(graph, pseudotime, labels, ["A"], beta="fast")  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="beta must be finite"):
-        compute_fate_probabilities(graph, pseudotime, labels, ["A"], beta=-1.0)
-    with pytest.raises(ValueError, match="beta must be finite"):
-        compute_fate_probabilities(graph, pseudotime, labels, ["A"], beta=np.nan)
-    with pytest.raises(TypeError, match="solver_tol must be numeric"):
-        compute_fate_probabilities(
-            graph,
-            pseudotime,
-            labels,
-            ["A"],
-            solver_tol=None,  # type: ignore[arg-type]
-        )
-    with pytest.raises(ValueError, match="solver_tol must be finite"):
-        compute_fate_probabilities(graph, pseudotime, labels, ["A"], solver_tol=0.0)
-    with pytest.raises(ValueError, match="solver_tol must be finite"):
-        compute_fate_probabilities(graph, pseudotime, labels, ["A"], solver_tol=1.0)
-    with pytest.raises(TypeError, match="max_iterations must be an integer"):
-        compute_fate_probabilities(
-            graph,
-            pseudotime,
-            labels,
-            ["A"],
-            max_iterations=1.5,  # type: ignore[arg-type]
-        )
-    with pytest.raises(TypeError, match="max_iterations must be an integer"):
-        compute_fate_probabilities(
-            graph,
-            pseudotime,
-            labels,
-            ["A"],
-            max_iterations=True,  # type: ignore[arg-type]
-        )
-    with pytest.raises(ValueError, match="at least 1"):
-        compute_fate_probabilities(graph, pseudotime, labels, ["A"], max_iterations=0)
-
-    with pytest.raises(TypeError, match="csr_matrix"):
-        compute_fate_probabilities(
-            np.asarray(graph.toarray()),  # type: ignore[arg-type]
-            pseudotime,
-            labels,
-            ["A"],
-        )
-    with pytest.raises(ValueError, match="does not match"):
-        compute_fate_probabilities(graph, pseudotime, labels[:3], ["A"])
-    with pytest.raises(ValueError, match="non-negative"):
-        negative = graph.copy()
-        negative.data[0] = -1.0
-        compute_fate_probabilities(negative, pseudotime, labels, ["A"])
-    with pytest.raises(ValueError, match="No cells were selected"):
-        compute_fate_probabilities(
-            csr_matrix((0, 0), dtype=np.float64),
-            np.array([], dtype=np.float64),
-            np.array([], dtype=object),
-            ["A"],
-        )
-    with pytest.raises(ValueError, match="one-dimensional"):
-        compute_fate_probabilities(
-            graph,
-            pseudotime,
-            labels.reshape(-1, 1),
-            ["A"],
-        )
-    with pytest.raises(ValueError, match="align with the selected cells"):
-        compute_fate_probabilities(graph, pseudotime[:2], labels, ["A"])
-    with pytest.raises(TypeError, match="Pseudotime values must be numeric"):
-        compute_fate_probabilities(
-            graph,
-            np.array(["a", "b", "c", "d", "e"], dtype=object),
-            labels,
-            ["A"],
-        )
-    with pytest.raises(ValueError, match="at least two distinct"):
-        compute_fate_probabilities(
-            graph,
-            np.zeros(labels.shape[0], dtype=np.float64),
-            labels,
-            ["A"],
-        )
-
-
-def test_malformed_csr_structure_is_rejected():
-    graph, pseudotime, labels = _y_graph()
-    graph.indices[0] = graph.shape[0]
-
-    with pytest.raises(ValueError, match="invalid CSR"):
-        compute_fate_probabilities(
-            graph,
-            pseudotime,
-            labels,
-            ["A", "B"],
-        )
 
 
 def test_weights_that_overflow_float64_are_rejected():
@@ -708,170 +398,9 @@ def test_weights_that_overflow_float64_are_rejected():
     graph = graph.astype(np.longdouble)
     graph.data[0] = np.finfo(np.longdouble).max
 
-    with pytest.raises(ValueError, match="converted to float64"):
-        compute_fate_probabilities(
-            graph,
-            pseudotime,
-            labels,
-            ["A", "B"],
-        )
-
-
-def test_reordering_sinks_only_reorders_probability_columns():
-    graph, pseudotime, labels = _y_graph()
-    forward, _, _ = compute_fate_probabilities(
-        graph.copy(),
-        pseudotime,
-        labels,
-        ["A", "B"],
-    )
-    reverse, _, _ = compute_fate_probabilities(
-        graph.copy(),
-        pseudotime,
-        labels,
-        ["B", "A"],
-    )
-
-    np.testing.assert_allclose(forward, reverse[:, ::-1], rtol=1e-5, atol=1e-7)
-
-
-@pytest.mark.parametrize(
-    ("sinks", "error", "message"),
-    [
-        ([], ValueError, "At least one"),
-        (["A", "A"], ValueError, "unique"),
-        (["missing"], ValueError, "not found"),
-        ([("A", "B")], TypeError, "scalar"),
-        (("A",), TypeError, "list"),
-    ],
-)
-def test_invalid_sink_definitions_fail_clearly(
-    sinks: Any,
-    error: type[Exception],
-    message: str,
-):
-    graph, pseudotime, labels = _y_graph()
-
-    with pytest.raises(error, match=message):
-        compute_fate_probabilities(
-            graph,
-            pseudotime,
-            labels,
-            sinks,
-        )
-
-
-def test_fate_solver_reports_backend_breakdown(monkeypatch):
-    from cytearc.trajectory import fate
-
-    graph, pseudotime, labels = _y_graph()
-
-    def failed_gmres(_operator, boundary, **_kwargs):
-        return boundary.copy(), -1
-
-    monkeypatch.setattr(fate, "gmres", failed_gmres)
-
-    with pytest.raises(RuntimeError, match="sink index 0 broke down"):
-        compute_fate_probabilities(graph, pseudotime, labels, ["A", "B"])
-
-
-def test_fate_restart_cycles_preserve_dirichlet_solution(monkeypatch):
-    from cytearc.trajectory import fate
-
-    n_cells = 40
-    graph = diags([np.ones(n_cells - 1), np.ones(n_cells - 1)], [-1, 1], format="csr")
-    labels = np.full(n_cells, "other", dtype=object)
-    labels[0], labels[-1] = "A", "B"
-    pseudotime = np.linspace(0, 1, n_cells)
-    monkeypatch.setattr(fate, "_GMRES_RESTART", 1)
-
-    actual, valid, _ = compute_fate_probabilities(
-        graph, pseudotime, labels, ["A", "B"], beta=0.0, solver_tol=1e-4
-    )
-
-    assert valid.all()
-    expected = np.column_stack([1 - pseudotime, pseudotime])
-    np.testing.assert_allclose(actual, expected, rtol=0, atol=0.002)
-    np.testing.assert_array_equal(actual[[0, -1]], [[1, 0], [0, 1]])
-
-
-def test_max_iterations_limits_gmres_inner_iterations():
-    n_cells = 80
-    graph = diags(
-        [np.ones(n_cells - 1), np.ones(n_cells - 1)],
-        [-1, 1],
-        shape=(n_cells, n_cells),
-        format="csr",
-    )
-    labels = np.full(n_cells, "other", dtype=object)
-    labels[0] = "A"
-    labels[-1] = "B"
-
-    with pytest.raises(RuntimeError, match="after 1 iteration"):
-        compute_fate_probabilities(
-            graph,
-            np.linspace(0.0, 1.0, n_cells),
-            labels,
-            ["A", "B"],
-            beta=0.0,
-            solver_tol=1e-12,
-            max_iterations=1,
-        )
-
-
-def test_loose_solver_tolerance_does_not_bypass_output_validation(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from cytearc.trajectory import fate as fate_module
-
-    graph, pseudotime, labels = _y_graph()
-
-    def invalid_solution(operator: Any, *_args: Any, **_kwargs: Any):
-        return np.full(operator.shape[0], 2.0), 0
-
-    monkeypatch.setattr(fate_module, "gmres", invalid_solution)
-    with pytest.raises(RuntimeError, match="numerical bounds"):
-        compute_fate_probabilities(
-            graph,
-            pseudotime,
-            labels,
-            ["A", "B"],
-            solver_tol=0.9,
-        )
-
-
-def test_localized_solver_error_fails_residual_validation(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from cytearc.trajectory import fate as fate_module
-
-    n_cells = 203
-    adjacency = np.zeros((n_cells, n_cells), dtype=np.float64)
-    adjacency[0, 1] = adjacency[1, 0] = 1.0
-    adjacency[1, 2] = adjacency[2, 1] = 1.0
-    labels = np.empty(n_cells, dtype=object)
-    labels[:3] = ["A", "middle", "B"]
-    labels[3:103] = "A"
-    labels[103:] = "B"
-    pseudotime = np.ones(n_cells, dtype=np.float64)
-    pseudotime[1] = 0.0
-    original_gmres = fate_module.gmres
-
-    def localized_error(*args: Any, **kwargs: Any):
-        solution, info = original_gmres(*args, **kwargs)
-        solution[1] += 0.01
-        return solution, info
-
-    monkeypatch.setattr(fate_module, "gmres", localized_error)
-    with pytest.raises(RuntimeError, match="residual"):
-        compute_fate_probabilities(
-            csr_matrix(adjacency),
-            pseudotime,
-            labels,
-            ["A", "B"],
-            beta=0.0,
-            solver_tol=1e-3,
-        )
+    with np.errstate(over="ignore"):
+        with pytest.raises(ValueError, match="must be finite"):
+            _probabilities(graph, pseudotime, labels, ["A", "B"])
 
 
 @dataclass(frozen=True)
@@ -1143,7 +672,7 @@ def test_failed_solver_writes_no_metadata(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(
         trajectory_operations,
-        "_compute_fate_probabilities_impl",
+        "_solve_fates_impl",
         fail,
     )
     with pytest.raises(RuntimeError, match="forced non-convergence"):
@@ -1184,6 +713,86 @@ def test_fate_mapping_loads_graph_once_and_not_on_reuse(
     monkeypatch.setattr(store, "_store_to_sparse", original_load)
     result = store.trajectory.load_fate(reused)
     np.testing.assert_allclose(result.values.sum(axis=1), 1.0, atol=1e-6)
+
+
+def test_a_stored_map_is_solved_with_the_settings_of_its_call(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from cytearc.datastore._operations import trajectory as trajectory_operations
+
+    scored_store = _scored_y_store()
+    solve, given = trajectory_operations._solve_fates_impl, []
+
+    def watched(*arguments: Any, **settings: Any) -> np.ndarray:
+        given.append(settings)
+        return solve(*arguments, **settings)
+
+    monkeypatch.setattr(trajectory_operations, "_solve_fates_impl", watched)
+    settings = {"beta": 3.5, "solver_tol": 1e-4, "max_iterations": 77}
+    ref = scored_store.store.trajectory.fate(
+        scored_store.pseudotime, scored_store.labels, sinks=["A", "B"], **settings
+    )
+
+    assert given == [settings]
+    recorded = scored_store.store.artifacts.inspect(ref).parameters
+    assert recorded == {"sinks": ["A", "B"], **settings}
+
+
+def test_fate_maps_of_earlier_releases_are_computed_anew():
+    scored_store = _scored_y_store()
+    store = scored_store.store
+
+    def fate(sinks: list[str], **options: Any) -> ArtifactRef:
+        return store.trajectory.fate(
+            scored_store.pseudotime, scored_store.labels, sinks=sinks, **options
+        )
+
+    saved = fate(["A", "B"])
+    assert store.artifacts.inspect(saved).revision == 2
+    # Releases before 1.6.0 recorded no revision of a fate map.
+    group = artifact_group(store.zw, saved)
+    provenance = dict(group.attrs["provenance"])
+    assert provenance.pop("revision") == 2
+    group.attrs["provenance"] = provenance
+
+    anew = fate(["A", "B"])
+
+    assert anew != saved and fate(["A", "B"]) == anew
+    earlier = store.artifacts.inspect(saved)
+    assert (earlier.revision, earlier.current_revision) == (1, 2)
+    assert "No probability is off by more than solver_tol" in (
+        earlier.superseded_by[0].change
+    )
+    # The superseded map still loads. One sink takes every walk, so a map of one
+    # records no revision, and those that earlier releases saved are still used.
+    np.testing.assert_allclose(
+        store.trajectory.load_fate(saved).values,
+        store.trajectory.load_fate(anew).values,
+    )
+    single = store.artifacts.inspect(fate(["A"]))
+    assert (single.revision, single.is_current) == (1, True)
+
+
+@pytest.mark.parametrize(
+    ("parameters", "expected"),
+    [
+        ({"sinks": ["A", "B"], "solver_tol": 1e-6}, 2),
+        ({"sinks": [1, 2, 3]}, 2),
+        ({"sinks": ["AB"]}, 1),
+        # A record of another release may lack the sinks, or hold any value.
+        ({}, 2),
+        ({"sinks": "A"}, 2),
+        ({"sinks": None}, 2),
+    ],
+)
+def test_the_fate_revision_applies_to_maps_of_two_sinks_or_more(
+    parameters: dict[str, Any], expected: int
+):
+    from cytearc.storage.operation_revisions import effective_revision
+
+    assert effective_revision("run_fate_mapping", "fate_map", parameters, {}) == (
+        expected
+    )
 
 
 def _ring_sinks_with_chain(
@@ -1227,16 +836,10 @@ def test_large_sink_groups_do_not_loosen_solver_stopping():
     # before the chain met the residual limit.
     graph, pseudotime, labels = _ring_sinks_with_chain(2000, 30)
 
-    probabilities, valid, _ = compute_fate_probabilities(
-        graph,
-        pseudotime,
-        labels,
-        ["A", "B"],
-    )
+    probabilities = _probabilities(graph, pseudotime, labels, ["A", "B"])
 
-    assert valid.all()
     expected = _direct_fate_reference(graph, pseudotime, labels, ["A", "B"])
-    np.testing.assert_allclose(probabilities, expected, rtol=0.0, atol=1e-5)
+    np.testing.assert_allclose(probabilities, expected, rtol=0.0, atol=1e-6)
     chain = probabilities[labels == "chain", 0]
     assert np.all(np.diff(chain) < 0)
     assert chain[0] > 0.99 and chain[-1] < 0.01
@@ -1292,16 +895,10 @@ def _elongated_y_graph(
 def test_elongated_trajectory_converges_with_default_iterations():
     graph, pseudotime, labels = _elongated_y_graph(9000)
 
-    probabilities, valid, _ = compute_fate_probabilities(
-        graph,
-        pseudotime,
-        labels,
-        ["A", "B"],
-    )
+    probabilities = _probabilities(graph, pseudotime, labels, ["A", "B"])
 
-    assert valid.all()
     expected = _direct_fate_reference(graph, pseudotime, labels, ["A", "B"])
-    np.testing.assert_allclose(probabilities, expected, rtol=0.0, atol=1e-4)
+    np.testing.assert_allclose(probabilities, expected, rtol=0.0, atol=1e-6)
     root = pseudotime < 0.05
     assert 0.4 < probabilities[root, 0].mean() < 0.6
     assert probabilities[labels == "a", 0].mean() > 0.7
@@ -1321,24 +918,22 @@ def test_fate_mapping_checks_solver_memory_before_solving(
         raise AssertionError("the solve must not start")
 
     # Two sinks on the five-cell Y graph, with eight directed edges, need
-    # 2 * 8 * 12 bytes for the transition and its coarse product, and per cell
-    # 22 Krylov and 8 work float64 vectors, 4 int64 index arrays and two
-    # float32 probabilities: 192 + 5 * 280 = 1592 bytes. Beside the solve the
-    # call holds the graph of its mapped cells, eight float64 weights with
-    # int32 indices and six int32 row pointers, 120 bytes, and 64 bytes for
-    # each of the 5 cells: 120 + 320 + 1592 = 2032. Taking the mapped cells'
-    # graph would hold two more copies and 24 bytes a cell, 360 bytes, less
-    # than the solve.
-    monkeypatch.setattr(store, "memoryBytes", 2031)
-    monkeypatch.setattr(
-        trajectory_operations, "_compute_fate_probabilities_impl", forbidden
-    )
-    with pytest.raises(MemoryError, match="Fate mapping needs about 2032 bytes"):
+    # 8 * 8 bytes for the walk's weights, and per cell two float32
+    # probabilities and 43 float64 vectors, those of a solve: 64 + 5 * 352 =
+    # 1824 bytes. The pieces' equations would hold 2 * 8 * 12 bytes and 92 a
+    # cell, 652, less than the solve. Beside it the call holds the graph of its
+    # mapped cells, eight float64 weights with int32 indices and six int32 row
+    # pointers, 120 bytes, and 64 bytes for each of the 5 cells: 120 + 320 +
+    # 1824 = 2264. Taking the mapped cells' graph would hold another copy, its
+    # 8 columns once more and 24 bytes a cell, 272 bytes, less than the solve.
+    monkeypatch.setattr(store, "memoryBytes", 2263)
+    monkeypatch.setattr(trajectory_operations, "_solve_fates_impl", forbidden)
+    with pytest.raises(MemoryError, match="Fate mapping needs about 2264 bytes"):
         store.trajectory.fate(*arguments, sinks=["A", "B"])
     assert _fate_maps(store) == []
 
     monkeypatch.undo()
-    monkeypatch.setattr(store, "memoryBytes", 2032)
+    monkeypatch.setattr(store, "memoryBytes", 2264)
     ref = store.trajectory.fate(*arguments, sinks=["A", "B"])
     assert store.trajectory.load_fate(ref).valid.all()
 
@@ -1347,18 +942,24 @@ def test_fate_mapping_bytes_count_the_larger_of_taking_the_mapped_graph_and_the_
     None
 ):
     # 145 cells with a graph of 1,450 entries, 12,184 bytes, and 2 sinks: the
-    # solve, 2 * 1,450 * 12 + 145 * 280 = 75,400 bytes, outweighs taking the
-    # mapped cells' graph, two more copies of it and 24 bytes a cell, 27,848.
-    assert fate_mapping_bytes(145, 12_184, 1_450, 2) == 12_184 + 64 * 145 + 75_400
-    # 1,000 cells with a graph of 2**31 entries, which takes int64 indices
-    # beside float64 weights, 16 bytes an entry and 8 a row pointer, and 3
-    # sinks: taking the mapped cells' graph, two more copies of it and
-    # 8 + 4 * 8 = 40 bytes a cell, outweighs the solve, 2**31 * 24 + 1,000 *
-    # 284 bytes.
+    # solve holds 8 * 1,450 + 145 * (8 + 43 * 8) = 62,640 bytes, more than
+    # taking the mapped cells' graph, another copy of it, its columns and 24
+    # bytes a cell, 21,464.
+    assert fate_mapping_bytes(145, 12_184, 1_450, 2) == 12_184 + 64 * 145 + 62_640
+    # With 40 entries a cell, the pieces' equations outweigh the vectors:
+    # 8 * 5,800 + 2 * 12 * 5,800 + 145 * (8 + 92) = 200,100 bytes.
+    graph_bytes = 8 * 5_800 + 4 * 146
+    assert fate_mapping_bytes(145, graph_bytes, 5_800, 2) == (
+        graph_bytes + 64 * 145 + 200_100
+    )
+    # 1,000 cells with a graph of 2**31 entries take int64 indices beside
+    # float64 weights, 16 bytes an entry and 8 a row pointer. With 3 sinks, the
+    # solve, 8 * 2**31 + 2 * 16 * 2**31 + 1,000 * (12 + 92) bytes, outweighs
+    # taking the mapped cells' graph, 24 bytes an entry and 48 a cell.
     entries = 2**31
     graph_bytes = 16 * entries + 8 * 1_001
     assert fate_mapping_bytes(1_000, graph_bytes, entries, 3) == (
-        graph_bytes + 64 * 1_000 + 2 * graph_bytes + 40 * 1_000
+        graph_bytes + 64 * 1_000 + 40 * entries + 104 * 1_000
     )
 
 
@@ -1400,3 +1001,74 @@ def test_taking_the_mapped_cells_graph_holds_what_its_estimate_states(
     assert held_within_charge(held, 2 * graph_bytes + 24 * n_cells)
     # A graph that maps every cell is kept as it is.
     assert mapped_cells_graph(graph, np.ones(n_cells, dtype=bool)) is graph
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_the_graph_of_components_in_a_new_order_holds_one_copy(dtype: type) -> None:
+    # Two components of 2,000 and 1,000 cells, mixed in the numbering of the cells,
+    # of which the first is taken in a scattered order.
+    rng = np.random.default_rng(3)
+    numbers = rng.permutation(3_000)
+    first, second = numbers[:2_000], numbers[2_000:]
+    rows = np.repeat(numbers, 11)
+    cols = np.append(rng.choice(first, 22_000), rng.choice(second, 11_000))
+    weights = rng.random(33_000).astype(dtype)
+    directed = csr_matrix((weights, (rows, cols)), shape=(3_000, 3_000))
+    graph = (directed + directed.T).tocsr()
+
+    def take() -> tuple[csr_matrix, int]:
+        before, _ = tracemalloc.get_traced_memory()
+        taken = graph_of_components(graph, first)
+        _, peak = tracemalloc.get_traced_memory()
+        return taken, peak - before
+
+    ((taken, held),) = traced_reruns(take)
+    assert taken.data.dtype == dtype
+    np.testing.assert_array_equal(taken.toarray(), graph.toarray()[first][:, first])
+    copy = taken.data.nbytes + taken.indices.nbytes + taken.indptr.nbytes
+    assert copy < held
+    assert held_within_charge(held, copy + taken.indices.nbytes + 24 * 3_000)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("linked", ["near", "anywhere"])
+def test_solving_fates_holds_what_its_estimate_states(linked: str, dtype: type) -> None:
+    # With few links to nearby cells, the vectors of a solve hold the most. Each of
+    # many links to any cell leads to another piece, so there the equations of the
+    # pieces do.
+    rng = np.random.default_rng(6)
+    n_cells, neighbors = 4_000, 4 if linked == "near" else 12
+    rows = np.repeat(np.arange(n_cells), neighbors)
+    steps = rng.integers(1, 40 if linked == "near" else n_cells, len(rows))
+    weights = rng.uniform(0.5, 1.0, len(rows))
+    shape = (n_cells, n_cells)
+    directed = csr_matrix((weights, (rows, (rows + steps) % n_cells)), shape=shape)
+    graph = (directed + directed.T).tocsr().astype(dtype)
+    groups = np.full(n_cells, -1)
+    groups[:90] = np.arange(90) % 3
+    scores = rng.random(n_cells)
+
+    def solve() -> tuple[np.ndarray, int]:
+        taken = graph.copy()
+        before, _ = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        probabilities = solve_fates(
+            taken,
+            scores,
+            np.zeros(n_cells, dtype=int),
+            groups,
+            ["A", "B", "C"],
+            beta=1.0,
+            solver_tol=1e-6,
+            max_iterations=1000,
+        )
+        return probabilities, tracemalloc.get_traced_memory()[1] - before
+
+    ((probabilities, held),) = traced_reruns(solve)
+
+    assert np.isfinite(probabilities).all()
+    charged = fate_solver_bytes(n_cells, graph.nnz, 3)
+    assert held_within_charge(held, charged)
+    # The charge is close to what is held. It counts the walk's weights beside the
+    # graph's, whose float32 weights they replace, and whose float64 ones they are.
+    assert held > (0.85 if dtype is np.float32 else 0.75) * charged

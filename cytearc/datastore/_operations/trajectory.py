@@ -110,15 +110,20 @@ from ...trajectory.feature_dynamics import (
     validate_pseudotime_regressor,
 )
 from ...trajectory.parameters import (
+    FATE_PARAMETERS as _FATE_PARAMETERS,
+    pseudotime_parameter_names as _pseudotime_parameter_names,
     requested_ann_params,
+    require_exact_record_keys as _require_exact_record_keys,
     resolve_aggregation_ann_params,
+    resolve_pseudotime_parameters as _resolve_pseudotime_parameters,
+    validate_fate_parameters as _validate_fate_parameters,
+    validate_pseudotime_parameters as _validate_pseudotime_parameters,
 )
 from ...trajectory.artifacts import (
     AGGREGATION_INPUTS as _AGGREGATION_INPUTS,
     AGGREGATION_PAYLOAD as _AGGREGATION_PAYLOAD,
     FATE_DIRECTION_INPUTS as _FATE_DIRECTION_INPUTS,
     FATE_INPUTS as _FATE_INPUTS,
-    FATE_PARAMETERS as _FATE_PARAMETERS,
     LINEAGE_AGGREGATION_INPUTS as _LINEAGE_AGGREGATION_INPUTS,
     LINEAGE_AGGREGATION_PAYLOAD as _LINEAGE_AGGREGATION_PAYLOAD,
     LINEAGE_CURVE_INPUTS as _LINEAGE_CURVE_INPUTS,
@@ -172,7 +177,6 @@ from ...trajectory.artifacts import (
     stored_profile_sizes as _stored_profile_sizes_impl,
     true_array_indices as _true_array_indices,
     validate_aggregation_parameters as _validate_aggregation_parameters,
-    validate_fate_parameters as _validate_fate_parameters,
     validate_lineage_aggregation_parameters as _validate_lineage_aggregation_parameters,
     validate_lineage_curve_parameters as _validate_lineage_curve_parameters,
     validate_lineage_driver_parameters as _validate_lineage_driver_parameters,
@@ -193,17 +197,16 @@ from ...trajectory.curves import (
     projection_scratch_bytes,
     smooth_against_progress as _smooth_against_progress_impl,
 )
-from ...trajectory.errors import (
-    SourceSinkLabelsError,
-    describe_component_sizes as _describe_component_sizes,
-)
 from ...trajectory.fate import (
-    _validate_sink_groups,
-    compute_fate_probabilities as _compute_fate_probabilities_impl,
+    cells_by_score as _cells_by_score_impl,
+    choose_mapped_cells as _choose_mapped_cells_impl,
     direction_scores as _direction_scores_impl,
     fate_map_cells as _fate_map_cells_impl,
     fate_mapping_bytes as _fate_mapping_bytes_impl,
+    graph_of_components as _graph_of_components_impl,
     mapped_cells_graph as _mapped_cells_graph_impl,
+    sink_groups as _sink_groups_impl,
+    solve_fates as _solve_fates_impl,
 )
 from ...trajectory.lineage_tree import (
     cluster_codes as _cluster_codes_impl,
@@ -252,12 +255,6 @@ from ...trajectory.potency import (
     smooth_on_graph as _smooth_on_graph_impl,
     smoothing_bytes as _smoothing_bytes_impl,
     unit_ranks as _unit_ranks_impl,
-)
-from ...trajectory.parameters import (
-    pseudotime_parameter_names as _pseudotime_parameter_names,
-    require_exact_record_keys as _require_exact_record_keys,
-    resolve_pseudotime_parameters as _resolve_pseudotime_parameters,
-    validate_pseudotime_parameters as _validate_pseudotime_parameters,
 )
 from ...trajectory.pseudotime import (
     choose_scored_component as _choose_scored_component_impl,
@@ -2348,20 +2345,19 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 cells by ID; values of other cells are left out. A missing or
                 non-finite value leaves a cell unscored.
             beta: Strength of the penalty applied to backward graph edges.
-            solver_tol: Absolute tolerance on the Bellman residual of each
-                solved sink column. A solve stops once its largest residual
-                over all cells is at most ``solver_tol``, or half of its share
-                of the validation limit when that is smaller, independent of
-                sink size. Results are rejected when any residual exceeds
-                ``10 * solver_tol * (len(sinks) - 1)``, bounded below by
-                float32 precision and above by ``1e-3``.
-            max_iterations: Maximum number of preconditioned GMRES inner
-                iterations per sink. GMRES restart is fixed at 20.
+            solver_tol: The most that a probability may be off, beside the
+                rounding of float32.
+            max_iterations: The most iterations of GMRES for one sink, and for
+                the expected number of steps of the walk, which a map of two
+                sinks or more solves first.
 
         Returns:
             Reference to an artifact containing ``probabilities`` and ``valid``.
 
         Raises:
+            RuntimeError: If the solve cannot show that each probability is
+                within ``solver_tol``, as where the walk takes very many steps
+                to a sink.
             SourceSinkLabelsError: If no selected cell, or no cell that the
                 pseudotime or the direction scores, holds a sink label.
             TypeError: If ``direction`` is neither an artifact reference nor
@@ -2488,27 +2484,15 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             name="sink labels",
         )
         # The solve runs on the scored cells alone, so each sink needs some.
-        ordered_sinks, sink_groups = _validate_sink_groups(
-            sink_values,
-            list(requested_sink_labels),
+        groups = _sink_groups_impl(pd.Series(sink_values), requested_sink_labels)
+        mapped = _choose_mapped_cells_impl(
+            scores,
+            directed.component,
+            directed.component_sizes,
+            groups,
+            requested_sink_labels,
+            scored_cells=directed.scored_cells,
         )
-        scored_groups = set(np.unique(sink_groups[~np.isnan(scores)]).tolist())
-        unscored_sinks = [
-            sink
-            for group, sink in enumerate(ordered_sinks)
-            if group not in scored_groups
-        ]
-        if unscored_sinks:
-            raise SourceSinkLabelsError(
-                f"Sink labels were not found in {directed.scored_cells}: "
-                f"{unscored_sinks}. The graph's connected components have sizes "
-                f"{_describe_component_sizes(directed.component_sizes)}",
-                missing_sources=(),
-                missing_sinks=unscored_sinks,
-                missing_from="scored component",
-                component_sizes=directed.component_sizes,
-            )
-        mapped = _fate_map_cells_impl(scores, directed.component, sink_groups >= 0)
         sinkless = ~np.isnan(scores) & ~mapped
         if sinkless.any():
             # Only a direction score can cover a component without a sink: a
@@ -2573,7 +2557,8 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             return planned.ref
         self._require_writable("run_fate_mapping")
         logger.info(f"Fate mapping: solving on graph {graph_ref.artifact_id}")
-        retained_graph = _mapped_cells_graph_impl(graph_matrix, mapped)
+        cells = _cells_by_score_impl(scores, mapped)
+        retained_graph = _graph_of_components_impl(graph_matrix, cells)
         del graph_matrix
         needed = _fate_mapping_bytes_impl(
             retained_graph.shape[0],
@@ -2593,39 +2578,35 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 item="the fate solver",
                 remedy="compute the pseudotime or the direction score on fewer cells",
             )
-        retained_scores = scores[mapped]
-        retained_sink_values = sink_values[mapped]
-        retained_probabilities, retained_valid, _ = _compute_fate_probabilities_impl(
+        # The graph was loaded for this call, so the solve may overwrite it.
+        retained_probabilities = _solve_fates_impl(
             retained_graph,
-            retained_scores,
-            retained_sink_values,
-            list(requested_sink_labels),
+            scores[cells],
+            directed.component[cells],
+            groups[cells],
+            requested_sink_labels,
             beta=beta,
             solver_tol=solver_tol,
             max_iterations=max_iterations,
-            # The graph was loaded for this call, so the solve may modify it.
-            _copy_graph=False,
         )
         probabilities = np.full(
             (n_cells, len(requested_sink_labels)),
             np.nan,
             dtype=retained_probabilities.dtype,
         )
-        valid = np.zeros(n_cells, dtype=bool)
-        probabilities[mapped] = retained_probabilities
-        valid[mapped] = retained_valid
+        probabilities[cells] = retained_probabilities
         write_cell_data_artifact(
             self.zw,
             planned,
             {
                 "probabilities": probabilities,
-                "valid": valid,
+                "valid": mapped,
             },
             fingerprint_payload=True,
         )
         logger.info(
             f"Stored fate probabilities for {len(requested_sink_labels)} sinks "
-            f"across {int(valid.sum())}/{len(valid)} cells"
+            f"across {int(mapped.sum())}/{len(mapped)} cells"
         )
         return planned.ref
 

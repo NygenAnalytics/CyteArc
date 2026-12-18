@@ -1317,9 +1317,8 @@ def test_each_lineage_takes_its_scale_from_its_own_graph_component() -> None:
     np.testing.assert_array_equal(stored.values[~later, 2:], 0.0)
     np.testing.assert_array_equal(stored.values[later, :2], 0.0)
     curves = store.trajectory.curves(fate, n_points=40, df=6.0)
-    result = store.trajectory.load_lineage_membership(
-        store.trajectory.lineage_membership(curves)
-    )
+    membership = store.trajectory.lineage_membership(curves)
+    result = store.trajectory.load_lineage_membership(membership)
     members = pd.DataFrame(result.members, columns=list(result.lineages))
 
     # Each trunk follows the two lineages of its own component and no other.
@@ -1338,6 +1337,8 @@ def test_each_lineage_takes_its_scale_from_its_own_graph_component() -> None:
     assert 10.0 < table.loc[("e2", "f2"), "pseudotime"] < 20.0
     across = table.drop([("a2", "b2"), ("e2", "f2")])
     assert across["pseudotime"].isna().all() and (across["shared_cells"] == 0).all()
+    with pytest.raises(ValueError, match="no branch point: they never share a cell"):
+        store.trajectory.branch_cells(membership, ["a2", "e2"])
 
 
 @pytest.mark.parametrize(
@@ -1629,16 +1630,8 @@ def test_membership_and_branch_cells_check_their_arguments() -> None:
         store.trajectory.branch_cells(membership, ["a2", "c"])
     with pytest.raises(ValueError, match="window must be above 0"):
         store.trajectory.branch_cells(membership, ["a2", "b2"], window=0.0)
-    # With a band of 1 no cell's two probabilities match, so the pair never
-    # shares a cell.
-    unshared = store.trajectory.lineage_membership(branching.curves, band=1.0)
-    assert math.isnan(
-        store.trajectory.load_lineage_membership(unshared)
-        .branch_points["pseudotime"]
-        .iloc[0]
-    )
-    with pytest.raises(ValueError, match="no branch point: they never share a cell"):
-        store.trajectory.branch_cells(unshared, ["a2", "b2"])
+    # A band of 1 is the largest.
+    store.trajectory.lineage_membership(branching.curves, band=1.0)
     assert len(_artifacts(store, "lineage_membership")) == 2
 
 

@@ -260,9 +260,7 @@ def test_a_refresh_that_fails_leaves_the_saved_map_of_a_score_in_use(
         raise KeyboardInterrupt
 
     with monkeypatch.context() as patch:
-        patch.setattr(
-            trajectory_operations, "_compute_fate_probabilities_impl", interrupted
-        )
+        patch.setattr(trajectory_operations, "_solve_fates_impl", interrupted)
         with pytest.raises(KeyboardInterrupt):
             _direct(scored, pseudotime.values, invalidate_cache=True)
     assert _direct(scored, pseudotime.values) == saved
@@ -425,8 +423,8 @@ def test_a_score_missing_inside_a_scored_component_is_refused(cell: int) -> None
     with pytest.raises(
         ValueError,
         match=(
-            "Direction scores are missing or not finite for 1 cells of graph "
-            "components whose other cells they score"
+            "direction holds no finite value for 1 of the 5 cells of graph "
+            "components whose other cells have one"
         ),
     ):
         _direct(scored, values)
@@ -508,7 +506,7 @@ _ARGUMENT_REFUSALS: dict[
             "graph": scored.graph,
         },
         TypeError,
-        "Direction scores must be real numbers",
+        "direction must hold real numbers",
     ),
     "direction-booleans": (
         lambda scored: {
@@ -516,7 +514,7 @@ _ARGUMENT_REFUSALS: dict[
             "graph": scored.graph,
         },
         TypeError,
-        "Direction scores must be real numbers",
+        "direction must hold real numbers",
     ),
     "direction-too-short": (
         lambda scored: {
@@ -533,7 +531,7 @@ _ARGUMENT_REFUSALS: dict[
             "graph": scored.graph,
         },
         ValueError,
-        "Direction scores hold no finite value",
+        "direction holds no finite value$",
     ),
     "direction-constant-where-mapped": (
         lambda scored: {
@@ -561,7 +559,7 @@ _ARGUMENT_REFUSALS: dict[
     "text-snapshot-as-direction": (
         lambda scored: {"direction": scored.labels, "graph": scored.graph},
         TypeError,
-        "Direction scores must be real numbers",
+        "direction must hold real numbers",
     ),
     "direction-of-another-selection": (
         lambda scored: {
@@ -748,7 +746,7 @@ _DIRECTED_RECORD_TAMPERS: dict[
     ),
     "score-missing-inside-a-component": (
         lambda scored, ref: _rescore(scored, ref, _SPLIT_Y),
-        "Direction scores are missing or not finite for 1 cells",
+        "direction holds no finite value for 1 of the 5 cells",
     ),
     "sinks-without-a-score": (
         lambda scored, ref: _rescore(scored, ref, _ISLAND_ONLY),
@@ -1108,11 +1106,11 @@ def test_direction_scores_keep_the_finite_values_of_whole_components() -> None:
     # The caller's values stay as they were.
     assert values[2] == 7.0
 
-    with pytest.raises(ValueError, match="for 1 cells of graph components"):
+    with pytest.raises(ValueError, match="for 1 of the 2 cells of graph components"):
         direction_scores(np.array([0.5, -1.0, 7.0, np.nan, 1.0]), None, component)
-    with pytest.raises(ValueError, match="hold no finite value"):
+    with pytest.raises(ValueError, match="^direction holds no finite value$"):
         direction_scores(np.array([1.0] * 5), np.ones(5, dtype=bool), component)
-    with pytest.raises(ValueError, match=r"5 values, not an array of shape \(5, 1\)"):
+    with pytest.raises(ValueError, match=r"5 cells, but its shape is \(5, 1\)"):
         direction_scores(np.ones((5, 1)), None, component)
     with pytest.raises(TypeError, match="not values of dtype bool"):
         direction_scores(np.ones(5, dtype=bool), None, component)

@@ -12,6 +12,7 @@ if TYPE_CHECKING:
         scatter_feature_clusters as scatter_feature_clusters,
         validate_pseudotime_regressor as validate_pseudotime_regressor,
     )
+    from .fate import compute_fate_probabilities as compute_fate_probabilities
     from .lineage_tree import build_cluster_tree as build_cluster_tree
     from .pseudotime import (
         compute_pseudotime as compute_pseudotime,
@@ -59,6 +60,7 @@ __all__ = [
     "TrajectoryStatesResult",
     "aggregate_feature_profiles",
     "build_cluster_tree",
+    "compute_fate_probabilities",
     "compute_pseudotime",
     "make_source_sink_vector",
     "pba_potential",
@@ -76,6 +78,7 @@ __getattr__, __dir__ = _lazy_facade(
     {
         "aggregate_feature_profiles": ".feature_dynamics",
         "build_cluster_tree": ".lineage_tree",
+        "compute_fate_probabilities": ".fate",
         "compute_pseudotime": ".pseudotime",
         "make_source_sink_vector": ".pseudotime",
         "pba_potential": ".pseudotime",

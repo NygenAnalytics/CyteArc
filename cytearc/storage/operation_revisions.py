@@ -194,6 +194,14 @@ def _truncates_or_sets_a_tolerance(
     return parameters.get("method") == "truncated" or "solver_tol" in parameters
 
 
+def _solves_for_its_sinks(
+    kind: str, parameters: Mapping[str, Any], inputs: Mapping[str, Any]
+) -> bool:
+    """Select the fate maps of two sinks or more; a single sink takes every walk."""
+    sinks = parameters.get("sinks")
+    return not (isinstance(sinks, list) and len(sinks) == 1)
+
+
 def _finite_number(value: object) -> bool:
     """Return whether a recorded value is a finite number, not a special float."""
     return (
@@ -350,6 +358,19 @@ _OPERATION_REVISIONS: dict[str, tuple[OperationRevision, ...]] = {
                 "affects scores with an automatic threshold"
             ),
             applies=_chooses_its_doublet_thresholds,
+        ),
+    ),
+    "run_fate_mapping": (
+        OperationRevision(
+            revision=2,
+            release="1.6.0",
+            change=(
+                "No probability is off by more than solver_tol, which bounded the "
+                "residual of the solve before. Groups of cells that few or weak links "
+                "join to the rest, and cells that a much heavier link pairs, could "
+                "get wrong probabilities; affects maps of two sinks or more"
+            ),
+            applies=_solves_for_its_sinks,
         ),
     ),
     "run_harmony": (_HARMONY2,),

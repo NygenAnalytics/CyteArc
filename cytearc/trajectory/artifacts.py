@@ -41,7 +41,6 @@ FATE_INPUTS = frozenset(
 FATE_DIRECTION_INPUTS = frozenset(
     {"connectivity_map", "direction", "sink_labels", "cell_selection"}
 )
-FATE_PARAMETERS = frozenset({"sinks", "beta", "solver_tol", "max_iterations"})
 # A state search records its labels and its eigen-solve's bound only when set.
 STATES_INPUTS = frozenset({"connectivity_map", "direction", "cell_selection"})
 STATES_OPTIONAL_INPUTS = frozenset({"labels"})
@@ -182,27 +181,6 @@ def _size_factor(value: Any) -> float | None:
     if value is None:
         return None
     return real_parameter(value, "size_factor", minimum=0.0, minimum_open=True)
-
-
-def validate_fate_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
-    require_exact_record_keys(parameters, FATE_PARAMETERS, "Fate-map parameters")
-    return {
-        "sinks": label_parameters(parameters["sinks"], "sinks", required=True),
-        "beta": real_parameter(parameters["beta"], "beta", minimum=0.0),
-        "solver_tol": real_parameter(
-            parameters["solver_tol"],
-            "solver_tol",
-            minimum=0.0,
-            maximum=1.0,
-            minimum_open=True,
-            maximum_open=True,
-        ),
-        "max_iterations": integer_argument(
-            parameters["max_iterations"],
-            "max_iterations",
-            minimum=1,
-        ),
-    }
 
 
 def validate_states_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:

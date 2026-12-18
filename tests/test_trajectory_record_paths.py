@@ -46,10 +46,12 @@ from cytearc.trajectory.artifacts import (
     pseudotime_payload_is_valid,
     true_array_indices,
     validate_aggregation_parameters,
-    validate_fate_parameters,
     validate_marker_parameters,
 )
-from cytearc.trajectory.parameters import resolve_aggregation_ann_params
+from cytearc.trajectory.parameters import (
+    resolve_aggregation_ann_params,
+    validate_fate_parameters,
+)
 from cytearc.utils.memory_budget import MemoryBudgetError
 
 from .test_graph_coverage import _memory_graph_store
