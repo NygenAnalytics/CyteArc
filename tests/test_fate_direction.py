@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import cytearc.datastore._operations.trajectory as trajectory_operations
 from cytearc.graph.feature_projection import resolve_native_graph_inputs
 from cytearc.metadata.artifacts import plan_cell_data_artifact, write_cell_data_artifact
 from cytearc.metadata.selection import cell_selection_indices
@@ -245,6 +246,32 @@ def test_a_score_equal_to_the_pseudotime_directs_the_same_fate_map() -> None:
     np.testing.assert_allclose(
         shifted.values[:5], by_pseudotime.values[:5], rtol=0.0, atol=1e-6
     )
+
+
+def test_a_refresh_that_fails_leaves_the_saved_map_of_a_score_in_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scored, pseudotime = _y_with_island()
+    store = scored.store
+    saved = _direct(scored, pseudotime.values)
+    snapshots = _direction_snapshots(store)
+
+    def interrupted(*_arguments: Any, **_settings: Any) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            trajectory_operations, "_compute_fate_probabilities_impl", interrupted
+        )
+        with pytest.raises(KeyboardInterrupt):
+            _direct(scored, pseudotime.values, invalidate_cache=True)
+    assert _direct(scored, pseudotime.values) == saved
+
+    # A refresh that ends takes the saved map's place, for the same score.
+    refreshed = _direct(scored, pseudotime.values, invalidate_cache=True)
+    assert refreshed != saved
+    assert _direct(scored, pseudotime.values) == refreshed
+    assert _direction_snapshots(store) == snapshots
 
 
 def test_a_score_directs_the_walk_that_a_direct_solve_predicts() -> None:

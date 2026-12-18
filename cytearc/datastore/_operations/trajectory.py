@@ -1750,7 +1750,6 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 parameters={},
                 inputs={"cell_selection": stored_selection},
                 source_columns=["ss_vec"],
-                invalidate_cache=invalidate_cache,
             )
             del selected_row_ids
 
@@ -2254,8 +2253,6 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
         ledger: MemoryLedger,
         scores: np.ndarray,
         selection: ArtifactRef,
-        *,
-        invalidate_cache: bool,
     ) -> ArtifactRef:
         """Save a direction score given as a Series as a snapshot of the graph's cells.
 
@@ -2290,7 +2287,6 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             parameters={},
             inputs={"cell_selection": selection},
             source_columns=["direction"],
-            invalidate_cache=invalidate_cache,
         )
 
     @validation_scoped
@@ -2524,9 +2520,7 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 "of the fate map"
             )
         if direction is not None and not isinstance(direction, ArtifactRef):
-            direction = self._direction_snapshot(
-                ledger, scores, stored_selection, invalidate_cache=invalidate_cache
-            )
+            direction = self._direction_snapshot(ledger, scores, stored_selection)
 
         arguments = FateMappingArguments(
             connectivity_map=graph_ref,
@@ -2897,10 +2891,7 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 + directed.component.nbytes,
             )
             direction = self._direction_snapshot(
-                ledger,
-                scores,
-                directed.cell_selection,
-                invalidate_cache=invalidate_cache,
+                ledger, scores, directed.cell_selection
             )
         arguments = TrajectoryStatesArguments(
             connectivity_map=graph,

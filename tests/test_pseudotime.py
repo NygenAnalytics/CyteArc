@@ -3812,6 +3812,43 @@ def test_each_pseudotime_revision_applies_to_the_records_that_it_can_change(
     ] == [(2, "1.4.0"), (3, "1.6.0")]
 
 
+def test_a_refresh_that_fails_leaves_the_saved_pseudotime_in_use(monkeypatch):
+    import cytearc.trajectory.pseudotime as pseudotime_module
+
+    from .test_trajectory_record_paths import (
+        _Y_SOURCE_SINK,
+        _trajectory_store,
+        _y_graph,
+    )
+
+    trajectory = _trajectory_store(_y_graph())
+    store = trajectory.store
+
+    def score(**options):
+        return store.trajectory.pseudotime(
+            trajectory.graph,
+            ss_vec=by_cell_id(store.cells, _Y_SOURCE_SINK),
+            **options,
+        )
+
+    def interrupted(*_arguments, **_settings):
+        raise KeyboardInterrupt
+
+    saved = score()
+    vectors = store.artifacts.list(kind="metadata_snapshot", scope="datastore")
+    with monkeypatch.context() as patch:
+        patch.setattr(pseudotime_module, "minres", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            score(invalidate_cache=True)
+    assert score() == saved
+
+    # A refresh that ends takes the saved pseudotime's place, for the same vector.
+    refreshed = score(invalidate_cache=True)
+    assert refreshed != saved
+    assert score() == refreshed
+    assert store.artifacts.list(kind="metadata_snapshot", scope="datastore") == vectors
+
+
 def test_truncated_pseudotimes_of_earlier_releases_are_computed_anew_from_three_modes():
     from cytearc.storage.artifacts import artifact_group
 
