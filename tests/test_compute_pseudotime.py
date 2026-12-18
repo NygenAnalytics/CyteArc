@@ -1012,6 +1012,16 @@ def test_a_solution_that_the_solver_gets_wrong_is_refused(
         compute_pseudotime(scarf_graph, ss_vec=scarf_cells["vector"])
 
 
+def test_a_solution_with_no_error_at_all_is_scored():
+    # The neighbors of each cell on this ring cancel, so V is R. The solve's
+    # numbers are powers of two, so its residual is exactly zero.
+    ring = _symmetric([(0, 1), (1, 2), (2, 3), (3, 0)], 4, [2.0] * 4)
+
+    computed = compute_pseudotime(ring, ss_vec=np.array([-1.0, -1.0, 1.0, 1.0]))
+
+    np.testing.assert_array_equal(computed, [0.0, 0.0, 1.0, 1.0])
+
+
 def test_a_tolerance_too_loose_for_the_graph_is_refused_by_name(
     scarf_graph, scarf_cells
 ):
