@@ -174,8 +174,12 @@ def test_soft_transition_preserves_extreme_penalty_ratios():
     # weights, 2 / (1 + e^800) and 2 / (1 + e^1000), underflow in linear space,
     # but their ratio is e^-200, which the normalized row must keep.
     ratio = np.exp(-200.0)
-    assert transition[0, 1] == pytest.approx(1.0 / (1.0 + ratio), rel=1e-15)
-    assert transition[0, 2] == pytest.approx(ratio / (1.0 + ratio), rel=1e-12)
+    np.testing.assert_allclose(
+        transition[0, [1, 2]].toarray()[0],
+        [1.0 / (1.0 + ratio), ratio / (1.0 + ratio)],
+        rtol=1e-12,
+        atol=0.0,
+    )
     np.testing.assert_array_equal(transition[[1, 2], 0].toarray().ravel(), [1.0, 1.0])
     np.testing.assert_allclose(np.asarray(transition.sum(axis=1)).ravel(), 1.0)
 

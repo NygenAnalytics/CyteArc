@@ -353,7 +353,8 @@ def test_steps_between_cells_are_summed_in_twice_the_precision():
     rng = np.random.default_rng(3)
     n_links = 200
     chances = rng.dirichlet(np.ones(n_links))
-    values = np.append(0.5, rng.random(n_links))
+    # Numbers of many sizes, whose differences round. Those of rng.random() do not.
+    values = np.append(0.5, 10.0 ** rng.uniform(-6.0, 0.0, n_links))
     remainders = np.append(0.0, _floats(4, n_links, 1.0) * 1e-20)
     row = [Fraction(chance) for chance in chances]
     others = [Fraction(v) + Fraction(r) for v, r in zip(values[1:], remainders[1:])]
@@ -380,7 +381,7 @@ def test_steps_between_cells_are_summed_in_twice_the_precision():
     _step_differences(*arrays, plain)
     _exact_step_differences(*arrays, remainders, twice)
 
-    assert twice[0] == pytest.approx(exact, rel=1e-9)
+    assert abs(twice[0] - exact) < 1e-9 * abs(exact)
     assert abs(plain[0] - exact) > 1e-19
     # The other cells end the walk.
     np.testing.assert_array_equal((plain[1:], twice[1:]), 0.0)

@@ -564,14 +564,12 @@ def _grow_pieces(
                 and link > strongest
                 and link >= strong * max(largest[row], largest[col])
             ):
-                other = pieces[col]
-                while joined[other] != other:
-                    other = joined[other]
-                if other != piece:
-                    strongest, neighbor = link, other
-        if neighbor != piece:
-            joined[piece] = neighbor
-            sizes[neighbor] += sizes[piece]
+                # A strong link out of a piece that is not full leads to an earlier
+                # one, so that joining them never closes a circle.
+                if pieces[col] != piece:
+                    strongest, neighbor = link, pieces[col]
+        joined[piece] = neighbor
+        sizes[neighbor] += sizes[piece]
     numbers = np.full(count, -1, dtype=np.int64)
     kept = 0
     for row in range(n_cells):
