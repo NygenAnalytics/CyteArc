@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Iterator
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ import pandas as pd
 import pytest
 from scipy.sparse import block_diag, coo_matrix, csr_array, csr_matrix
 
+import cytearc.trajectory.pseudotime as pseudotime_module
 from cytearc.datastore.namespaces import TrajectoryAccessor
 from cytearc.metadata.artifacts import artifact_values
 from cytearc.storage.artifacts import artifact_group
@@ -936,6 +938,170 @@ def test_a_solve_stops_at_the_bounds_of_its_call(
 
     error = raised.value
     assert (error.method, error.max_iterations, error.solver_tol) == (method, 1, 1e-12)
+
+
+# Parts joined by weak links
+
+
+def _two_groups(link: float) -> csr_matrix:
+    """Return two groups of 6 cells, each cell joined to its group, and one link."""
+    group = np.ones((6, 6)) - np.eye(6)
+    dense = np.block([[group, np.zeros((6, 6))], [np.zeros((6, 6)), group]])
+    dense[0, 6] = dense[6, 0] = link
+    return csr_matrix(dense)
+
+
+# A source in the first group and a sink at the same place in the second.
+_ACROSS = np.zeros(12)
+_ACROSS[[1, 7]] = [-1.0, 1.0]
+
+
+@pytest.mark.parametrize("link", [1e-3, 1e-6, 1e-10])
+def test_a_weak_link_that_float64_can_follow_is_scored(link):
+    computed = compute_pseudotime(_two_groups(link), ss_vec=_ACROSS)
+    raw = compute_pseudotime(
+        _two_groups(link), ss_vec=_ACROSS, min_max_norm_ptime=False
+    )
+
+    # By symmetry V of the second group is -V of the first. With V_0 at the link,
+    # V_1 at the source and c in the other four cells, the equation gives
+    # 2 c = V_0 + V_1, 3 V_1 = 3 V_0 - 5 and (3 + 2 link) V_0 = 3 V_1.
+    at_link, others = link / (3 + 2 * link), link / (6 + 4 * link)
+    first = np.array([at_link, 0.0, others, others, others, others])
+    precision = 1e-15 / link
+    np.testing.assert_allclose(
+        computed, np.concatenate((first, 1.0 - first)), rtol=0.0, atol=precision
+    )
+    assert np.ptp(raw) == pytest.approx(5 / link + 10 / 3, rel=precision)
+
+
+@pytest.mark.parametrize("link", [1e-16, 1e-30])
+def test_parts_joined_by_a_link_that_float64_cannot_follow_are_refused(link):
+    # MINRES reports success here, with the sources scored above the sinks.
+    message = (
+        r"estimated relative error is [\d.]+, above the 0.03 .*: parts of the graph are "
+        r"joined only by links too weak for float64 arithmetic; select the cells of one "
+        r"part and score them on their own$"
+    )
+    for vector in (_ACROSS, -_ACROSS):
+        with pytest.raises(ValueError, match=message):
+            compute_pseudotime(_two_groups(link), ss_vec=vector)
+
+    trajectory = _trajectory_store(_two_groups(link).toarray())
+    with pytest.raises(ValueError, match=message):
+        trajectory.store.trajectory.pseudotime(
+            trajectory.graph, ss_vec=by_cell_id(trajectory.store.cells, _ACROSS)
+        )
+    assert trajectory.artifacts("pseudotime") == []
+
+
+@pytest.mark.parametrize("wrong", [0.0, -1.0, 0.9])
+def test_a_solution_that_the_solver_gets_wrong_is_refused(
+    scarf_graph, scarf_cells, monkeypatch, wrong
+):
+    def minres(*arguments, **settings):
+        solution, _info = solver(*arguments, **settings)
+        # A solver that reports success with nothing solved, the solution
+        # reversed, or a tenth of it missing.
+        return wrong * solution, 0
+
+    solver = pseudotime_module.minres
+    monkeypatch.setattr(pseudotime_module, "minres", minres)
+
+    with pytest.raises(ValueError, match="estimated relative error is"):
+        compute_pseudotime(scarf_graph, ss_vec=scarf_cells["vector"])
+
+
+def test_a_tolerance_too_loose_for_the_graph_is_refused_by_name(
+    scarf_graph, scarf_cells
+):
+    arguments = {"ss_vec": scarf_cells["vector"]}
+    compute_pseudotime(scarf_graph, solver_tol=1e-6, **arguments)
+
+    with pytest.raises(
+        ValueError, match=r"at solver_tol=0\.05\. Lower solver_tol or leave it unset\."
+    ):
+        compute_pseudotime(scarf_graph, solver_tol=0.05, **arguments)
+
+
+def _exact_scores(graph: csr_matrix, vector: np.ndarray) -> np.ndarray:
+    """Solve for the potential in rational arithmetic, and scale it to [0, 1]."""
+    n_cells = graph.shape[0]
+    weights = [[Fraction(w) for w in row] for row in graph.toarray().tolist()]
+    degree = [sum(row) for row in weights]
+    balance = [Fraction(value) for value in vector.tolist()]
+    excess = sum(d * r for d, r in zip(degree, balance)) / sum(d * d for d in degree)
+    # d_i V_i - sum_j W_ij V_j = d_i (R_i - excess d_i), with the last cell's V at 0.
+    system = [
+        [(degree[i] if i == j else 0) - weights[i][j] for j in range(n_cells - 1)]
+        + [degree[i] * (balance[i] - excess * degree[i])]
+        for i in range(n_cells - 1)
+    ]
+    for pivot in range(n_cells - 1):
+        # The matrix is diagonally dominant, so its pivots are never zero.
+        top = system[pivot] = [x / system[pivot][pivot] for x in system[pivot]]
+        for i, row in enumerate(system):
+            if i != pivot and row[pivot]:
+                system[i] = [x - row[pivot] * y for x, y in zip(row, top)]
+    potential = [row[-1] for row in system] + [Fraction(0)]
+    low, high = min(potential), max(potential)
+    return np.array([float((value - low) / (high - low)) for value in potential])
+
+
+def _chain(sizes: list[int], link: float) -> csr_matrix:
+    """Return random connected parts, each joined to the next by one link."""
+    rng = np.random.default_rng(1)
+    edges, start = [], 0
+    for size in sizes:
+        cells = range(start, start + size)
+        edges += [(int(rng.integers(start, cell)), cell) for cell in cells[1:]]
+        edges += [(cell, cell + 2) for cell in cells[:-2]]
+        start += size
+    weights = rng.uniform(0.1, 1.0, len(edges)).tolist()
+    ends = np.cumsum(sizes)[:-1].tolist()
+    return _symmetric(
+        edges + [(end - 1, end) for end in ends], start, weights + [link] * len(ends)
+    )
+
+
+def _one_source_and_sink(sizes: list[int]) -> Iterator[np.ndarray]:
+    """Yield vectors with the sink in the last part, and in the source's own."""
+    for sink in (sum(sizes) - 1, sizes[0] - 1):
+        vector = np.zeros(sum(sizes))
+        vector[[0, sink]] = [-1.0, 1.0]
+        yield vector
+
+
+@pytest.mark.parametrize("solver_tol", [None, 1e-12, 1e-10, 1e-8])
+def test_a_reversed_solution_is_refused_at_every_tolerance(solver_tol):
+    # At 1e-12 and 1e-10 the solve scores the sink lowest, and its residual and
+    # its size look like those of a right one.
+    graph = _chain([30, 10], 1e-16)
+    for vector in _one_source_and_sink([30, 10]):
+        with pytest.raises(ValueError, match="estimated relative error is"):
+            compute_pseudotime(graph, ss_vec=vector, solver_tol=solver_tol)
+
+
+@pytest.mark.parametrize("sizes", [[6, 6], [9, 4], [5, 5, 5]], ids=str)
+@pytest.mark.parametrize("solver_tol", [None, 1e-12, 1e-10, 1e-8, 1e-6])
+def test_no_wrong_pseudotime_is_returned_whatever_the_links_weigh(sizes, solver_tol):
+    scored = set()
+    for exponent in (-30, -17, -16, -15, -14, -13, -12, -11, -10, -8, -6, -3):
+        graph = _chain(sizes, 10.0**exponent)
+        for vector in _one_source_and_sink(sizes):
+            try:
+                computed = compute_pseudotime(
+                    graph, ss_vec=vector, solver_tol=solver_tol
+                )
+            except ValueError as error:
+                assert "estimated relative error" in str(error)
+                continue
+            scored.add(exponent)
+            assert np.abs(computed - _exact_scores(graph, vector)).max() < 0.05
+
+    # Links that float64 can follow are not refused at machine precision.
+    if solver_tol is None:
+        assert {-11, -10, -8, -6, -3} <= scored
 
 
 # Importing

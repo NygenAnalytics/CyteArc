@@ -1529,8 +1529,9 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 machine precision. For ``method="untruncated"`` it is MINRES's
                 ``rtol``: the solve stops once its residual falls below
                 ``solver_tol`` times the estimated norms of the symmetric
-                Laplacian and of its solution, and the potential's error grows
-                smoothly with it. For ``method="truncated"`` it is the relative
+                Laplacian and of its solution, the potential's error grows
+                smoothly with it, and a potential estimated to be off by more
+                than 3% is refused. For ``method="truncated"`` it is the relative
                 tolerance of the singular values, passed to ``svds`` as
                 ``tol``; a looser tolerance can end the search before it finds
                 the smallest singular values, so the potential can lose modes,
@@ -1558,8 +1559,9 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             ValueError: If ``method`` is neither ``"untruncated"`` nor
                 ``"truncated"``, ``n_singular_vals`` or ``random_seed`` is
                 set with ``method="untruncated"``, ``cells`` holds cells
-                outside the graph's, or ``ss_vec`` lacks a scored cell or
-                repeats a cell ID.
+                outside the graph's, ``ss_vec`` lacks a scored cell or
+                repeats a cell ID, or the solve is not accurate enough, as
+                where only links too weak for float64 join parts of the graph.
         """
         if ss_vec is not None:
             require_keyed(

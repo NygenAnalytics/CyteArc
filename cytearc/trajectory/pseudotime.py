@@ -1,5 +1,5 @@
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -41,6 +41,15 @@ _BAR_INTERVAL_SECONDS = 0.5
 # The products of SciPy's check, before MINRES iterates, that its operator is
 # symmetric.
 _SYMMETRY_CHECK_PRODUCTS = 2
+# The largest error, as _solution_error estimates it, of a solution that
+# pba_potential accepts. It was chosen on 1,656 systems of 12 to 400 cells whose
+# parts are joined by links of 1e-30 to 1, each solved at seven tolerances and
+# compared with a solve in 300-bit arithmetic. No accepted potential was off by
+# more than 3.2% of its range at a solver_tol of 1e-6 or tighter, and at machine
+# precision no link of 1e-11 or stronger was refused. At 0.1, potentials off by
+# up to 42% passed. Neighbor graphs of 3,696 to 1,000,000 cells, solved to machine
+# precision, are estimated below 1e-10.
+_MOST_SOLUTION_ERROR = 0.03
 
 
 def validate_source_sink_labels(
@@ -604,6 +613,41 @@ def truncated_pba_potential(
     )
 
 
+def _solution_error(
+    laplacian: Callable[[np.ndarray], np.ndarray],
+    solution: np.ndarray,
+    right_hand_side: np.ndarray,
+) -> float:
+    """Estimate the relative error of a solution ``x`` of ``L_sym x = b``.
+
+    MINRES also reports success when it stops at a least-squares solution or
+    cannot tell the matrix from a singular one, and a small residual does not
+    show which: where parts of the graph are weakly joined, a wrong ``x`` is so
+    large that its residual ``r = b - L_sym x`` is small beside it, as small as
+    a right one's. The estimate is the largest of three errors:
+
+    - ``r.x / b.x``, the share of ``b`` along ``x`` that is left unsolved. It
+      is above 1 when ``x`` points the wrong way.
+    - ``|r| / (q |x|)`` with ``q = r.(L_sym r) / r.r``, the least error that
+      ``r`` stands for. ``r`` lies along the weak links when ``x`` leaves them
+      out.
+    - ``2 eps x.x / b.x``, the rounding of ``L_sym x`` divided by the
+      eigenvalue of ``L_sym`` along ``x``, which is as small as the links are
+      weak.
+    """
+    residual = right_hand_side - laplacian(solution)
+    size, left = solution @ solution, residual @ residual
+    along = right_hand_side @ solution
+    if left == 0.0:
+        return 0.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        unsolved = np.divide(residual @ solution, along)
+        least = np.sqrt(left / size) * left / abs(residual @ laplacian(residual))
+        rounding = 2.0 * np.finfo(np.float64).eps * size / abs(along)
+    # A maximum that keeps NaN, which the caller refuses.
+    return float(np.max([unsolved, least, rounding]))
+
+
 def pba_potential(
     graph: spmatrix | sparray,
     source_sink: np.ndarray,
@@ -632,11 +676,16 @@ def pba_potential(
     progress bar with its products and logs their count at INFO level every
     30 seconds.
 
+    The solution's error is estimated, and a potential whose error could pass
+    3% is refused. Parts of a graph that only links of about 1e-12 of the
+    other weights or weaker join have no potential that float64 arithmetic can
+    find, and a loose ``solver_tol`` loses stronger links too.
+
     Raises:
         TypeError: If the graph is not a SciPy sparse matrix.
         ValueError: If the graph is not square, symmetric or connected, or
-            holds isolated cells, or ``source_sink`` does not hold one finite
-            value per cell.
+            holds isolated cells, ``source_sink`` does not hold one finite
+            value per cell, or the solution is not accurate enough.
         PseudotimeConvergenceError: If the solve reaches ``max_iterations``
             before it meets ``solver_tol``.
     """
@@ -673,6 +722,9 @@ def pba_potential(
     # magnitude of 1, which none of its products can overflow.
     unit = values / magnitude
     projected = unit - degree * float(degree @ unit) / float(degree @ degree)
+    if np.abs(projected).max() <= n_cells * np.finfo(np.float64).eps:
+        # R lies along the degrees, and only rounding is left of it.
+        return np.zeros(n_cells)
     sqrt_degree = np.sqrt(degree)
     inverse_sqrt_degree = 1.0 / sqrt_degree
     right_hand_side = sqrt_degree * projected
@@ -735,6 +787,22 @@ def pba_potential(
             max_iterations=5 * n_cells if max_iterations is None else max_iterations,
             solver_tol=solver_tol,
             relative_residual=float(residual),
+        )
+    error = _solution_error(symmetric_laplacian, solution, right_hand_side)
+    if not error <= _MOST_SOLUTION_ERROR:
+        weak = (
+            "parts of the graph are joined only by links too weak for float64 "
+            "arithmetic; select the cells of one part and score them on their own"
+        )
+        raise ValueError(
+            f"The potential's estimated relative error is {error:.2g}, above the "
+            f"{_MOST_SOLUTION_ERROR} that pseudotime scoring accepts"
+            + (
+                f": {weak}"
+                if solver_tol is None
+                else f", at solver_tol={solver_tol:g}. Lower solver_tol or leave it "
+                f"unset. If the error stays, {weak}"
+            )
         )
     potential = solution * inverse_sqrt_degree
     potential -= potential.mean()
@@ -968,7 +1036,9 @@ def compute_pseudotime(
         component_policy: The component to score in a disconnected graph:
             ``"largest"``, the first of equal ones by row, ``"sources"``, the
             one with the most source cells, or ``"error"`` to refuse the graph.
-        solver_tol: Tolerance of the solve, machine precision when None.
+        solver_tol: Tolerance of the solve, machine precision when None. An
+            untruncated potential that is estimated to be off by more than 3%
+            is refused.
         max_iterations: Bound of the solve, SciPy's default when None.
 
     Returns:
