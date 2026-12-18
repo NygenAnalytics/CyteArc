@@ -1486,8 +1486,9 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
         (``cytearc.trajectory.truncated_pba_potential``); releases before
         1.4.0 computed only this potential, so it reproduces their
         pseudotimes, except on a scored component of at most
-        ``n_singular_vals + 1`` cells, where it keeps one mode more. Either solve advances a progress bar with its products of
-        the Laplacian and logs their count at INFO level every 30 seconds.
+        ``n_singular_vals + 1`` cells, where it keeps one mode more. Either
+        solve advances a progress bar with its products of the Laplacian and
+        logs their count at INFO level every 30 seconds.
 
         Args:
             graph: Explicit connectivity-map or integrated-graph artifact.
