@@ -403,11 +403,9 @@ def test_fate_ordered_sweeps_match_triangular_solve(descending):
         dtype=np.float64,
     )
     graph = csr_matrix(transition)
-    order = np.array([4, 1, 3, 0], dtype=np.int64)
-    rank = np.full(6, -1, dtype=np.int64)
-    rank[order] = np.arange(len(order))
+    absorbing = np.array([False, False, True, False, False, True])
     residual = np.array([2.0, -1.0, 0.5, 3.0, -2.0, 1.5])
-    permutation = np.concatenate(([2, 5], order if descending else order[::-1]))
+    permutation = np.array([2, 5, 4, 3, 1, 0] if descending else [2, 5, 0, 1, 3, 4])
     system = np.eye(6) - transition
     expected = np.empty(6)
     expected[permutation] = solve_triangular(
@@ -422,8 +420,7 @@ def test_fate_ordered_sweeps_match_triangular_solve(descending):
             graph.data,
             graph.indices,
             graph.indptr,
-            order,
-            rank,
+            absorbing,
             residual,
             actual,
             descending,
@@ -432,35 +429,32 @@ def test_fate_ordered_sweeps_match_triangular_solve(descending):
         np.testing.assert_array_equal(actual[[2, 5]], residual[[2, 5]])
 
 
-@pytest.mark.parametrize("n_bins", [1, 2, 3, 7])
-def test_fate_aggregates_match_connected_components_within_bins(n_bins):
-    adjacency = np.zeros((8, 8))
-    for left, right in [(0, 3), (1, 2), (2, 3), (4, 5), (5, 6), (3, 7), (6, 7)]:
-        adjacency[left, right] = adjacency[right, left] = 1
-    graph = csr_matrix(adjacency)
-    rank = np.array([0, 1, 2, 3, 4, 5, 6, -1])
-    bins = rank[:7] * n_bins // 7
-    expected = np.full(8, -1)
-    count = 0
-    for current in np.unique(bins):
-        cells = np.flatnonzero(bins == current)
-        n_components, labels = connected_components(
-            graph[cells][:, cells], directed=False
-        )
-        expected[cells] = labels + count
-        count += n_components
+@pytest.mark.parametrize("strong", [0.0, 0.25, 0.6])
+def test_fate_pieces_match_connected_components_over_strong_links(strong):
+    rng = np.random.default_rng(7)
+    links = np.triu(rng.uniform(0.05, 1.0, (60, 60)) * (rng.random((60, 60)) < 0.05), 1)
+    links += links.T
+    absorbing = np.arange(60) % 10 == 3
+    largest = links.max(axis=1)
+    kept = (links > 0) & (links >= strong * np.maximum.outer(largest, largest))
+    kept[absorbing] = kept[:, absorbing] = False
+    count, expected = connected_components(
+        csr_matrix(kept)[~absorbing][:, ~absorbing], directed=False
+    )
+    weights = links.sum(axis=1)
+    walk = csr_matrix(links / np.where(weights > 0, weights, 1.0)[:, None])
 
-    for kernel in (
-        fate._pseudotime_bin_aggregates,
-        fate._pseudotime_bin_aggregates.py_func,
-    ):
-        actual, n_aggregates = kernel(graph.indptr, graph.indices, rank, n_bins)
-        assert n_aggregates == count
-        assert actual[7] == -1
-        np.testing.assert_array_equal(np.unique(actual[:7]), np.arange(count))
+    # Pieces may hold every cell here, so each takes its whole component.
+    for kernel in (fate._grow_pieces, fate._grow_pieces.py_func):
+        actual, n_pieces = kernel(
+            walk.data, walk.indices, walk.indptr, absorbing, weights, 60, strong
+        )
+        assert n_pieces == count
+        np.testing.assert_array_equal(actual < 0, absorbing)
+        inner = actual[~absorbing]
+        np.testing.assert_array_equal(np.unique(inner), np.arange(count))
         np.testing.assert_array_equal(
-            actual[:, None] == actual[None, :],
-            expected[:, None] == expected[None, :],
+            inner[:, None] == inner[None, :], expected[:, None] == expected[None, :]
         )
 
 
