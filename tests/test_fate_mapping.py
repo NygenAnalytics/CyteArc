@@ -372,20 +372,24 @@ def test_a_solved_sink_outside_a_component_gets_no_probability_there(
         _branching_path(20, {"A": 15, "B": 15}),
         _branching_path(20, {"C": 15}),
     )
-    a_sink = np.flatnonzero(labels == "A")[0]
-    solve = fate_module._AbsorbedWalk.solve
+    # The solver takes the cells by their pseudotime, and solves for the steps of the
+    # walk before it solves for A.
+    place = int(np.flatnonzero(np.argsort(pseudotime, kind="stable") == 55)[0])
+    solve, solved = fate_module._AbsorbedWalk.solve, []
 
-    def leaking(walk: Any, values: np.ndarray, *settings: Any) -> Any:
-        solution, excess, iterations = solve(walk, values, *settings)
-        if values[a_sink] == 1.0:
-            solution[55] += 1e-7
+    def leaking(*arguments: Any) -> Any:
+        solution, excess, iterations = solve(*arguments)
+        solved.append(solution)
+        if len(solved) == 2:
+            assert abs(solution[place]) < 1e-9
+            solution[place] = 1e-7
         return solution, excess, iterations
 
     monkeypatch.setattr(fate_module._AbsorbedWalk, "solve", leaking)
     probabilities = _probabilities(graph, pseudotime, labels, ["A", "B", "C"])
 
     second = component == 1
-    assert second[55]
+    assert second[55] and len(solved) == 3
     np.testing.assert_array_equal(
         probabilities[second], np.tile([0.0, 0.0, 1.0], (int(second.sum()), 1))
     )

@@ -74,6 +74,29 @@ def test_transition_rejects_isolated_transient_cells():
         )
 
 
+def test_a_link_that_underflows_beside_another_stays_a_link():
+    # Both links of cell 0 lead back, over drops of 0.1 and 1. At a bias of 2,000 they
+    # keep shares of e^-200 and e^-2000, whose ratio is below the least float.
+    graph = csr_matrix(np.array([[0.0, 1.0, 1.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]))
+
+    transition = _make_transition(
+        graph, np.array([1.0, 0.9, 0.0]), np.zeros(3, dtype=bool), beta=2000.0
+    )
+
+    assert transition[0, 1] == 1.0
+    assert 0.0 < transition[0, 2] < 1e-300
+
+
+def test_transition_rejects_weights_that_overflow_during_float_conversion():
+    if np.finfo(np.longdouble).max <= np.finfo(np.float64).max:
+        pytest.skip("long double does not exceed float64 on this platform")
+    graph = csr_matrix(np.array([[0, 1], [1, 0]], dtype=np.longdouble))
+    graph.data[:] = np.finfo(np.longdouble).max
+
+    with pytest.raises(ValueError, match="remain finite"):
+        _make_transition(graph, np.array([0.0, 1.0]), np.array([False, True]), beta=1.0)
+
+
 def test_transition_rejects_weights_that_underflow_during_float_conversion():
     longdouble_min = np.nextafter(np.longdouble(0), np.longdouble(1))
     float64_min = np.nextafter(np.float64(0), np.float64(1))
@@ -195,6 +218,35 @@ def test_what_is_left_between_full_pieces_joins_the_strongest_neighbor():
         list(range(2, 10)),
         list(range(10, 18)),
     ]
+
+
+def test_what_is_left_over_follows_its_neighbor_into_the_piece_that_this_one_joined():
+    # Cells 2 to 9 fill a piece. Cell 1 is left over and joins it. A walk steps from
+    # cell 0 to cell 1 alone, and hardly ever back, so cell 0 joins what cell 1 did.
+    steps = np.diag(np.ones(9), 1) + np.diag(np.ones(9), -1)
+    steps[0, 1], steps[1, 0] = 1.0, 0.01
+    walk = csr_matrix(steps)
+
+    pieces, count = _grow_pieces(
+        walk.data, walk.indices, walk.indptr, np.zeros(10, bool), np.ones(10), 8, 0.25
+    )
+
+    assert count == 1 and (pieces == 0).all()
+
+
+def test_parts_that_no_link_joins_stay_pieces_of_their_own(monkeypatch):
+    # Five pairs of cells, each beside a sink of its own.
+    links = {
+        (3 * part + cell, 3 * part + cell + 1): 1.0
+        for part in range(5)
+        for cell in (0, 1)
+    }
+    monkeypatch.setattr(fate_module, "_MOST_PIECES", 3)
+
+    walk = _absorbed(_linked(15, links), range(0, 15, 3))
+
+    assert walk._n_pieces == 5
+    np.testing.assert_array_equal(walk._piece, np.repeat(range(5), 2))
 
 
 def test_pieces_stay_within_their_number_where_the_links_allow_it(monkeypatch):

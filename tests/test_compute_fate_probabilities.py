@@ -1056,6 +1056,25 @@ def test_what_gmres_gets_wrong_is_solved_again_or_refused(
     )
 
 
+@pytest.mark.parametrize("solve", ["steps", "sink"])
+def test_a_gmres_that_returns_without_an_iteration_does_not_loop(monkeypatch, solve):
+    # GMRES does so for a residual below 1e-162, whose square is 0 in float64.
+    gmres, idle = fate_module.gmres, []
+
+    def returned(operator: Any, residual: np.ndarray, **settings: Any) -> Any:
+        # The limit of the steps is 1/2.
+        if (settings["atol"] == 0.5) == (solve == "steps"):
+            idle.append(residual)
+            assert len(idle) < 20
+            return np.zeros_like(residual), 0
+        return gmres(operator, residual, **settings)
+
+    monkeypatch.setattr(fate_module, "gmres", returned)
+
+    assert "after 0 iterations" in _refusal(*_tissue())
+    assert len(idle) > 1
+
+
 @pytest.mark.parametrize("cells", [[2], [1, 2, 3]], ids=str)
 @pytest.mark.parametrize("far", [[1e17, 1e35, -1e35], [1e40, 1e60, -1e60]], ids=str)
 def test_corrections_that_go_far_too_far_are_taken_back(monkeypatch, far, cells):

@@ -765,10 +765,11 @@ class _AbsorbedWalk:
             excess = float(np.max(np.abs(residual) / limit))
             if excess <= 1.0 or iterations >= max_iterations:
                 return values, excess, iterations
-            # The first restart can raise the residual of long walks.
-            if iterations:
-                excesses.append(excess)
-            if len(excesses) > _STALLED_RESTARTS and not (
+            # What the first restart leaves is the first to compare with, as it can
+            # raise the residual of a long walk. Restarts count also when GMRES makes
+            # no iteration, as for a residual whose norm underflows.
+            excesses.append(excess)
+            if len(excesses) > 1 + _STALLED_RESTARTS and not (
                 excess < excesses[-1 - _STALLED_RESTARTS] / 2
             ):
                 return values, excess, iterations
