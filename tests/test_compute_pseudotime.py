@@ -29,6 +29,7 @@ from cytearc.trajectory import (
     PseudotimeConvergenceError,
     SourceSinkLabelsError,
     compute_pseudotime,
+    pba_potential,
 )
 from cytearc.trajectory.errors import describe_component_sizes
 from cytearc.utils import logger
@@ -546,6 +547,48 @@ def test_a_vector_that_its_component_unbalances_is_scored_as_the_pseudoinverse_d
         "The values in ss_vec sum to 0.75 over the 60 scored cells, not to zero. They "
         "are scored without the part that cannot be balanced there",
     ]
+
+
+@pytest.mark.parametrize("size", [1e-18, 1e-12, 1e6, 1e300])
+@pytest.mark.parametrize("method", _METHODS)
+def test_the_size_of_the_vector_changes_no_score(
+    scarf_graph, scarf_cells, method, size
+):
+    vector = scarf_cells["vector"].to_numpy()
+
+    np.testing.assert_allclose(
+        compute_pseudotime(scarf_graph, method=method, ss_vec=size * vector),
+        compute_pseudotime(scarf_graph, method=method, ss_vec=vector),
+        rtol=0.0,
+        atol=1e-12,
+    )
+
+
+def test_a_vector_that_no_kept_mode_holds_is_refused():
+    # Cells 0 and 1 have the same neighbors and weights, so the vector between them is
+    # a mode of its own. It is not among the 30 smallest, which leave only rounding.
+    rng = np.random.default_rng(0)
+    points = rng.normal(size=(60, 3))
+    points[1] = points[0]
+    distances = np.linalg.norm(points[:, np.newaxis] - points, axis=2)
+    weights = np.exp(-(distances**2))
+    np.fill_diagonal(weights, 0.0)
+    graph = csr_matrix((weights + weights.T) / 2)
+    vector = np.zeros(60)
+    vector[:2] = [-1.0, 1.0]
+    assert np.ptp(_dense_potential(graph, vector, 30)) < 1e-12
+
+    with pytest.raises(ValueError, match="constant potential"):
+        compute_pseudotime(graph, method="truncated", ss_vec=vector)
+
+
+def test_a_vector_along_the_degrees_has_no_potential():
+    # The solve of a long path divides by an eigenvalue of about 1e-7, which would
+    # lift the rounding that is left of the vector above the limit of a constant.
+    path = _path(range(5000), 5000, np.random.default_rng(0).uniform(0.1, 1.0, 4999))
+    degree = np.asarray(path.sum(axis=1)).ravel()
+
+    np.testing.assert_array_equal(pba_potential(path, degree), np.zeros(5000))
 
 
 def test_long_lists_of_component_sizes_are_cut():

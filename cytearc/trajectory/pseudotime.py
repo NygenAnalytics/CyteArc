@@ -973,8 +973,9 @@ def solve_pseudotime(
     if not np.isfinite(potential).all():
         raise ValueError("Pseudotime calculation produced non-finite values")
     value_range = float(np.ptp(potential))
-    potential_scale = max(1.0, float(np.abs(potential).max()))
-    if value_range <= np.finfo(float).eps * potential_scale:
+    # The potential spans at least the part of the vector that it balances, so a range
+    # this far below the vector is the rounding of a potential that is zero.
+    if value_range <= 1e-10 * float(np.abs(component.source_sink_vector).max()):
         raise ValueError("Pseudotime calculation produced a constant potential")
     if min_max_norm_ptime:
         potential = np.clip((potential - potential.min()) / value_range, 0.0, 1.0)
