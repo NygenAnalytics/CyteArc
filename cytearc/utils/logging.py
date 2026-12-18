@@ -217,7 +217,7 @@ def host_output(library: str, *, progress: bool) -> Iterator[None]:
         library: Name that marks the calling library's records, such as
             ``"scarf"``.
         progress: Whether CyteArc shows progress bars in the block, whatever
-            :func:`configure_output` set.
+            :func:`cytearc.configure_output` set.
     """
     # Imported when called, so this module still loads alone from its file.
     from cytearc.utils.arguments import bool_argument

@@ -1043,8 +1043,7 @@ def compute_pseudotime(
             weights. Duplicate entries are summed, and a cell's edge to itself
             counts as a weight of the walk.
         method: The potential, ``"untruncated"`` over all modes of the graph's
-            Laplacian (:func:`pba_potential`) or ``"truncated"`` over the
-            smallest ones (:func:`truncated_pba_potential`).
+            Laplacian or ``"truncated"`` over the smallest ones.
         n_singular_vals: Number of smallest singular modes, including the null
             mode, for ``method="truncated"`` only, which takes 30 when it is
             None. A component of at most ``n_singular_vals`` cells takes one
