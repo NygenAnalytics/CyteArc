@@ -387,37 +387,6 @@ def test_a_reused_pseudotime_warns_of_no_solve(warnings_logged):
     assert warnings_logged == []
 
 
-@pytest.mark.parametrize(
-    ("method", "solver"), [("untruncated", "minres"), ("truncated", "svds")]
-)
-def test_a_store_holds_its_solve_to_its_own_threads(monkeypatch, method, solver):
-    trajectory = _trajectory_store(_y_graph())
-    store = trajectory.store
-    store.nthreads = 2
-    vector = np.array([-1.0, 0.0, 1.0, 0.0, 0.0])
-    solve, seen = getattr(pseudotime_module, solver), []
-
-    def watched(*arguments, **settings):
-        seen.append(blas_threads())
-        return solve(*arguments, **settings)
-
-    monkeypatch.setattr(pseudotime_module, solver, watched)
-    # Three threads around the calls, so the store's two can be neither a limit left
-    # out nor one of a single thread.
-    with raised_threads(blas=3):
-        store.trajectory.pseudotime(
-            trajectory.graph, ss_vec=by_cell_id(store.cells, vector), method=method
-        )
-        # compute_pseudotime leaves the threads to its caller.
-        compute_pseudotime(
-            store.graph.load(trajectory.graph, symmetric=True),
-            ss_vec=vector,
-            method=method,
-        )
-        assert blas_threads() == {3}
-    assert seen == [{2}, {3}]
-
-
 def test_a_vector_that_marks_no_scored_cell_is_not_saved():
     trajectory = _trajectory_store(
         block_diag((_path(range(5), 5), _path(range(4), 4))).toarray()
@@ -613,6 +582,16 @@ def test_duplicate_entries_are_summed_without_changing_the_callers_arrays(
     )
     for array, expected in zip((parts.data, parts.indices, vector), before):
         np.testing.assert_array_equal(array, expected)
+
+
+def test_a_graph_of_float32_weights_is_solved_in_float64(scarf_graph, scarf_cells):
+    # A DataStore keeps its graphs in float32, whose values float64 holds exactly.
+    graph, vector = scarf_graph.astype(np.float32), scarf_cells["vector"]
+
+    np.testing.assert_array_equal(
+        compute_pseudotime(graph, ss_vec=vector),
+        compute_pseudotime(graph.astype(np.float64), ss_vec=vector),
+    )
 
 
 @pytest.mark.parametrize("method", _METHODS)
@@ -970,6 +949,55 @@ def test_a_solve_stops_at_the_bounds_of_its_call(
 
     error = raised.value
     assert (error.method, error.max_iterations, error.solver_tol) == (method, 1, 1e-12)
+
+
+# BLAS threads
+
+
+@pytest.mark.parametrize(
+    ("method", "n_singular_vals", "solver"),
+    [("untruncated", None, "minres"), ("truncated", 2, "svds")],
+)
+def test_a_solve_runs_on_one_blas_thread_whatever_its_caller_has_set(
+    scarf_graph, scarf_cells, monkeypatch, method, n_singular_vals, solver
+):
+    solve, during = getattr(pseudotime_module, solver), []
+
+    def watched(*arguments, **settings):
+        during.append(blas_threads())
+        return solve(*arguments, **settings)
+
+    monkeypatch.setattr(pseudotime_module, solver, watched)
+    arguments = {
+        "method": method,
+        "n_singular_vals": n_singular_vals,
+        "ss_vec": scarf_cells["vector"],
+    }
+    with raised_threads(blas=3):
+        compute_pseudotime(scarf_graph, **arguments)
+        after_a_result = blas_threads()
+        with pytest.raises(PseudotimeConvergenceError):
+            compute_pseudotime(
+                scarf_graph, solver_tol=1e-12, max_iterations=1, **arguments
+            )
+        after_an_error = blas_threads()
+
+    assert during == [{1}, {1}]
+    assert after_a_result == after_an_error == {3}
+
+
+def test_the_scores_are_the_same_whatever_number_of_threads_the_caller_has():
+    # OpenBLAS spreads products of more than 10,000 values over its threads, and
+    # each number of threads rounds their sums differently.
+    graph = _chain([6000, 6000], 0.5)
+    vector = np.repeat([-1.0, 0.0, 1.0], [100, 11_800, 100])
+    scores = []
+    for threads in (1, 2, 3):
+        with raised_threads(blas=threads):
+            scores.append(compute_pseudotime(graph, ss_vec=vector))
+
+    np.testing.assert_array_equal(scores[1], scores[0])
+    np.testing.assert_array_equal(scores[2], scores[0])
 
 
 # Parts joined by weak links

@@ -299,7 +299,6 @@ from ...utils.arguments import (
     quoted_examples,
 )
 from ...utils.arrays import array_digest, sorted_places
-from ...utils.compute import process_thread_limit
 from ...utils.logging import logger
 from ...utils.memory_budget import MemoryBudgetError, MemoryLedger, fixed_text_bytes
 from ...utils.numba import numba_threads
@@ -1804,16 +1803,15 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             return planned.ref
         self._require_writable("run_pseudotime_scoring")
 
-        with process_thread_limit(self.nthreads, user_api="blas"):
-            ptime = _solve_pseudotime_impl(
-                component,
-                method=method,
-                n_singular_vals=n_singular_vals,
-                random_seed=random_seed,
-                solver_tol=solver_tol,
-                max_iterations=max_iterations,
-                min_max_norm_ptime=min_max_norm_ptime,
-            )
+        ptime = _solve_pseudotime_impl(
+            component,
+            method=method,
+            n_singular_vals=n_singular_vals,
+            random_seed=random_seed,
+            solver_tol=solver_tol,
+            max_iterations=max_iterations,
+            min_max_norm_ptime=min_max_norm_ptime,
+        )
         write_cell_data_artifact(
             self.zw,
             planned,

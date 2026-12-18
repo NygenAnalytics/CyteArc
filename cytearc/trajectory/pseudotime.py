@@ -22,6 +22,7 @@ from ..utils.arguments import (
     integer_argument,
     require_labels_match_their_text,
 )
+from ..utils.compute import process_thread_limit
 from ..utils.logging import logger
 from ..utils.progress import tqdmbar
 from .errors import (
@@ -940,31 +941,35 @@ def solve_pseudotime(
         PseudotimeConvergenceError: If the solve reaches ``max_iterations``
             before it converges.
     """
-    if method == "untruncated":
-        potential = pba_potential(
-            component.graph,
-            component.source_sink_vector,
-            solver_tol=solver_tol,
-            max_iterations=max_iterations,
-        )
-    else:
-        assert n_singular_vals is not None and random_seed is not None
-        n_cells = int(component.graph.shape[0])
-        n_modes = min(n_singular_vals, n_cells - 1)
-        if n_modes != n_singular_vals:
-            logger.warning(
-                f"Reducing n_singular_vals from {n_singular_vals} to {n_modes}, because "
-                f"it must be smaller than the number of scored cells ({n_cells})"
+    # A sparse solve's vector operations gain little from more BLAS threads, can take
+    # several times as long on many, and round differently on each count.
+    with process_thread_limit(1, user_api="blas"):
+        if method == "untruncated":
+            potential = pba_potential(
+                component.graph,
+                component.source_sink_vector,
+                solver_tol=solver_tol,
+                max_iterations=max_iterations,
             )
-        logger.debug("Pseudotime scoring: constructing Laplacian")
-        potential = truncated_pba_potential(
-            random_walk_laplacian_transpose(component.graph),
-            n_modes,
-            random_seed,
-            component.source_sink_vector,
-            solver_tol=solver_tol,
-            max_iterations=max_iterations,
-        )
+        else:
+            assert n_singular_vals is not None and random_seed is not None
+            n_cells = int(component.graph.shape[0])
+            n_modes = min(n_singular_vals, n_cells - 1)
+            if n_modes != n_singular_vals:
+                logger.warning(
+                    f"Reducing n_singular_vals from {n_singular_vals} to {n_modes}, "
+                    "because it must be smaller than the number of scored cells "
+                    f"({n_cells})"
+                )
+            logger.debug("Pseudotime scoring: constructing Laplacian")
+            potential = truncated_pba_potential(
+                random_walk_laplacian_transpose(component.graph),
+                n_modes,
+                random_seed,
+                component.source_sink_vector,
+                solver_tol=solver_tol,
+                max_iterations=max_iterations,
+            )
     if not np.isfinite(potential).all():
         raise ValueError("Pseudotime calculation produced non-finite values")
     value_range = float(np.ptp(potential))
