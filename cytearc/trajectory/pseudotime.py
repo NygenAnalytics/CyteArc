@@ -1,5 +1,6 @@
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
@@ -15,6 +16,7 @@ from scipy.sparse.linalg import (
 )
 
 from ..neighbors.diffusion import inverse_degree_diagonal
+from ..neighbors.graph import csr_symmetry_error, validate_graph_weights
 from ..utils.arguments import (
     float_argument,
     integer_argument,
@@ -27,6 +29,7 @@ from .errors import (
     SourceSinkLabelsError,
     _check_missing_from,
 )
+from .parameters import resolve_pseudotime_parameters
 
 _COMPONENT_POLICIES = ("largest", "sources", "error")
 # The seconds between the INFO records that report a running solve.
@@ -74,7 +77,8 @@ def validate_source_sink_labels(
     if missing_sources or missing_sinks:
         message = (
             f"Source/sink labels were not found in {context}. "
-            f"Missing sources: {missing_sources}; missing sinks: {missing_sinks}"
+            f"Missing sources: {missing_sources}; missing sinks: {missing_sinks}; "
+            "name only labels that these cells hold"
         )
         if component_sizes is not None:
             message += (
@@ -97,25 +101,29 @@ def make_source_sink_vector(
     """Mark sink cells 1 and source cells -1, and balance the vector over the other cells.
 
     Raises:
-        ValueError: If every cell is a source or a sink, or ``labels`` hold
-            values that would form one label but print differently, such as
-            ``1``, ``1.0`` and ``True``, or values that print alike but would
-            form separate labels, such as ``1`` and ``"1"``.
+        ValueError: If every cell is a source or a sink and their numbers
+            differ, or ``labels`` hold values that would form one label but
+            print differently, such as ``1``, ``1.0`` and ``True``, or values
+            that print alike but would form separate labels, such as ``1`` and
+            ``"1"``.
     """
     require_labels_match_their_text(labels, name="labels")
     sink_mask = labels.isin(sinks).to_numpy(dtype=bool)
     source_mask = labels.isin(sources).to_numpy(dtype=bool)
-    labeled = sink_mask | source_mask
-    if labeled.all():
-        raise ValueError(
-            "All selected cells are labeled as sources or sinks, so the "
-            "source/sink vector cannot be balanced over unlabeled cells"
-        )
+    unlabeled = ~(sink_mask | source_mask)
 
     vector = np.zeros(labels.shape[0], dtype=float)
     vector[sink_mask] = 1.0
     vector[source_mask] = -1.0
-    vector[~labeled] = -vector.sum() / int((~labeled).sum())
+    if unlabeled.any():
+        vector[unlabeled] = -vector.sum() / int(unlabeled.sum())
+    elif vector.sum() != 0.0:
+        raise ValueError(
+            "All selected cells are labeled as sources or sinks (sources: "
+            f"{source_mask.sum()}, sinks: {sink_mask.sum()}), so no unlabeled cell is "
+            "left to balance the source/sink vector; leave some cells unlabeled, or "
+            "label as many sources as sinks"
+        )
     return vector
 
 
@@ -151,7 +159,7 @@ def validate_source_sink_vector(
 
 def pseudotime_components(
     graph: csr_matrix,
-    selected_cell_indices: np.ndarray,
+    selected_cell_indices: np.ndarray | None,
     component_policy: Literal["largest", "sources", "error"],
     *,
     source_cells: np.ndarray | None = None,
@@ -160,11 +168,11 @@ def pseudotime_components(
 
     Components are numbered by decreasing size. Components of equal size are
     numbered in the order of the smallest selected cell index that each
-    holds, then of SciPy's component labels, so component 0 is the one that
-    ``"largest"`` scores. ``"sources"`` scores the component that holds the
-    most of ``source_cells``, a boolean mask that it requires, and a tie goes
-    to the lower number. ``"error"`` refuses a graph of more than one
-    component.
+    holds, or of its first row when the indices are None, then of SciPy's
+    component labels, so component 0 is the one that ``"largest"`` scores.
+    ``"sources"`` scores the component that holds the most of
+    ``source_cells``, a boolean mask that it requires, and a tie goes to the
+    lower number. ``"error"`` refuses a graph of more than one component.
 
     Returns:
         Each cell's component number, the components' cell counts in number
@@ -172,7 +180,10 @@ def pseudotime_components(
     """
     if component_policy not in _COMPONENT_POLICIES:
         raise ValueError("component_policy must be 'largest', 'sources' or 'error'")
-    if graph.shape[0] != graph.shape[1] or graph.shape[0] != len(selected_cell_indices):
+    n_cells = graph.shape[0]
+    if graph.shape[1] != n_cells or (
+        selected_cell_indices is not None and len(selected_cell_indices) != n_cells
+    ):
         raise ValueError(
             "The graph must be square with one row per selected cell index"
         )
@@ -198,6 +209,8 @@ def pseudotime_components(
         return_labels=True,
     )
     sizes = np.bincount(labels, minlength=n_components)
+    if selected_cell_indices is None:
+        selected_cell_indices = np.arange(n_cells)
     smallest_index = np.full(n_components, np.iinfo(np.int64).max, dtype=np.int64)
     np.minimum.at(
         smallest_index,
@@ -719,3 +732,279 @@ def pba_potential(
     potential = solution * inverse_sqrt_degree
     potential -= potential.mean()
     return np.asarray(potential * magnitude)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ScoredComponent:
+    """The connected component that a pseudotime scores, and its source-sink vector.
+
+    ``cells`` marks the component's cells among the graph's. ``graph`` is the
+    graph of those cells alone, and ``source_sink_vector`` holds a value for
+    each of them, which sum to zero.
+    """
+
+    cells: np.ndarray
+    graph: csr_matrix
+    source_sink_vector: np.ndarray
+
+
+def choose_scored_component(
+    graph: csr_matrix,
+    source_sink: pd.Series | np.ndarray,
+    *,
+    sources: list[Any],
+    sinks: list[Any],
+    component_policy: Literal["largest", "sources", "error"],
+) -> ScoredComponent:
+    """Choose the component that a pseudotime scores and balance its source-sink vector.
+
+    ``source_sink`` is a Series of the cells' labels, of which ``sources`` and
+    ``sinks`` name some, or an array of the cells' source-sink values. The
+    caller has checked it over all of the graph's cells with
+    :func:`validate_source_sink_labels` or :func:`validate_source_sink_vector`,
+    which check it here over the component's cells.
+
+    Raises:
+        ValueError: If the component holds fewer than 4 cells, or its
+            source-sink values do not sum to zero.
+        SourceSinkLabelsError: If no cell of the component holds a source or
+            sink label.
+    """
+    source_cells = None
+    if component_policy == "sources":
+        source_cells = (
+            source_sink.isin(sources).to_numpy(dtype=bool)
+            if isinstance(source_sink, pd.Series)
+            else source_sink < 0
+        )
+    component, component_sizes, scored = pseudotime_components(
+        graph, None, component_policy, source_cells=source_cells
+    )
+    cells = component == scored
+    scored_graph = (graph if cells.all() else graph[cells][:, cells]).tocsr()
+    n_cells = int(scored_graph.shape[0])
+    if len(component_sizes) > 1:
+        chosen = (
+            "the component that holds the most source cells,"
+            if component_policy == "sources"
+            else "the largest component"
+        )
+        logger.warning(
+            f"Selected graph components have sizes {list(component_sizes)}. "
+            f"Scoring {chosen} with {n_cells} cells"
+        )
+    if n_cells < 4:
+        raise ValueError(
+            "The retained graph must contain at least 4 cells for pseudotime scoring"
+        )
+    if isinstance(source_sink, pd.Series):
+        labels = source_sink.iloc[np.flatnonzero(cells)].reset_index(drop=True)
+        validate_source_sink_labels(
+            labels,
+            sources,
+            sinks,
+            "the retained connected component",
+            missing_from="scored component",
+            component_sizes=component_sizes,
+        )
+        vector = validate_source_sink_vector(
+            make_source_sink_vector(labels, sources, sinks),
+            n_cells,
+            "generated source/sink vector",
+        )
+    else:
+        vector = validate_source_sink_vector(
+            source_sink[cells], n_cells, "ss_vec restricted to the retained component"
+        )
+    return ScoredComponent(cells, scored_graph, vector)
+
+
+def solve_pseudotime(
+    component: ScoredComponent,
+    *,
+    method: Literal["untruncated", "truncated"],
+    n_singular_vals: int | None,
+    random_seed: int | None,
+    solver_tol: float | None,
+    max_iterations: int | None,
+    min_max_norm_ptime: bool,
+) -> np.ndarray:
+    """Return the pseudotime of a graph's cells, NaN outside its scored component.
+
+    Raises:
+        ValueError: If the potential is constant or not finite.
+        PseudotimeConvergenceError: If the solve reaches ``max_iterations``
+            before it converges.
+    """
+    if method == "untruncated":
+        potential = pba_potential(
+            component.graph,
+            component.source_sink_vector,
+            solver_tol=solver_tol,
+            max_iterations=max_iterations,
+        )
+    else:
+        assert n_singular_vals is not None and random_seed is not None
+        n_modes = min(n_singular_vals, component.graph.shape[0] - 2)
+        if n_modes != n_singular_vals:
+            logger.warning(
+                f"Reducing n_singular_vals from {n_singular_vals} to {n_modes} for "
+                "the retained graph size"
+            )
+        logger.debug("Pseudotime scoring: constructing Laplacian")
+        potential = truncated_pba_potential(
+            random_walk_laplacian_transpose(component.graph),
+            n_modes,
+            random_seed,
+            component.source_sink_vector,
+            solver_tol=solver_tol,
+            max_iterations=max_iterations,
+        )
+    if not np.isfinite(potential).all():
+        raise ValueError("Pseudotime calculation produced non-finite values")
+    value_range = float(np.ptp(potential))
+    potential_scale = max(1.0, float(np.abs(potential).max()))
+    if value_range <= np.finfo(float).eps * potential_scale:
+        raise ValueError("Pseudotime calculation produced a constant potential")
+    if min_max_norm_ptime:
+        potential = np.clip((potential - potential.min()) / value_range, 0.0, 1.0)
+        if not np.isfinite(potential).all():
+            raise ValueError("Pseudotime normalization produced non-finite values")
+    pseudotime = np.full(component.cells.shape[0], np.nan, dtype=float)
+    pseudotime[component.cells] = potential
+    return pseudotime
+
+
+def _checked_graph(graph: csr_matrix) -> csr_matrix:
+    """Return a symmetric graph in canonical format, or refuse it.
+
+    Duplicate entries are summed and stored zeros dropped, on a copy: SciPy's
+    component search follows a stored zero as an edge, and the walk does not.
+    """
+    validate_graph_weights(graph)
+    if graph.shape[0] != graph.shape[1]:
+        raise ValueError(
+            "graph must be square, with a row and a column for each cell, but its "
+            f"shape is {graph.shape}"
+        )
+    if not graph.has_canonical_format or np.count_nonzero(graph.data) != graph.nnz:
+        graph = graph.astype(np.float64)
+        graph.sum_duplicates()
+        graph.eliminate_zeros()
+    if csr_symmetry_error(graph.indptr, graph.indices, graph.data, True):
+        raise ValueError(
+            "graph must be symmetric, with the same weight on each edge in both "
+            "directions; (graph + graph.T) / 2 removes differences due to rounding"
+        )
+    return graph
+
+
+def compute_pseudotime(
+    graph: csr_matrix,
+    *,
+    method: Literal["untruncated", "truncated"] = "untruncated",
+    n_singular_vals: int | None = None,
+    source_sink: Any = None,
+    sources: list[Any] | None = None,
+    sinks: list[Any] | None = None,
+    ss_vec: Any = None,
+    min_max_norm_ptime: bool = True,
+    random_seed: int | None = None,
+    component_policy: Literal["largest", "sources", "error"] = "largest",
+    solver_tol: float | None = None,
+    max_iterations: int | None = None,
+) -> np.ndarray:
+    """Order a graph's cells from their sources to their sinks, without a store.
+
+    The pseudotime is that of ``ds.trajectory.pseudotime``, which computes it
+    with the same code: the potential of population balance analysis (Weinreb
+    et al. 2018) on one connected component of the graph. Pass either
+    ``source_sink`` with ``sources``, ``sinks`` or both, or ``ss_vec``. The
+    graph's rows are the cells, so both are read by position.
+
+    Args:
+        graph: Symmetric neighbor graph of the cells, with finite, non-negative
+            weights. Duplicate entries are summed, and a cell's edge to itself
+            counts as a weight of the walk.
+        method: The potential, ``"untruncated"`` over all modes of the graph's
+            Laplacian (:func:`pba_potential`) or ``"truncated"`` over the
+            smallest ones (:func:`truncated_pba_potential`).
+        n_singular_vals: Number of smallest singular modes, including the null
+            mode, for ``method="truncated"`` only, which takes 30 when it is
+            None. A component of fewer than ``n_singular_vals + 2`` cells takes
+            two fewer than its cells, with a warning.
+        source_sink: Label of each cell, such as its cluster.
+        sources: Labels of the cells where the trajectory starts.
+        sinks: Labels of the cells where it ends. The unlabeled cells balance
+            the source and sink cells.
+        ss_vec: Value of each cell, negative for sources and positive for
+            sinks, which sum to zero.
+        min_max_norm_ptime: Whether to scale the scored cells' values to
+            between 0 and 1.
+        random_seed: Seed of the truncated solve's start vector, for
+            ``method="truncated"`` only, which takes 4444 when it is None.
+        component_policy: The component to score in a disconnected graph:
+            ``"largest"``, the first of equal ones by row, ``"sources"``, the
+            one with the most source cells, or ``"error"`` to refuse the graph.
+        solver_tol: Tolerance of the solve, machine precision when None.
+        max_iterations: Bound of the solve, SciPy's default when None.
+
+    Returns:
+        The pseudotime of each cell, NaN outside the scored component.
+
+    Raises:
+        TypeError: If ``graph`` is not a ``scipy.sparse.csr_matrix`` of real
+            numbers, or another argument has the wrong type.
+        ValueError: If the graph or another argument cannot be scored; the
+            message names it.
+        SourceSinkLabelsError: If no cell, or no cell of the scored component,
+            holds a source or sink label.
+        PseudotimeConvergenceError: If the solve reaches ``max_iterations``
+            before it converges.
+    """
+    parameters = resolve_pseudotime_parameters(
+        method=method,
+        n_singular_vals=n_singular_vals,
+        source_sink=source_sink,
+        sources=sources,
+        sinks=sinks,
+        ss_vec=ss_vec,
+        min_max_norm_ptime=min_max_norm_ptime,
+        random_seed=random_seed,
+        component_policy=component_policy,
+        solver_tol=solver_tol,
+        max_iterations=max_iterations,
+    )
+    source_labels = list(parameters["sources"])
+    sink_labels = list(parameters["sinks"])
+    graph = _checked_graph(graph)
+    n_cells = int(graph.shape[0])
+    cell_values: pd.Series | np.ndarray
+    if ss_vec is None:
+        if np.shape(source_sink) != (n_cells,):
+            raise ValueError(
+                f"source_sink must hold one label for each of the graph's {n_cells} "
+                f"cells, but its shape is {np.shape(source_sink)}"
+            )
+        cell_values = pd.Series(source_sink)
+        validate_source_sink_labels(
+            cell_values, source_labels, sink_labels, "the selected cells"
+        )
+    else:
+        cell_values = validate_source_sink_vector(ss_vec, n_cells, "ss_vec")
+    component = choose_scored_component(
+        graph,
+        cell_values,
+        sources=source_labels,
+        sinks=sink_labels,
+        component_policy=parameters["component_policy"],
+    )
+    return solve_pseudotime(
+        component,
+        method=parameters["method"],
+        n_singular_vals=parameters["n_singular_vals"],
+        random_seed=parameters["random_seed"],
+        solver_tol=parameters["solver_tol"],
+        max_iterations=parameters["max_iterations"],
+        min_max_norm_ptime=parameters["min_max_norm_ptime"],
+    )

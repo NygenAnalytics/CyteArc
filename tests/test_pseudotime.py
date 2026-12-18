@@ -249,7 +249,7 @@ def test_raw_source_sink_scoring_owns_the_vector_before_validation_and_snapshot(
     source_sink[retained[-1]] = 1.0
     expected = source_sink.copy()
     original_validator = trajectory_operations._validate_source_sink_vector_impl
-    original_potential = trajectory_operations._pba_potential_impl
+    original_solve = trajectory_operations._solve_pseudotime_impl
     received: list[np.ndarray] = []
 
     def mutate_caller_after_validation(values, n_cells, context):
@@ -258,9 +258,9 @@ def test_raw_source_sink_scoring_owns_the_vector_before_validation_and_snapshot(
             source_sink[:] *= -1.0
         return validated
 
-    def capture_source_sink(graph, values, **bounds):
-        received.append(np.array(values, copy=True))
-        return original_potential(graph, values, **bounds)
+    def capture_source_sink(component, **parameters):
+        received.append(np.array(component.source_sink_vector, copy=True))
+        return original_solve(component, **parameters)
 
     monkeypatch.setattr(
         trajectory_operations,
@@ -269,7 +269,7 @@ def test_raw_source_sink_scoring_owns_the_vector_before_validation_and_snapshot(
     )
     monkeypatch.setattr(
         trajectory_operations,
-        "_pba_potential_impl",
+        "_solve_pseudotime_impl",
         capture_source_sink,
     )
     ref = datastore.trajectory.pseudotime(
@@ -288,10 +288,15 @@ def test_raw_source_sink_scoring_owns_the_vector_before_validation_and_snapshot(
     np.testing.assert_array_equal(source_sink, -expected)
 
 
-def test_source_sink_vector_rejects_fully_labeled_cells():
-    labels = pd.Series(["source", "sink"])
-    with pytest.raises(ValueError, match="All selected cells"):
-        _make_source_sink_vector(labels, ["source"], ["sink"])
+def test_fully_labeled_cells_balance_only_with_as_many_sources_as_sinks():
+    labels = pd.Series(["source", "sink", "sink", "source"])
+    np.testing.assert_array_equal(
+        _make_source_sink_vector(labels, ["source"], ["sink"]), [-1.0, 1.0, 1.0, -1.0]
+    )
+    with pytest.raises(
+        ValueError, match=r"All selected cells are labeled .*sources: 1, sinks: 2"
+    ):
+        _make_source_sink_vector(labels[:3], ["source"], ["sink"])
 
 
 def test_largest_component_selection_is_deterministic_on_ties():
@@ -2818,7 +2823,8 @@ def test_missing_source_and_sink_labels_raise_a_typed_error():
     assert (error.missing_from, error.component_sizes) == ("labels", None)
     assert str(error) == (
         "Source/sink labels were not found in test cells. "
-        "Missing sources: ['x']; missing sinks: ['y']"
+        "Missing sources: ['x']; missing sinks: ['y']; name only labels that these "
+        "cells hold"
     )
 
     # The error is a ValueError, so earlier handlers still catch it.

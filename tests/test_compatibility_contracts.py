@@ -32,6 +32,7 @@ _EXPECTED_TRAJECTORY_EXPORTS = (
     "TrajectoryStatesResult",
     "aggregate_feature_profiles",
     "build_cluster_tree",
+    "compute_pseudotime",
     "make_source_sink_vector",
     "pba_potential",
     "random_walk_laplacian_transpose",

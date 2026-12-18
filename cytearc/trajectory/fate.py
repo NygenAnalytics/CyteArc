@@ -6,7 +6,11 @@ from scipy.sparse import csr_matrix, diags
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import LinearOperator, gmres, splu
 
-from ..neighbors.graph import _sparse_index_bytes, csr_symmetry_error
+from ..neighbors.graph import (
+    _sparse_index_bytes,
+    csr_symmetry_error,
+    validate_graph_weights,
+)
 from ..utils.logging import logger
 from ..utils.numba import njit
 from .errors import SourceSinkLabelsError
@@ -265,22 +269,11 @@ def _validate_graph(
     graph: csr_matrix,
     n_cells: int,
 ) -> None:
-    if not isinstance(graph, csr_matrix):
-        raise TypeError("graph must be a scipy.sparse.csr_matrix")
-    try:
-        graph.check_format(full_check=True)
-    except ValueError as exc:
-        raise ValueError("graph has invalid CSR structure") from exc
+    validate_graph_weights(graph)
     if graph.shape != (n_cells, n_cells):
         raise ValueError(
             f"Graph shape {graph.shape} does not match {n_cells} selected cells"
         )
-    if graph.data.dtype.kind not in "buif":
-        raise TypeError("Graph weights must be real numeric values")
-    if not np.isfinite(graph.data).all():
-        raise ValueError("Graph weights must be finite")
-    if np.any(graph.data < 0):
-        raise ValueError("Graph weights must be non-negative")
 
 
 def _make_transition(

@@ -1953,7 +1953,7 @@ class TestDataStore:
 
         monkeypatch.setattr(
             trajectory_operations,
-            "_pba_potential_impl",
+            "_solve_pseudotime_impl",
             fail_if_recomputed,
         )
         cached = datastore.trajectory.pseudotime(

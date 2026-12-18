@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     )
     from .lineage_tree import build_cluster_tree as build_cluster_tree
     from .pseudotime import (
+        compute_pseudotime as compute_pseudotime,
         make_source_sink_vector as make_source_sink_vector,
         pba_potential as pba_potential,
         random_walk_laplacian_transpose as random_walk_laplacian_transpose,
@@ -58,6 +59,7 @@ __all__ = [
     "TrajectoryStatesResult",
     "aggregate_feature_profiles",
     "build_cluster_tree",
+    "compute_pseudotime",
     "make_source_sink_vector",
     "pba_potential",
     "random_walk_laplacian_transpose",
@@ -74,6 +76,7 @@ __getattr__, __dir__ = _lazy_facade(
     {
         "aggregate_feature_profiles": ".feature_dynamics",
         "build_cluster_tree": ".lineage_tree",
+        "compute_pseudotime": ".pseudotime",
         "make_source_sink_vector": ".pseudotime",
         "pba_potential": ".pseudotime",
         "random_walk_laplacian_transpose": ".pseudotime",

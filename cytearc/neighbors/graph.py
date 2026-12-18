@@ -674,6 +674,29 @@ def merge_graphs(csr_mats: list[csr_matrix]) -> coo_matrix:
     return coo_matrix((data, (rows, columns)), shape=csr_mats[0].shape)
 
 
+def validate_graph_weights(graph: csr_matrix) -> None:
+    """Check that a graph is a well-formed CSR matrix of finite, non-negative weights.
+
+    Raises:
+        TypeError: If the graph is not a ``scipy.sparse.csr_matrix`` or its
+            weights are not real numbers.
+        ValueError: If its CSR structure is invalid, or a weight is negative
+            or not finite.
+    """
+    if not isinstance(graph, csr_matrix):
+        raise TypeError("graph must be a scipy.sparse.csr_matrix")
+    try:
+        graph.check_format(full_check=True)
+    except ValueError as exc:
+        raise ValueError("graph has invalid CSR structure") from exc
+    if graph.data.dtype.kind not in "buif":
+        raise TypeError("Graph weights must be real numeric values")
+    if not np.isfinite(graph.data).all():
+        raise ValueError("Graph weights must be finite")
+    if np.any(graph.data < 0):
+        raise ValueError("Graph weights must be non-negative")
+
+
 @njit(cache=True, nogil=True)
 def csr_symmetry_error(
     indptr: np.ndarray,
