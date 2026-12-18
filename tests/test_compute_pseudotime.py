@@ -750,7 +750,7 @@ _REFUSED: dict[str, tuple[Any, dict[str, Any], type[Exception], str]] = {
         _TWO_PARTS,
         {**_LABELED, "source_sink": list("axxxxxxxb")},
         SourceSinkLabelsError,
-        r"not found in the retained connected component\. Missing sources: \[\]; "
+        r"not found in the scored component\. Missing sources: \[\]; "
         r"missing sinks: \['b'\].* have sizes 5, 4$",
     ),
     "vector-of-another-length": (

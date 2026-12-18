@@ -2833,7 +2833,7 @@ def test_missing_source_and_sink_labels_raise_a_typed_error():
             labels,
             [],
             ["z"],
-            "the retained connected component",
+            "the scored component",
             missing_from="scored component",
             component_sizes=[3, 2],
         )
@@ -3577,7 +3577,7 @@ def _unusable_inputs():
             csr_matrix(isolated),
             source_sink,
             ValueError,
-            "contains isolated cells",
+            "^graph contains isolated cells$",
         ),
         "short-vector": (path, source_sink[:5], ValueError, "one finite value"),
         "missing-value": (

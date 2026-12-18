@@ -2102,7 +2102,7 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 ),
                 raw_sources,
                 raw_sinks,
-                "the stored retained pseudotime component",
+                "the stored pseudotime's scored component",
                 missing_from="scored component",
                 component_sizes=component_sizes,
             )

@@ -356,7 +356,7 @@ def select_pseudotime_component(
 def random_walk_laplacian_transpose(graph: csr_matrix) -> csr_matrix:
     degree = np.asarray(graph.sum(axis=1), dtype=float).ravel()
     if np.any(degree <= 0):
-        raise ValueError("The retained graph contains isolated cells")
+        raise ValueError("graph contains isolated cells")
     n_cells = graph.shape[0]
     inverse_degree = inverse_degree_diagonal(degree)
     identity = csr_matrix(
@@ -706,7 +706,7 @@ def pba_potential(
         weights = weights.astype(np.float64)
     degree = np.asarray(weights.sum(axis=1), dtype=np.float64).ravel()
     if np.any(degree <= 0):
-        raise ValueError("The retained graph contains isolated cells")
+        raise ValueError("graph contains isolated cells")
     n_components = connected_components(weights, directed=False, return_labels=False)
     if n_components > 1:
         # Each component adds a null mode to L, so the pseudoinverse would
@@ -882,7 +882,7 @@ def choose_scored_component(
             labels,
             sources,
             sinks,
-            "the retained connected component",
+            "the scored component",
             missing_from="scored component",
             component_sizes=component_sizes,
         )
