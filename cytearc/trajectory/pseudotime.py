@@ -83,11 +83,9 @@ def validate_source_sink_labels(
     if overlap:
         raise ValueError(f"Source and sink labels overlap in {context}: {overlap}")
 
-    # The match that make_source_sink_vector marks the cells with. Python's equality
-    # can find a label that it does not, such as True among categories 0 and 1.
     present = pd.Series(pd.unique(labels))
-    missing_sources = [label for label in sources if not present.isin([label]).any()]
-    missing_sinks = [label for label in sinks if not present.isin([label]).any()]
+    missing_sources = _labels_without_a_cell(present, sources)
+    missing_sinks = _labels_without_a_cell(present, sinks)
     if missing_sources or missing_sinks:
         message = (
             f"Source/sink labels were not found in {context}. "
@@ -106,6 +104,20 @@ def validate_source_sink_labels(
             missing_from=missing_from,
             component_sizes=component_sizes,
         )
+
+
+def _labels_without_a_cell(present: pd.Series, named: list[Any]) -> list[Any]:
+    """Return the ``named`` labels that match none of the distinct ``present`` ones.
+
+    The match is the one that :func:`make_source_sink_vector` marks the cells with.
+    Python's equality can find a label that it does not, such as True among
+    categories 0 and 1.
+    """
+    marked = present[present.isin(named)]
+    # Each label matches one distinct label at most, so as many of both match all.
+    if len(marked) == len(named):
+        return []
+    return [label for label in named if not marked.isin([label]).any()]
 
 
 def make_source_sink_vector(
@@ -1007,10 +1019,18 @@ def _own_graph(graph: csr_matrix) -> csr_matrix:
     Duplicate entries are summed and stored zeros dropped: SciPy's component
     search follows a stored zero as an edge, and the walk does not. The
     caller's matrix is only read, since SciPy trims the arrays of a matrix
-    whose format it checks, which another thread that shares it would see.
+    whose format it checks, which another thread that shares it would see. The
+    copy is checked before its entries are summed, which SciPy's own cast to
+    float64 would do first.
     """
-    if isinstance(graph, csr_matrix) and graph.dtype.kind in "buif":
-        graph = graph.astype(np.float64)
+    if isinstance(graph, csr_matrix) and graph.data.dtype.kind in "buif":
+        weights = graph.data.astype(np.float64)
+        try:
+            graph = csr_matrix(
+                (weights, graph.indices.copy(), graph.indptr.copy()), shape=graph.shape
+            )
+        except ValueError as exc:
+            raise ValueError("graph has invalid CSR structure") from exc
     validate_graph_weights(graph)
     if graph.shape[0] != graph.shape[1]:
         raise ValueError(

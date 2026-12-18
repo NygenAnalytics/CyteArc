@@ -211,7 +211,9 @@ def host_output(library: str, *, progress: bool) -> Iterator[None]:
     ``emitting_library="cytearc"``. A loguru sink of ``library`` whose filter
     keeps the records with its name then shows them, at its own level and in
     its own file, and CyteArc's sink does not. Blocks nest, and the end of a
-    block restores what held before it, also after an error.
+    block restores what held before it, also after an error. Hold a block around
+    calls to CyteArc, not across a ``yield``: a generator that pauses inside it
+    leaves the block open for the code that reads the generator.
 
     Args:
         library: Name that marks the calling library's records, such as

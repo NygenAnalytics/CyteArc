@@ -1485,7 +1485,7 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
         which SciPy's ``svds`` finds with ARPACK's Lanczos solve
         (``cytearc.trajectory.truncated_pba_potential``); releases before
         1.4.0 computed only this potential, so it reproduces their
-        pseudotimes to about 1e-6, except on a scored component of at most
+        pseudotimes to within 1e-4, except on a scored component of at most
         ``n_singular_vals + 1`` cells, where it keeps one mode more, and
         across very weak links, where they could reverse the order. Either
         solve advances a progress bar with its products of the Laplacian and

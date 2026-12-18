@@ -809,6 +809,51 @@ def test_labels_match_alike_whatever_holds_them(holds, named):
     )
 
 
+def test_the_masked_cells_of_a_label_array_are_unlabeled():
+    labels = np.array([1, 1, 2, 2, 2, 2, 2, 1, 3, 3])
+    masked = np.ma.masked_array(labels, mask=np.arange(10) == 7)
+    path = _path(range(10), 10)
+
+    np.testing.assert_array_equal(
+        compute_pseudotime(path, source_sink=masked, sources=[1], sinks=[3]),
+        compute_pseudotime(
+            path,
+            source_sink=[1, 1, 2, 2, 2, 2, 2, None, 3, 3],
+            sources=[1],
+            sinks=[3],
+        ),
+    )
+    with pytest.raises(SourceSinkLabelsError, match=r"Missing sources: \[9\]"):
+        compute_pseudotime(
+            path,
+            source_sink=np.ma.masked_array([9, *labels[1:]], mask=np.arange(10) == 0),
+            sources=[9],
+            sinks=[3],
+        )
+
+
+def test_naming_many_cells_searches_their_labels_as_often_as_naming_two(monkeypatch):
+    searches = []
+    search = pd.Series.isin
+
+    def counted(labels, values):
+        searches.append(len(labels))
+        return search(labels, values)
+
+    monkeypatch.setattr(pd.Series, "isin", counted)
+    cells = [f"cell {number}" for number in range(400)]
+    path = _path(range(400), 400)
+    taken = {}
+    for named in (1, 150):
+        searches.clear()
+        compute_pseudotime(
+            path, source_sink=cells, sources=cells[:named], sinks=cells[-named:]
+        )
+        taken[named] = len(searches)
+
+    assert taken[150] == taken[1]
+
+
 def test_a_label_that_marks_no_cell_is_missing():
     # pandas does not match True with a category 1, though the two are equal.
     labels = pd.Series(pd.Categorical([1, 2, 2, 0, 3]))
@@ -818,6 +863,12 @@ def test_a_label_that_marks_no_cell_is_missing():
         validate_source_sink_labels(labels, [True], [3], "test cells")
     assert raised.value.missing_sources == (True,)
     assert raised.value.missing_sinks == ()
+
+    # Each missing label is named, in the caller's order, whichever others match.
+    with pytest.raises(SourceSinkLabelsError) as raised:
+        validate_source_sink_labels(labels, [9, 1, 8, 0], [2, 7, 3], "test cells")
+    assert raised.value.missing_sources == (9, 8)
+    assert raised.value.missing_sinks == (7,)
 
 
 def test_a_seed_that_misses_the_null_mode_is_told_to_change():
@@ -1608,6 +1659,66 @@ def test_a_store_scores_weakly_joined_parts_of_its_float32_graph_in_order(
 
 
 # Importing
+
+
+def test_a_graph_is_checked_before_its_entries_are_summed():
+    # A process of its own, since SciPy's cast of weights to another type sums the
+    # entries, and follows the row pointers of such a graph outside its arrays.
+    code = """
+import numpy as np
+from scipy.sparse import csr_matrix
+
+from cytearc.trajectory import compute_pseudotime
+from cytearc.utils import configure_output
+
+configure_output(progress=False)
+
+
+def ring(n_cells):
+    i = np.arange(n_cells)
+    j = (i + 1) % n_cells
+    edges = (np.ones(2 * n_cells), (np.r_[i, j], np.r_[j, i]))
+    return csr_matrix(edges, shape=(n_cells, n_cells))
+
+
+first, second = ring(5000), ring(3000)
+vector = np.zeros(8000)
+vector[[0, -1]] = [-1.0, 1.0]
+for dtype in (np.float32, np.int64, np.float64):
+    graph = csr_matrix(
+        (
+            np.r_[first.data, second.data].astype(dtype),
+            np.r_[first.indices, second.indices + 5000],
+            # The second graph's row pointers lack the first one's entries.
+            np.r_[first.indptr, second.indptr[1:]],
+        ),
+        shape=(8000, 8000),
+    )
+    try:
+        compute_pseudotime(graph, ss_vec=vector)
+    except ValueError as error:
+        print(error)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["graph has invalid CSR structure"] * 3
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int64])
+def test_a_negative_weight_is_refused_also_beside_a_larger_one(dtype):
+    # The edge between cells 0 and 1 has two entries in each direction, 2 and -1.
+    rows = np.array([0, 1, 1, 2, 2, 3, 3, 4, 0, 1])
+    columns = np.array([1, 0, 2, 1, 3, 2, 4, 3, 1, 0])
+    weights = np.array([2, 2, 2, 2, 2, 2, 2, 2, -1, -1], dtype=dtype)
+    order = np.lexsort((columns, rows))
+    pointers = np.append(0, np.cumsum(np.bincount(rows)))
+    graph = csr_matrix((weights[order], columns[order], pointers), shape=(5, 5))
+
+    with pytest.raises(ValueError, match="Graph weights must be non-negative"):
+        compute_pseudotime(graph, ss_vec=[-1.0, 0, 0, 0, 1.0])
 
 
 def test_computing_a_pseudotime_loads_no_storage_package():
