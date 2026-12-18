@@ -11,6 +11,7 @@ import inspect
 import re
 import subprocess
 import sys
+import warnings
 from collections.abc import Iterator
 from fractions import Fraction
 from pathlib import Path
@@ -486,6 +487,8 @@ def test_renumbering_the_cells_renumbers_their_pseudotimes(
 def test_the_potential_follows_the_vector_and_not_the_scale_of_the_weights(
     scarf_graph, scarf_cells, method
 ):
+    # The unit of the weights cancels out, down to the least and up to the largest
+    # that float64 holds.
     vector = scarf_cells["vector"].to_numpy()
 
     def potential(graph, values):
@@ -495,7 +498,11 @@ def test_the_potential_follows_the_vector_and_not_the_scale_of_the_weights(
 
     expected = potential(scarf_graph, vector)
     close = {"rtol": 0.0, "atol": 1e-10 * np.abs(expected).max()}
-    np.testing.assert_allclose(potential(scarf_graph * 7.0, vector), expected, **close)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for scale in (1e-300, 1e-160, 7.0, 1e160, 1e306):
+            scaled = potential(scarf_graph * scale, vector)
+            np.testing.assert_allclose(scaled, expected, err_msg=str(scale), **close)
     # Sources and sinks trade places when the vector changes its sign.
     np.testing.assert_allclose(
         potential(scarf_graph, -3.0 * vector) / -3.0, expected, **close
@@ -1354,12 +1361,13 @@ def test_a_long_solve_is_refused_only_across_a_weak_link():
 
 
 @pytest.mark.parametrize("link", [1.0, 1e-6])
-@pytest.mark.parametrize("wrong", [0.0, -1.0, 0.9, 1.1])
+@pytest.mark.parametrize("wrong", [0.0, -1.0, 0.9, 1.1, np.nan, np.inf])
+@pytest.mark.filterwarnings("ignore:invalid value:RuntimeWarning")
 def test_a_solution_that_the_solver_gets_wrong_is_refused(monkeypatch, wrong, link):
     def conjugate_gradients(*arguments):
         solution, eigenvalue, ended = solver(*arguments)
         # A solver that reports success with nothing solved, the solution
-        # reversed, or a tenth of it missing or too much.
+        # reversed, a tenth of it missing or too much, or no numbers.
         return wrong * solution, eigenvalue, ended
 
     solver = pseudotime_module._conjugate_gradients

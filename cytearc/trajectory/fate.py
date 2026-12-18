@@ -206,8 +206,8 @@ def direction_scores(
         raise ValueError(
             f"{name} holds no finite value for {int(unscored_cells[split].sum())} "
             f"of the {int(sizes[split].sum())} cells of graph components whose other "
-            "cells have one. Give each cell of a component a finite value, or none "
-            "of them"
+            "cells have one. Select only the cells that have one, or give every cell "
+            "of these components a finite value"
         )
     return scores
 
@@ -508,14 +508,16 @@ def _grow_pieces(
     weights: np.ndarray,
     most_cells: int,
     strong: float,
-) -> tuple[np.ndarray, int]:
-    """Number the pieces that transient cells form over their strong links.
+) -> np.ndarray:
+    """Return the number of the piece that each transient cell falls into.
 
     Each piece grows from the last free cell, over links that carry at least
     ``strong`` of the largest link of both cells, the last of them first, up to
-    ``most_cells``. What is left between full pieces joins the neighbor on its
-    strongest link. A group of cells that hangs on the others by weak links thus
-    keeps pieces of its own. Absorbing cells get -1.
+    ``most_cells``. A group of cells that hangs on the others by weak links thus
+    keeps pieces of its own. The cells left over between full pieces, in pieces of
+    up to an eighth of that size, go to the full piece on their strongest such link.
+    Without this, large graphs leave so many that the pieces have to grow far larger,
+    and a map of 3 million cells took three times as long. Absorbing cells get -1.
     """
     n_cells = absorbing.shape[0]
     largest = np.zeros(n_cells)
@@ -550,39 +552,21 @@ def _grow_pieces(
         sizes[count] = tail
         count += 1
 
-    joined = np.arange(count)
     for row in range(n_cells - 1, -1, -1):
-        piece = pieces[row]
-        if piece < 0 or joined[piece] != piece or sizes[piece] > most_cells // 8:
+        if absorbing[row] or sizes[pieces[row]] > most_cells // 8:
             continue
-        strongest, neighbor = 0.0, piece
+        strongest = 0.0
         for offset in range(indptr[row], indptr[row + 1]):
             col = indices[offset]
             link = weights[row] * data[offset]
             if (
                 not absorbing[col]
+                and sizes[pieces[col]] > most_cells // 8
                 and link > strongest
                 and link >= strong * max(largest[row], largest[col])
             ):
-                # A strong link out of a piece that is not full leads to an earlier
-                # one, so that joining them never closes a circle.
-                if pieces[col] != piece:
-                    strongest, neighbor = link, pieces[col]
-        joined[piece] = neighbor
-        sizes[neighbor] += sizes[piece]
-    numbers = np.full(count, -1, dtype=np.int64)
-    kept = 0
-    for row in range(n_cells):
-        if pieces[row] < 0:
-            continue
-        piece = pieces[row]
-        while joined[piece] != piece:
-            piece = joined[piece]
-        if numbers[piece] < 0:
-            numbers[piece] = kept
-            kept += 1
-        pieces[row] = numbers[piece]
-    return pieces, kept
+                strongest, pieces[row] = link, pieces[col]
+    return pieces
 
 
 class _AbsorbedWalk:
@@ -604,29 +588,24 @@ class _AbsorbedWalk:
         weights: np.ndarray,
         absorbing: np.ndarray,
     ) -> None:
-        n_cells = transition.shape[0]
         self._transition = transition
         self._absorbing = absorbing
         self._transient = np.flatnonzero(~absorbing)
-        pieces, n_pieces = self._pieces(weights)
-        self._piece = pieces[self._transient]
-        self._n_pieces = n_pieces
+        self._piece, self._n_pieces = self._pieces(weights)
         self._weights = weights[self._transient]
         self._coarse = self._coarse_factor()
-        shape = (n_cells, n_cells)
-        self._operator = LinearOperator(shape, matvec=self._apply, dtype=np.float64)
-        self._preconditioner = LinearOperator(
-            shape, matvec=self._precondition, dtype=np.float64
-        )
 
     def _pieces(self, weights: np.ndarray) -> tuple[np.ndarray, int]:
-        """Number the pieces of cells, at most ``_MOST_PIECES`` where the links allow it."""
+        """Return each transient cell's piece, and their number.
+
+        There are at most ``_MOST_PIECES`` of them where the links allow it.
+        """
         walk = self._transition
         n_transient = self._transient.size
         for strong in (_STRONG_LINK, 0.0):
             most_cells = max(2, math.ceil(n_transient / _MOST_PIECES))
             while True:
-                pieces, n_pieces = _grow_pieces(
+                grown = _grow_pieces(
                     walk.data,
                     walk.indices,
                     walk.indptr,
@@ -635,12 +614,13 @@ class _AbsorbedWalk:
                     most_cells,
                     strong,
                 )
-                if n_pieces <= _MOST_PIECES:
-                    return pieces, n_pieces
+                kept, pieces = np.unique(grown[self._transient], return_inverse=True)
+                if kept.size <= _MOST_PIECES:
+                    return pieces, kept.size
                 if most_cells >= n_transient:
                     break
                 most_cells *= 2
-        return pieces, n_pieces
+        return pieces, kept.size
 
     def _coarse_factor(self) -> Any:
         """Factor the equations of the pieces, or return None where they are singular.
@@ -741,6 +721,12 @@ class _AbsorbedWalk:
             solve that succeeded, and the iterations that it took.
         """
         walk = self._transition
+        # Kept on the walk, these would form a reference cycle with it, which holds
+        # its arrays until Python's cyclic collector runs.
+        operator = LinearOperator(walk.shape, matvec=self._apply, dtype=np.float64)
+        preconditioner = LinearOperator(
+            walk.shape, matvec=self._precondition, dtype=np.float64
+        )
         remainders, residual = np.zeros_like(values), np.empty_like(values)
         iterations = 0
         excesses: list[float] = []
@@ -772,13 +758,13 @@ class _AbsorbedWalk:
             ):
                 return values, excess, iterations
             correction, _ = gmres(
-                self._operator,
+                operator,
                 residual,
                 rtol=0.0,
                 atol=float(np.min(limit)),
                 restart=_GMRES_RESTART,
                 maxiter=min(_GMRES_RESTART, max_iterations - iterations),
-                M=self._preconditioner,
+                M=preconditioner,
                 callback=count,
                 # This mode makes maxiter count inner iterations, not restart cycles.
                 callback_type="legacy",
@@ -874,7 +860,12 @@ def solve_fates(
     transition = _make_transition(graph, pseudotime, absorbing, beta)
     probabilities = np.zeros((n_cells, n_solved + 1), dtype=np.float32)
     last = np.ones(n_cells, dtype=np.float64)
-    with process_thread_limit(1, user_api="blas"):
+    # The norms of GMRES can overflow on a walk that is too long. The excess of each
+    # solve judges what comes out.
+    with (
+        process_thread_limit(1, user_api="blas"),
+        np.errstate(over="ignore", invalid="ignore"),
+    ):
         walk = _AbsorbedWalk(transition, weights, absorbing)
         # The equations hold to within 1/2, so twice these steps is no fewer than the
         # walk takes.

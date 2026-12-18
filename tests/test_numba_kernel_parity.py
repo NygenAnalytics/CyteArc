@@ -446,13 +446,12 @@ def test_fate_pieces_match_connected_components_over_strong_links(strong):
 
     # Pieces may hold every cell here, so each takes its whole component.
     for kernel in (fate._grow_pieces, fate._grow_pieces.py_func):
-        actual, n_pieces = kernel(
+        actual = kernel(
             walk.data, walk.indices, walk.indptr, absorbing, weights, 60, strong
         )
-        assert n_pieces == count
         np.testing.assert_array_equal(actual < 0, absorbing)
         inner = actual[~absorbing]
-        np.testing.assert_array_equal(np.unique(inner), np.arange(count))
+        assert len(np.unique(inner)) == count
         np.testing.assert_array_equal(
             inner[:, None] == inner[None, :], expected[:, None] == expected[None, :]
         )

@@ -6,11 +6,14 @@ zero, so it is right to about 13 digits for a walk of any length, which no solve
 of the walk's equations is.
 """
 
+import gc
 import inspect
 import math
 import re
 import subprocess
 import sys
+import warnings
+import weakref
 from typing import Any
 
 import numpy as np
@@ -721,8 +724,8 @@ _REFUSED: dict[str, tuple[Any, dict[str, Any], type[Exception], str]] = {
         },
         ValueError,
         "^pseudotime holds no finite value for 2 of the 5 cells of graph components "
-        "whose other cells have one. Give each cell of a component a finite value, or "
-        "none of them$",
+        "whose other cells have one. Select only the cells that have one, or give "
+        "every cell of these components a finite value$",
     ),
     "pseudotime-of-no-cell": (
         _FIVE,
@@ -923,6 +926,16 @@ def test_groups_that_hang_on_far_too_weak_a_link_are_refused():
     graph.data[graph.data < 1e-19] = 0.0
     computed = _probabilities(graph, pseudotime, labels)
     np.testing.assert_array_equal(np.isnan(computed[:, 0]), labels == "group")
+
+
+def test_a_refusal_comes_without_warnings_of_numpy():
+    # A walk between the two middle cells takes 1e200 steps, whose squares overflow in
+    # the norms of GMRES.
+    path = _path(range(4), 4, [1e-200, 1.0, 1e-200])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert "cannot confirm" in _refusal(path, range(4), list("AxxB"), beta=0.0)
 
 
 @pytest.mark.parametrize("max_iterations", [1, 7, 23])
@@ -1145,6 +1158,36 @@ def test_a_looser_tolerance_takes_fewer_iterations(monkeypatch):
         taken.append(solves.seen[1][2])
 
     assert taken[0] < taken[1] < taken[2]
+
+
+# Memory
+
+
+@pytest.mark.parametrize(
+    "settings", [{}, {"max_iterations": 1}], ids=["result", "error"]
+)
+def test_a_call_frees_its_walk_without_the_cyclic_collector(monkeypatch, settings):
+    # A walk holds several arrays as large as the graph. In a reference cycle, they
+    # would stay until Python's cyclic collector happens to run.
+    walks, start = [], fate_module._AbsorbedWalk.__init__
+
+    def watched(walk: Any, *arguments: Any) -> None:
+        start(walk, *arguments)
+        walks.append(weakref.ref(walk))
+
+    monkeypatch.setattr(fate_module._AbsorbedWalk, "__init__", watched)
+    cells = _tissue()
+    gc.disable()
+    try:
+        try:
+            _probabilities(*cells, **settings)
+        except RuntimeError:
+            assert settings
+        alive = [walk() is not None for walk in walks]
+    finally:
+        gc.enable()
+
+    assert alive == [False]
 
 
 # BLAS threads

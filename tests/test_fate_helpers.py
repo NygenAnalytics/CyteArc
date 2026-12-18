@@ -149,11 +149,13 @@ def _pieces(
     weights = _link_weights(graph.data, graph.indices, graph.indptr)
     walk = graph.multiply(1.0 / graph.sum(axis=1)).tocsr()
     ends = np.isin(np.arange(graph.shape[0]), absorbing)
-    pieces, count = _grow_pieces(
+    pieces = _grow_pieces(
         walk.data, walk.indices, walk.indptr, ends, weights, most_cells, strong
     )
     np.testing.assert_array_equal(pieces < 0, ends)
-    return [np.flatnonzero(pieces == piece).tolist() for piece in range(count)]
+    return sorted(
+        np.flatnonzero(pieces == piece).tolist() for piece in np.unique(pieces[~ends])
+    )
 
 
 def test_link_weights_are_relative_and_leave_out_links_of_a_cell_to_itself():
@@ -220,18 +222,61 @@ def test_what_is_left_between_full_pieces_joins_the_strongest_neighbor():
     ]
 
 
-def test_what_is_left_over_follows_its_neighbor_into_the_piece_that_this_one_joined():
-    # Cells 2 to 9 fill a piece. Cell 1 is left over and joins it. A walk steps from
-    # cell 0 to cell 1 alone, and hardly ever back, so cell 0 joins what cell 1 did.
+def test_what_is_left_over_follows_its_neighbor_into_a_full_piece():
+    # Cells 2 to 9 fill a piece. Cell 1 is left over and goes to it. A walk steps from
+    # cell 0 to cell 1 alone, and hardly ever back, so cell 0 goes where cell 1 went.
     steps = np.diag(np.ones(9), 1) + np.diag(np.ones(9), -1)
     steps[0, 1], steps[1, 0] = 1.0, 0.01
     walk = csr_matrix(steps)
 
-    pieces, count = _grow_pieces(
+    pieces = _grow_pieces(
         walk.data, walk.indices, walk.indptr, np.zeros(10, bool), np.ones(10), 8, 0.25
     )
 
-    assert count == 1 and (pieces == 0).all()
+    assert (pieces == pieces[9]).all()
+
+
+@pytest.mark.parametrize("first", [1.0, 0.9])
+def test_what_is_left_over_goes_where_its_strongest_link_leads(first):
+    # Cells 16 to 9 and 8 to 1 fill two pieces, each along a path. Cell 0 is linked to
+    # the last cell of both, which leaves it over.
+    links = {(cell, cell + 1): 1.0 for cell in (*range(1, 8), *range(9, 16))}
+    links |= {(0, 1): first, (0, 9): 1.9 - first}
+
+    pieces = _pieces(_linked(17, links), [], 8, 0.25)
+
+    paths = [list(range(1, 9)), list(range(9, 17))]
+    paths[0 if first == 1.0 else 1].insert(0, 0)
+    assert pieces == sorted(paths)
+
+
+def test_a_piece_that_lost_its_cells_is_not_counted(monkeypatch):
+    # Pieces may take 10 of the 20 cells here. Cells 19 to 11 are a path, and cells 10
+    # and 9 hang on its end. The first piece takes cell 10 and leaves cell 9 over,
+    # which starts the second. Cells 8 to 0, another path, are the third.
+    links = {(cell, cell + 1): 1.0 for cell in (*range(8), *range(11, 19))}
+    links |= {(9, 11): 1.0, (10, 11): 1.0, (8, 20): 1.0, (19, 21): 1.0}
+    monkeypatch.setattr(fate_module, "_MOST_PIECES", 2)
+
+    walk = _absorbed(_linked(22, links), [20, 21])
+
+    assert walk._n_pieces == 2 and walk._coarse is not None
+    np.testing.assert_array_equal(walk._piece, np.repeat([1, 0], [9, 11]))
+
+
+def test_what_is_left_over_goes_to_a_full_piece_and_not_to_other_cells_left_over():
+    # Cells 2 to 9 fill a piece. A walk hardly steps out of cell 1 but to itself, so
+    # cell 1 stays alone. Cell 0 steps to it the most, and to cell 2 nearly as often.
+    steps = np.diag(np.ones(9), 1) + np.diag(np.ones(9), -1)
+    steps[0, 1], steps[0, 2] = 1.0, 0.9
+    steps[1, [0, 1, 2]] = 0.01, 1.0, 0.01
+    walk = csr_matrix(steps)
+
+    pieces = _grow_pieces(
+        walk.data, walk.indices, walk.indptr, np.zeros(10, bool), np.ones(10), 8, 0.25
+    )
+
+    assert (pieces[[0, *range(2, 10)]] == pieces[9]).all() and pieces[1] != pieces[9]
 
 
 def test_parts_that_no_link_joins_stay_pieces_of_their_own(monkeypatch):
@@ -246,7 +291,8 @@ def test_parts_that_no_link_joins_stay_pieces_of_their_own(monkeypatch):
     walk = _absorbed(_linked(15, links), range(0, 15, 3))
 
     assert walk._n_pieces == 5
-    np.testing.assert_array_equal(walk._piece, np.repeat(range(5), 2))
+    np.testing.assert_array_equal(np.sort(walk._piece), np.repeat(range(5), 2))
+    np.testing.assert_array_equal(walk._piece[::2], walk._piece[1::2])
 
 
 def test_pieces_stay_within_their_number_where_the_links_allow_it(monkeypatch):
@@ -302,7 +348,8 @@ def _coarse_equations(monkeypatch: pytest.MonkeyPatch, *walk: Any) -> np.ndarray
 def test_the_equations_of_the_pieces_are_those_of_their_links(monkeypatch):
     # On a path with the links 1, 8, 2, 4 and 3, pieces take cells 1 and 2 and
     # cells 3 and 4. Without a bias, a walk crosses each link by its weight: 2
-    # between the pieces, 1 to the first sink and 3 to the second, over 8.
+    # between the pieces, 1 to the first sink and 3 to the second, over 8. The piece of
+    # the last cells comes first.
     links = dict(
         zip([(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)], [1.0, 8.0, 2.0, 4.0, 3.0])
     )
@@ -310,7 +357,7 @@ def test_the_equations_of_the_pieces_are_those_of_their_links(monkeypatch):
     equations = _coarse_equations(monkeypatch, _linked(6, links), [0, 5])
 
     np.testing.assert_allclose(
-        equations, np.array([[3.0, -2.0], [-2.0, 5.0]]) / 8.0, rtol=1e-14
+        equations, np.array([[5.0, -2.0], [-2.0, 3.0]]) / 8.0, rtol=1e-14
     )
 
 
@@ -321,7 +368,7 @@ def test_a_chance_to_leave_a_piece_of_1e_20_is_not_rounded_away(monkeypatch):
 
     equations = _coarse_equations(monkeypatch, _linked(6, links), [0, 5])
 
-    np.testing.assert_allclose(np.diag(equations), [1e-20, 3e-20], rtol=1e-14)
+    np.testing.assert_allclose(np.diag(equations), [3e-20, 1e-20], rtol=1e-14)
     assert np.count_nonzero(equations) == 2
 
 
@@ -450,7 +497,7 @@ def test_pieces_that_nothing_leaves_are_left_to_the_sweeps():
     residual = np.array([1.0, 2.0, 3.0, 4.0])
     assert walk._n_pieces == 1 and walk._coarse is None
 
-    corrected = walk._preconditioner @ residual
+    corrected = walk._precondition(residual)
 
     np.testing.assert_allclose(corrected, _two_sweeps(graph, residual), rtol=1e-14)
     np.testing.assert_array_equal(corrected[[0, 3]], residual[[0, 3]])
@@ -464,7 +511,7 @@ def test_a_coarse_correction_that_is_not_finite_is_left_to_the_sweeps(monkeypatc
     residual = np.array([1.0, 2.0, 3.0, 4.0])
     walk = _absorbed(graph, [0, 3])
     sweeps = _two_sweeps(walk._transition, residual)
-    assert not np.allclose(walk._preconditioner @ residual, sweeps, rtol=1e-3)
+    assert not np.allclose(walk._precondition(residual), sweeps, rtol=1e-3)
 
     class Overflowing:
         def solve(self, totals: np.ndarray) -> np.ndarray:
@@ -472,7 +519,7 @@ def test_a_coarse_correction_that_is_not_finite_is_left_to_the_sweeps(monkeypatc
 
     monkeypatch.setattr(walk, "_coarse", Overflowing())
 
-    np.testing.assert_allclose(walk._preconditioner @ residual, sweeps, rtol=1e-14)
+    np.testing.assert_allclose(walk._precondition(residual), sweeps, rtol=1e-14)
 
 
 def test_the_sweeps_and_the_pieces_solve_a_walk_of_one_piece_of_equal_cells():

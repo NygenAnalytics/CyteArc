@@ -772,23 +772,26 @@ def pba_potential(
     # The potential is linear in R, so the solve takes R scaled to a largest
     # magnitude of 1, which none of its products can overflow.
     unit = values / magnitude
-    projected = unit - degree * float(degree @ unit) / float(degree @ degree)
+    # The unit of the weights cancels out of it, so the degrees count as shares of the
+    # largest one, except beside the weights themselves.
+    share = degree / float(degree.max())
+    projected = unit - share * float(share @ unit) / float(share @ share)
     if np.abs(projected).max() <= n_cells * np.finfo(np.float64).eps:
         # R lies along the degrees, and only rounding is left of it.
         return np.zeros(n_cells)
-    sqrt_degree = np.sqrt(degree)
-    inverse_sqrt_degree = 1.0 / sqrt_degree
-    right_hand_side = sqrt_degree * projected
+    sqrt_share = np.sqrt(share)
+    inverse_sqrt_degree = 1.0 / np.sqrt(degree)
+    right_hand_side = sqrt_share * projected
 
-    volume = float(degree.sum())
+    volume = float(share.sum())
 
     def laplacian(vector: np.ndarray) -> np.ndarray:
-        # The null mode, along sqrt_degree, gets the eigenvalue 1 in place of 0. The
+        # The null mode, along sqrt_share, gets the eigenvalue 1 in place of 0. The
         # right-hand side has no part along it, so the solution is the same.
         return np.asarray(
             vector
             - inverse_sqrt_degree * weights.dot(inverse_sqrt_degree * vector)
-            + sqrt_degree * (float(sqrt_degree @ vector) / volume)
+            + sqrt_share * (float(sqrt_share @ vector) / volume)
         )
 
     progress = _SolveProgress(
@@ -838,7 +841,7 @@ def pba_potential(
         )
     size = float(np.linalg.norm(solution))
     error = residual / (eigenvalue * size) if eigenvalue * size > 0.0 else np.inf
-    if error > _MOST_SOLUTION_ERROR:
+    if not error <= _MOST_SOLUTION_ERROR:
         tolerance = "" if solver_tol is None else f" at solver_tol={solver_tol:g}"
         raise ValueError(
             f"The bound on the potential's relative error is {error:.2g}{tolerance}, "
@@ -848,7 +851,7 @@ def pba_potential(
             "join parts of the graph; then select the cells of one part and score them "
             "on their own"
         )
-    potential = solution * inverse_sqrt_degree
+    potential = solution / sqrt_share
     potential -= potential.mean()
     return np.asarray(potential * magnitude)
 
