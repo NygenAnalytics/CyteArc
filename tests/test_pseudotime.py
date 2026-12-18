@@ -3307,7 +3307,7 @@ def test_the_untruncated_potential_finishes_where_the_truncated_solve_cannot():
     assert raised.value.converged_modes < 30
     assert raised.value.operator_products > 10_000
 
-    bounded = pba_potential(graph, source_sink, max_iterations=250)
+    bounded = pba_potential(graph, source_sink, max_iterations=300)
 
     # The bound changes nothing that the solve computes.
     np.testing.assert_array_equal(bounded, pba_potential(graph, source_sink))
@@ -3319,41 +3319,30 @@ def test_the_untruncated_potential_finishes_where_the_truncated_solve_cannot():
     assert abs(bounded.mean()) < 1e-12 * np.abs(bounded).max()
 
 
-def _count_minres_products(monkeypatch) -> list[int]:
-    """Count the operator products that minres takes, apart from the solve's count.
+def _count_graph_products(monkeypatch) -> list[int]:
+    """Count the products of a graph with a vector, apart from the solve's count.
 
-    Each call appends one count to the returned list.
+    The returned list holds one number, the count so far.
     """
-    from scipy.sparse.linalg import LinearOperator, aslinearoperator
+    counts = [0]
+    original = csr_matrix.dot
 
-    import cytearc.trajectory.pseudotime as pseudotime_module
+    def counting_dot(matrix, other):
+        counts[0] += np.ndim(other) == 1
+        return original(matrix, other)
 
-    original = pseudotime_module.minres
-    counts: list[int] = []
-
-    def counting_minres(operator, right_hand_side, **arguments):
-        inner = aslinearoperator(operator)
-        counts.append(0)
-
-        def matvec(values):
-            counts[-1] += 1
-            return inner.matvec(values)
-
-        counted = LinearOperator(shape=inner.shape, matvec=matvec, dtype=inner.dtype)
-        return original(counted, right_hand_side, **arguments)
-
-    monkeypatch.setattr(pseudotime_module, "minres", counting_minres)
+    monkeypatch.setattr(csr_matrix, "dot", counting_dot)
     return counts
 
 
 def test_a_bounded_untruncated_solve_stops_with_the_counts_of_the_solve(monkeypatch):
-    from scipy.sparse.linalg import LinearOperator, minres
+    from scipy.sparse.linalg import LinearOperator, cg
 
     from cytearc.trajectory import PseudotimeConvergenceError, pba_potential
 
     graph = _clusters_on_a_tree(600, 60)
     source_sink = _first_to_last_source_sink(600)
-    counts = _count_minres_products(monkeypatch)
+    counts = _count_graph_products(monkeypatch)
 
     with pytest.raises(PseudotimeConvergenceError) as raised:
         pba_potential(graph, source_sink, max_iterations=5)
@@ -3371,8 +3360,9 @@ def test_a_bounded_untruncated_solve_stops_with_the_counts_of_the_solve(monkeypa
         None,
     )
     assert error.restarts is None
-    # SciPy's symmetry check takes two products and each iteration one.
-    assert error.operator_products == counts[0] == 5 + 2
+    # The symmetry check takes two products and each iteration one. One more, for the
+    # residual of the error, is not part of the solve.
+    assert error.operator_products == counts[0] - 1 == 5 + 2
     # The residual is that of SciPy's solve of the symmetric system after
     # five iterations.
     degree = np.asarray(graph.sum(axis=1)).ravel()
@@ -3384,41 +3374,35 @@ def test_a_bounded_untruncated_solve_stops_with_the_counts_of_the_solve(monkeypa
     )
     projected = source_sink - degree * (degree @ source_sink) / (degree @ degree)
     right_hand_side = projected / scale
-    solution, info = minres(symmetric, right_hand_side, rtol=0.0, maxiter=5)
+    solution, info = cg(symmetric, right_hand_side, rtol=0.0, atol=0.0, maxiter=5)
     assert info == 5
     expected = np.linalg.norm(symmetric @ solution - right_hand_side) / np.linalg.norm(
         right_hand_side
     )
     assert error.relative_residual == pytest.approx(expected, rel=1e-8)
-    assert "MINRES reached max_iterations=5 after 7 operator products" in str(error)
+    assert "The solve reached max_iterations=5 after 7 operator products" in str(error)
     assert "Raise max_iterations" in str(error)
 
 
-def test_the_untruncated_solver_bounds_reach_minres(monkeypatch):
+def test_the_untruncated_solve_takes_its_bounds(monkeypatch):
     import cytearc.trajectory.pseudotime as pseudotime_module
     from cytearc.trajectory import pba_potential
 
-    received: list[dict] = []
-    original = pseudotime_module.minres
+    received: list[tuple[float, int]] = []
+    original = pseudotime_module._conjugate_gradients
 
-    def recording_minres(operator, right_hand_side, **arguments):
-        received.append(
-            {name: arguments[name] for name in ("rtol", "maxiter", "check")}
-        )
-        return original(operator, right_hand_side, **arguments)
+    def recording(matrix, right_hand_side, tolerance, max_iterations):
+        received.append((tolerance, max_iterations))
+        return original(matrix, right_hand_side, tolerance, max_iterations)
 
-    monkeypatch.setattr(pseudotime_module, "minres", recording_minres)
+    monkeypatch.setattr(pseudotime_module, "_conjugate_gradients", recording)
     graph = _clusters_on_a_tree(300, 10, seed=1)
     source_sink = _first_to_last_source_sink(300)
     default = pba_potential(graph, source_sink)
     bounded = pba_potential(graph, source_sink, solver_tol=1e-8, max_iterations=500)
 
-    # Machine precision by default, SciPy's bound of five iterations per cell,
-    # and SciPy's check that the operator is symmetric.
-    assert received == [
-        {"rtol": 0.0, "maxiter": None, "check": True},
-        {"rtol": 1e-8, "maxiter": 500, "check": True},
-    ]
+    # Machine precision and ten iterations per cell by default.
+    assert received == [(np.finfo(float).eps, 3000), (1e-8, 500)]
     # A looser tolerance moves the potential smoothly, far less than its range.
     np.testing.assert_allclose(bounded, default, rtol=0.0, atol=1e-4 * np.ptp(default))
 
@@ -3444,7 +3428,7 @@ def test_untruncated_solver_bounds_are_checked_before_the_solve(
     def unreachable(*_args, **_kwargs):
         raise AssertionError("the bounds were not checked before the solve")
 
-    monkeypatch.setattr(pseudotime_module, "minres", unreachable)
+    monkeypatch.setattr(pseudotime_module, "_conjugate_gradients", unreachable)
 
     with pytest.raises(error, match=message):
         pba_potential(
@@ -3452,25 +3436,28 @@ def test_untruncated_solver_bounds_are_checked_before_the_solve(
         )
 
 
-def test_a_solver_error_other_than_asymmetry_reaches_the_caller_unchanged(
-    monkeypatch,
-):
-    import cytearc.trajectory.pseudotime as pseudotime_module
+@pytest.mark.parametrize("scale", [1e-12, 1.0, 1e12])
+def test_the_untruncated_potential_takes_weights_that_differ_by_rounding(scale):
     from cytearc.trajectory import pba_potential
 
-    # SciPy's MINRES also refuses an indefinite preconditioner, which says
-    # nothing about the graph's symmetry.
-    refusal = ValueError("indefinite preconditioner")
-
-    def refusing_minres(*_args, **_kwargs):
-        raise refusal
-
-    monkeypatch.setattr(pseudotime_module, "minres", refusing_minres)
-
-    with pytest.raises(ValueError) as raised:
-        pba_potential(_clusters_on_a_tree(40, 4), _first_to_last_source_sink(40))
-    assert raised.value is refusal
-    assert raised.value.__cause__ is None
+    # Each direction of an edge rounded on its own, as float32 weights can be.
+    graph = _clusters_on_a_tree(300, 10, seed=1).astype(np.float64) * scale
+    source_sink = _first_to_last_source_sink(300)
+    expected = pba_potential(graph, source_sink)
+    rng = np.random.default_rng(0)
+    for difference, accepted in ((1e-7, True), (1e-2, False)):
+        uneven = graph.copy()
+        uneven.data *= 1 + rng.uniform(-difference, difference, uneven.nnz)
+        if accepted:
+            np.testing.assert_allclose(
+                pba_potential(uneven, source_sink),
+                expected,
+                rtol=0.0,
+                atol=1e-5 * np.ptp(expected),
+            )
+        else:
+            with pytest.raises(ValueError, match="graph must be symmetric"):
+                pba_potential(uneven, source_sink)
 
 
 @pytest.mark.parametrize("max_iterations", [200, None], ids=["bounded", "unbounded"])
@@ -3487,7 +3474,7 @@ def test_the_untruncated_solve_reports_progress_to_observers_and_the_log(
     # Report every product, so a quick solve reports as a long one does.
     monkeypatch.setattr(pseudotime_module, "_PROGRESS_INTERVAL_SECONDS", 0.0)
     monkeypatch.setattr(pseudotime_module, "_BAR_INTERVAL_SECONDS", 0.0)
-    counts = _count_minres_products(monkeypatch)
+    counts = _count_graph_products(monkeypatch)
     observed: list[tuple[str | None, int, int | None]] = []
     messages: list[str] = []
     sink = logger.add(
@@ -3513,7 +3500,8 @@ def test_the_untruncated_solve_reports_progress_to_observers_and_the_log(
         configure_output(progress=displayed)
         logger.remove(sink)
 
-    products = counts[0]
+    # The residual that the error bound takes is not part of the solve.
+    products = counts[0] - 1
     assert products > 2
     assert {description for description, _, _ in observed} == {"Pseudotime solve"}
     completed = [done for _, done, _ in observed]
@@ -3526,7 +3514,7 @@ def test_the_untruncated_solve_reports_progress_to_observers_and_the_log(
         assert completed[-1] == products
         assert messages[-1].endswith("; set max_iterations to bound the solve")
     else:
-        # Two products of SciPy's symmetry check and one per iteration.
+        # Two products of the symmetry check and one per iteration.
         bound = 200 + 2
         assert {total for _, _, total in observed} == {bound}
         # The solve converged, so its bar completes.
@@ -3776,6 +3764,8 @@ def test_saved_default_pseudotimes_are_computed_again_and_truncated_ones_reused(
         (_pseudotime_parameters("untruncated"), 2),
         (_pseudotime_parameters("truncated"), 3),
         (_pseudotime_parameters("truncated", n_singular_vals=2), 3),
+        (_pseudotime_parameters("untruncated", solver_tol=1e-8), 3),
+        (_pseudotime_parameters("untruncated", max_iterations=500), 2),
         # Records of releases before 1.4.0 hold no method.
         (
             {
@@ -3791,7 +3781,7 @@ def test_saved_default_pseudotimes_are_computed_again_and_truncated_ones_reused(
         ({"method": "truncated"}, 3),
     ],
 )
-def test_each_pseudotime_revision_applies_to_the_records_of_its_method(
+def test_each_pseudotime_revision_applies_to_the_records_that_it_names(
     parameters, expected
 ):
     from cytearc.storage.operation_revisions import (
@@ -3836,7 +3826,7 @@ def test_a_refresh_that_fails_leaves_the_saved_pseudotime_in_use(monkeypatch):
     saved = score()
     vectors = store.artifacts.list(kind="metadata_snapshot", scope="datastore")
     with monkeypatch.context() as patch:
-        patch.setattr(pseudotime_module, "minres", interrupted)
+        patch.setattr(pseudotime_module, "_conjugate_gradients", interrupted)
         with pytest.raises(KeyboardInterrupt):
             score(invalidate_cache=True)
     assert score() == saved
@@ -3956,13 +3946,17 @@ def test_pseudotime_solve_and_scoring_bytes_pin_their_terms() -> None:
     )
 
     # 100 cells and 1,000 entries: a float64 copy of the graph, 12 bytes an
-    # entry and 4 a row pointer, 12,404 bytes. MINRES numbers the copy's
+    # entry and 4 a row pointer, 12,404 bytes. The solve numbers the copy's
     # components beside it, a copy of its transpose, 4 bytes an entry and 20
-    # a cell, 18,404, and then holds 200 bytes of vectors a cell, 20,000.
+    # a cell, 18,404, and then holds 168 bytes of vectors a cell, 16,800.
     assert pseudotime_solve_bytes(100, 1_000, method="untruncated", n_modes=0) == (
-        12_404 + 20_000
+        12_404 + 18_404
     )
-    # With 10,000 entries, the copy outgrows the vectors.
+    # With 500 entries, the vectors outgrow the copy, and with 10,000 the copy
+    # outgrows them.
+    assert pseudotime_solve_bytes(100, 500, method="untruncated", n_modes=0) == (
+        6_404 + 16_800
+    )
     assert pseudotime_solve_bytes(100, 10_000, method="untruncated", n_modes=0) == (
         2 * 120_404 + 40_000 + 2_000
     )
@@ -3981,7 +3975,7 @@ def test_pseudotime_solve_and_scoring_bytes_pin_their_terms() -> None:
     # Scoring a float32 union of 8,404 bytes: numbering its components, three
     # copies and 4 bytes an entry and 12 a cell, 30,412, or taking the scored
     # component's graph, two copies, or keeping it beside the solve, which
-    # is the most: 9 bytes a cell beside 8,404 + 32,404.
+    # is the most: 9 bytes a cell beside 8,404 + 30,808.
     assert (
         pseudotime_working_bytes(
             100,
@@ -3992,7 +3986,7 @@ def test_pseudotime_solve_and_scoring_bytes_pin_their_terms() -> None:
             n_modes=0,
             snapshot_bytes=0,
         )
-        == 900 + 8_404 + 32_404
+        == 900 + 8_404 + 30_808
     )
     # An ss_vec snapshot of more bytes than the solve takes its place.
     assert (

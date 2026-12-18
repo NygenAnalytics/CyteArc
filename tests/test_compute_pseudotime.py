@@ -1160,7 +1160,7 @@ def test_a_solve_stops_at_the_bounds_of_its_call(
 
 @pytest.mark.parametrize(
     ("method", "n_singular_vals", "solver"),
-    [("untruncated", None, "minres"), ("truncated", 2, "svds")],
+    [("untruncated", None, "_conjugate_gradients"), ("truncated", 2, "svds")],
 )
 def test_a_solve_runs_on_one_blas_thread_whatever_its_caller_has_set(
     scarf_graph, scarf_cells, monkeypatch, method, n_singular_vals, solver
@@ -1232,7 +1232,9 @@ def test_a_weak_link_that_float64_can_follow_is_scored(link):
     # 2 c = V_0 + V_1, 3 V_1 = 3 V_0 - 5 and (3 + 2 link) V_0 = 3 V_1.
     at_link, others = link / (3 + 2 * link), link / (6 + 4 * link)
     first = np.array([at_link, 0.0, others, others, others, others])
-    precision = 1e-15 / link
+    # The smallest eigenvalue of the Laplacian is link / 15, and the solve's rounding
+    # weighs against it.
+    precision = 2 * np.finfo(float).eps / (link / 15)
     np.testing.assert_allclose(
         computed, np.concatenate((first, 1.0 - first)), rtol=0.0, atol=precision
     )
@@ -1241,9 +1243,8 @@ def test_a_weak_link_that_float64_can_follow_is_scored(link):
 
 @pytest.mark.parametrize("link", [1e-16, 1e-30])
 def test_parts_joined_by_a_link_that_float64_cannot_follow_are_refused(link):
-    # MINRES reports success here, with the sources scored above the sinks.
     message = (
-        r"estimated relative error is [\d.]+, above the 0.03 .* accepts\. One possible "
+        r"potential's relative error is \S+, above the 0.03 .* accepts\. One possible "
         r"cause is that only links too weak for float64 arithmetic join parts of the "
         r"graph; then select the cells of one part and score them on their own$"
     )
@@ -1260,7 +1261,7 @@ def test_parts_joined_by_a_link_that_float64_cannot_follow_are_refused(link):
 
 
 def test_a_long_solve_is_refused_only_across_a_weak_link():
-    # MINRES takes about 8,000 iterations on this path, whose weights span three
+    # The solve takes about 8,000 iterations on this path, whose weights span three
     # orders of magnitude.
     weights = 10.0 ** np.random.default_rng(1).uniform(-3, 0, 1999)
     vector = np.repeat([-1.0, 1.0], 1000)
@@ -1275,26 +1276,25 @@ def test_a_long_solve_is_refused_only_across_a_weak_link():
     expected = (potential - potential.min()) / np.ptp(potential)
     np.testing.assert_allclose(computed, expected, rtol=0.0, atol=1e-8)
 
-    # Across a weak link MINRES also reports success, with a solution whose rounding
-    # looks harmless, and scores either half higher by chance.
+    # A weak link would leave it to chance which half scores higher.
     weights[999] = 1e-16
-    with pytest.raises(ValueError, match="estimated relative error is"):
+    with pytest.raises(ValueError, match="potential's relative error is"):
         compute_pseudotime(_path(range(2000), 2000, weights), ss_vec=vector)
 
 
 @pytest.mark.parametrize("link", [1.0, 1e-6])
 @pytest.mark.parametrize("wrong", [0.0, -1.0, 0.9, 1.1])
 def test_a_solution_that_the_solver_gets_wrong_is_refused(monkeypatch, wrong, link):
-    def minres(*arguments, **settings):
-        solution, _info = solver(*arguments, **settings)
+    def conjugate_gradients(*arguments):
+        solution, eigenvalue, ended = solver(*arguments)
         # A solver that reports success with nothing solved, the solution
         # reversed, or a tenth of it missing or too much.
-        return wrong * solution, 0
+        return wrong * solution, eigenvalue, ended
 
-    solver = pseudotime_module.minres
-    monkeypatch.setattr(pseudotime_module, "minres", minres)
+    solver = pseudotime_module._conjugate_gradients
+    monkeypatch.setattr(pseudotime_module, "_conjugate_gradients", conjugate_gradients)
 
-    with pytest.raises(ValueError, match="estimated relative error is"):
+    with pytest.raises(ValueError, match="potential's relative error is"):
         compute_pseudotime(_two_groups(link), ss_vec=_ACROSS)
 
 
@@ -1319,6 +1319,94 @@ def test_a_tolerance_too_loose_for_the_graph_is_refused_by_name(
         match=r"at solver_tol=0\.05, above .* Lower solver_tol or leave it unset\. One",
     ):
         compute_pseudotime(scarf_graph, solver_tol=0.05, **arguments)
+
+
+@pytest.mark.parametrize("solver_tol", [1e-4, 1e-8, 1e-11])
+def test_a_solve_stops_once_its_residual_meets_the_tolerance(
+    scarf_graph, scarf_cells, solver_tol
+):
+    vector = scarf_cells["vector"].to_numpy()
+    potential = pba_potential(scarf_graph, vector, solver_tol=solver_tol)
+
+    # The solution is x = D^1/2 V, without its part along the null mode D^1/2 1.
+    weights = scarf_graph.toarray().astype(float)
+    degree = weights.sum(axis=1)
+    root = np.sqrt(degree)
+    solution = root * (potential - degree @ potential / degree.sum())
+    target = root * (vector - degree * (degree @ vector) / (degree @ degree))
+    residual = target - (solution - weights @ (solution / root) / root)
+    share = np.linalg.norm(residual) / np.linalg.norm(solution)
+    assert solver_tol / 50 < share <= solver_tol * (1 + 1e-3)
+
+
+def test_a_tolerance_below_machine_precision_is_machine_precision(
+    scarf_graph, scarf_cells
+):
+    vector = scarf_cells["vector"].to_numpy()
+
+    np.testing.assert_array_equal(
+        pba_potential(scarf_graph, vector, solver_tol=1e-300),
+        pba_potential(scarf_graph, vector),
+    )
+
+
+def test_the_solve_returns_the_smallest_eigenvalue_along_its_right_hand_side():
+    rng = np.random.default_rng(3)
+    vectors, _ = np.linalg.qr(rng.normal(size=(40, 40)))
+    eigenvalues = np.geomspace(1e-7, 2.0, 40)
+    matrix = vectors * eigenvalues @ vectors.T
+    everywhere = vectors.sum(axis=1)
+    for right_hand_side, smallest in (
+        (everywhere, eigenvalues[0]),
+        (everywhere - vectors[:, 0], eigenvalues[1]),
+    ):
+        solution, eigenvalue, ended = pseudotime_module._conjugate_gradients(
+            lambda x: matrix @ x, right_hand_side, 1e-14, 2000
+        )
+
+        assert ended
+        assert eigenvalue == pytest.approx(smallest, rel=1e-5)
+        expected = vectors @ ((vectors.T @ right_hand_side) / eigenvalues)
+        error = np.linalg.norm(solution - expected) / np.linalg.norm(expected)
+        assert error < 1e-14 / smallest
+
+
+def test_a_direction_that_rounding_leaves_without_curvature_is_refused():
+    # The solve's second direction on this path is zero in the matrix's products.
+    path = _path(range(4), 4, [1.0, 1e-17, 1.0])
+
+    with pytest.raises(ValueError, match="potential's relative error is inf, above"):
+        compute_pseudotime(path, ss_vec=np.array([-1.0, 0.0, 0.0, 1.0]))
+
+
+def test_a_link_far_too_weak_ends_the_solve_early(monkeypatch):
+    products = []
+    solver = pseudotime_module._conjugate_gradients
+
+    def counted(matrix, *arguments):
+        def product(values):
+            products.append(values)
+            return matrix(values)
+
+        return solver(product, *arguments)
+
+    monkeypatch.setattr(pseudotime_module, "_conjugate_gradients", counted)
+    # Two strips of 200 cells, each cell joined to the next four. The solve may take
+    # ten products a cell, and left to itself it takes two on some of these graphs.
+    edges = [
+        (start + cell, start + cell + step)
+        for start in (0, 200)
+        for cell in range(200)
+        for step in range(1, 5)
+        if cell + step < 200
+    ]
+    for seed in range(8):
+        weights = np.random.default_rng(seed).uniform(0.1, 1.0, len(edges))
+        graph = _symmetric([*edges, (199, 200)], 400, np.append(weights, 1e-20))
+        products.clear()
+        with pytest.raises(ValueError, match="potential's relative error is"):
+            compute_pseudotime(graph, ss_vec=np.repeat([-1.0, 1.0], 200))
+        assert len(products) < 200
 
 
 def _exact_potential(graph: csr_matrix, vector: np.ndarray) -> list[Fraction]:
@@ -1375,11 +1463,10 @@ def _one_source_and_sink(sizes: list[int]) -> Iterator[np.ndarray]:
 
 @pytest.mark.parametrize("solver_tol", [None, 1e-12, 1e-10, 1e-8])
 def test_a_reversed_solution_is_refused_at_every_tolerance(solver_tol):
-    # At 1e-12 and 1e-10 the solve scores the sink lowest, and its residual and
-    # its size look like those of a right one.
+    # The residual of a reversed solution is as small as that of a right one.
     graph = _chain([30, 10], 1e-16)
     for vector in _one_source_and_sink([30, 10]):
-        with pytest.raises(ValueError, match="estimated relative error is"):
+        with pytest.raises(ValueError, match="potential's relative error is"):
             compute_pseudotime(graph, ss_vec=vector, solver_tol=solver_tol)
 
 
@@ -1395,7 +1482,7 @@ def test_a_pseudotime_across_weak_links_is_right_or_refused(sizes, solver_tol):
                     graph, ss_vec=vector, solver_tol=solver_tol
                 )
             except ValueError as error:
-                assert "estimated relative error" in str(error)
+                assert "potential's relative error is" in str(error)
                 continue
             scored.add(exponent)
             assert np.abs(computed - _exact_scores(graph, vector)).max() < 0.05
@@ -1403,6 +1490,49 @@ def test_a_pseudotime_across_weak_links_is_right_or_refused(sizes, solver_tol):
     # Links that float64 can follow are not refused at machine precision.
     if solver_tol is None:
         assert {-11, -10, -8, -6, -3} <= scored
+
+
+@pytest.mark.parametrize("n_groups", [3, 4, 10])
+def test_the_flow_over_each_weak_link_places_the_groups_of_a_chain(n_groups):
+    # Complete groups of 20 cells. A link carries what the cells before it take up,
+    # and V rises over it by that flow over its weight, far more than within a group.
+    n_cells, link = 20 * n_groups, 1e-9
+    dense = np.kron(np.eye(n_groups), np.ones((20, 20)) - np.eye(20))
+    ends = np.arange(19, n_cells - 1, 20)
+    dense[ends, ends + 1] = dense[ends + 1, ends] = link
+    vector = np.zeros(n_cells)
+    vector[[0, -1]] = [-1.0, 1.0]
+
+    computed = compute_pseudotime(csr_matrix(dense), ss_vec=vector)
+
+    degree = dense.sum(axis=1)
+    taken_up = degree * (vector - degree * (degree @ vector) / (degree @ degree))
+    levels = np.append(0.0, np.cumsum(-np.cumsum(taken_up)[ends] / link))
+    expected = (levels - levels.min()) / np.ptp(levels)
+    np.testing.assert_allclose(computed, np.repeat(expected, 20), rtol=0.0, atol=1e-3)
+
+
+@pytest.mark.parametrize("sizes", [[9, 4], [5, 5, 5], [12, 8]], ids=str)
+def test_a_part_that_little_flow_reaches_is_right_or_refused(sizes):
+    # The source and the sink lie in the first part and balance but for a small
+    # share, which is all that crosses the link to the rest.
+    refused = 0
+    for link in (1e-6, 1e-9, 1e-12, 1e-13, 1e-15):
+        graph = _chain(sizes, link)
+        degree = np.asarray(graph.sum(axis=1)).ravel()
+        for share in 10.0 ** -np.arange(6, 15):
+            vector = np.zeros(sum(sizes))
+            vector[[0, 2]] = [-1.0, degree[0] / degree[2] * (1 + share)]
+            try:
+                potential = pba_potential(graph, vector)
+            except ValueError as error:
+                assert "potential's relative error is" in str(error)
+                refused += 1
+                continue
+            computed = (potential - potential.min()) / np.ptp(potential)
+            assert np.abs(computed - _exact_scores(graph, vector)).max() < 0.03
+
+    assert refused >= 9
 
 
 def test_a_raw_potential_across_a_weak_link_is_right_or_refused():
@@ -1427,7 +1557,7 @@ def test_a_raw_potential_across_a_weak_link_is_right_or_refused():
                 graph, ss_vec=vector, min_max_norm_ptime=False
             )
         except ValueError as error:
-            assert "estimated relative error" in str(error)
+            assert "potential's relative error is" in str(error)
             refused += 1
             continue
         exact = _exact_potential(graph, vector)

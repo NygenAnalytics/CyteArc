@@ -187,11 +187,11 @@ def _scores_the_default_potential(
     return parameters.get("method") != "truncated"
 
 
-def _scores_the_truncated_potential(
+def _truncates_or_sets_a_tolerance(
     kind: str, parameters: Mapping[str, Any], inputs: Mapping[str, Any]
 ) -> bool:
-    """Select the pseudotimes that name the truncated potential."""
-    return parameters.get("method") == "truncated"
+    """Select the pseudotimes of the truncated potential and those that set ``solver_tol``."""
+    return parameters.get("method") == "truncated" or "solver_tol" in parameters
 
 
 def _finite_number(value: object) -> bool:
@@ -395,10 +395,12 @@ _OPERATION_REVISIONS: dict[str, tuple[OperationRevision, ...]] = {
                 "in float32 could score weakly joined parts in the reverse order and "
                 "refuse small components. On a component of at most "
                 "n_singular_vals + 1 cells it keeps every singular mode but the "
-                "largest, one more than before; affects pseudotimes that record "
-                "method='truncated'"
+                "largest, one more than before. The untruncated potential is "
+                "solved by conjugate gradients, which a solver_tol stops much "
+                "nearer to the potential of machine precision; affects pseudotimes "
+                "that record method='truncated' or a solver_tol"
             ),
-            applies=_scores_the_truncated_potential,
+            applies=_truncates_or_sets_a_tolerance,
         ),
     ),
     "run_statistical_testing": (_NORMALIZER_CODE,),

@@ -5,13 +5,13 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
+from scipy.linalg import eigvalsh_tridiagonal
 from scipy.sparse import csr_matrix, issparse, sparray, spmatrix
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import (
     ArpackNoConvergence,
     LinearOperator,
     aslinearoperator,
-    minres,
     svds,
 )
 
@@ -40,20 +40,17 @@ _PROGRESS_INTERVAL_SECONDS = 30.0
 # The seconds between updates of the solve's progress bar. A progress
 # observer receives every update, so the bar is not updated per product.
 _BAR_INTERVAL_SECONDS = 0.5
-# The products of SciPy's check, before MINRES iterates, that its operator is
-# symmetric.
+# The products that pba_potential takes to check that its graph is symmetric.
 _SYMMETRY_CHECK_PRODUCTS = 2
-# The largest error, as _solution_error estimates it, of a solution that
-# pba_potential accepts. It was chosen on 3,696 solves at the default tolerance, of
-# graphs of 9 to 60,000 cells, most of them parts joined by links of 1e-30 to 1e-2,
-# against references that no weak link limits. No accepted potential was off by more
-# than 1% of its range. At 0.1, potentials off by 3% passed, and at 0.3 by 14%.
+# The largest relative error, as pba_potential bounds it, of a solution that it
+# accepts. On 68,000 random graphs whose weights spanned less than 1e16, no score of
+# an accepted potential was off by more than 3%. Weights that span more than float64
+# can hold let wrong ones pass, 1 or 2 in 1,000 graphs.
 #
-# The weakest link that a solve can follow grows with the graph. At machine
-# precision, two neighbor graphs joined by one link are refused at 1e-11 of the
-# other weights with 400 cells in all, at 1e-10 with 6,000 and at 1e-9 with 60,000,
-# and links ten times stronger are scored to within 0.6%. Neighbor graphs of 3,696
-# to 1,000,000 cells without such links are estimated below 1e-10.
+# The weakest link that a solve can follow grows with the graph. Neighbor graphs of
+# 400 to 60,000 cells, in 2 to 10 parts that single links join, are refused below
+# about 1e-13 of the other weights for each cell, and no accepted score was off by
+# more than 0.2%.
 _MOST_SOLUTION_ERROR = 0.03
 
 
@@ -289,8 +286,8 @@ def pseudotime_solve_bytes(
     :func:`pba_potential`, ``method="untruncated"``, copies the graph with
     float64 weights, as a graph stored with float32 weights needs, numbers
     its components, which SciPy 1.16 does on a copy of its transpose and its
-    index arrays, and then holds MINRES's vectors and the products of each
-    step. ``method="truncated"`` builds the transposed random-walk Laplacian,
+    index arrays, and then holds the right-hand side and the vectors of the
+    solve, 21 a cell. ``method="truncated"`` builds the transposed random-walk Laplacian,
     a float64 copy of the graph and its difference from the identity, and
     ARPACK's Lanczos basis of ``max(2 * n_modes + 1, 20)`` vectors, at most
     one a cell, beside its own vectors, then the ``n_modes`` singular vectors
@@ -299,7 +296,7 @@ def pseudotime_solve_bytes(
     cells, entries = int(n_cells), int(n_entries)
     weights = 12 * entries + 4 * (cells + 1)
     if method == "untruncated":
-        return weights + max(weights + 4 * entries + 20 * cells, 25 * 8 * cells)
+        return weights + max(weights + 4 * entries + 20 * cells, 21 * 8 * cells)
     if method != "truncated":
         raise ValueError("method must be 'untruncated' or 'truncated'")
     basis = min(cells, max(2 * int(n_modes) + 1, 20))
@@ -622,43 +619,66 @@ def truncated_pba_potential(
     )
 
 
-def _solution_error(
-    laplacian: Callable[[np.ndarray], np.ndarray],
-    solution: np.ndarray,
+def _conjugate_gradients(
+    matrix: Callable[[np.ndarray], np.ndarray],
     right_hand_side: np.ndarray,
-) -> float:
-    """Estimate the relative error of a solution ``x`` of ``A x = b``.
+    tolerance: float,
+    max_iterations: int,
+) -> tuple[np.ndarray, float, bool]:
+    """Solve ``A x = b`` for a symmetric positive definite ``A`` by conjugate gradients.
 
-    MINRES also reports success when it stops at a least-squares solution or
-    cannot tell the matrix from a singular one, and a small residual does not
-    show which: where parts of the graph are weakly joined, a wrong ``x`` is so
-    large that its residual ``r = b - A x`` is small beside it, as small as a
-    right one's. The estimate is the larger of two errors:
+    Each step shrinks the energy ``e.(A e)`` of the error ``e`` of ``x``. A
+    potential that is wrong across a weak link stands out there, and hardly in
+    the residual ``b - A x``.
 
-    - ``(|r.x| + 2 eps x.x) / |b.x|``, the share of ``b`` along ``x`` that is
-      left unsolved, with the rounding of ``A x``. The eigenvalue of ``A``
-      along ``x``, ``b.x / x.x``, is as small as the links are weak.
-    - ``|r| / (q |x|)`` with ``q = r.(A r) / r.r``, the least error that ``r``
-      stands for. It decides only at a set ``solver_tol``, which can leave the
-      weak links out of ``x`` and in ``r``.
+    The solve ends once the residual is at most ``tolerance`` times ``x``, by
+    their Euclidean norms. It also ends once the eigenvalue of ``A`` along ``x``,
+    ``b.x / x.x``, is so small that rounding alone leaves ``x`` more uncertain
+    than ``_MOST_SOLUTION_ERROR``.
 
-    Neither shows an error across a link that ``b`` sends little over. Between
-    two neighbor graphs of 3,000 cells, wrong potentials passed when 1e-6 or
-    less of what the sources send crossed the link at the default tolerance,
-    and 1e-2 or less at a ``solver_tol`` of 1e-6.
+    Returns:
+        ``x``; the smallest eigenvalue of the tridiagonal matrix that the steps
+        build, which comes down to the smallest one of ``A`` along ``b``; and
+        whether the solve ended before ``max_iterations`` did.
     """
-    residual = right_hand_side - laplacian(solution)
-    size, left = solution @ solution, residual @ residual
-    if left == 0.0:
-        return 0.0
-    rounding = 2.0 * np.finfo(np.float64).eps * size
-    with np.errstate(divide="ignore", invalid="ignore"):
-        unsolved = (abs(residual @ solution) + rounding) / abs(
-            right_hand_side @ solution
-        )
-        least = np.sqrt(left / size) * left / abs(residual @ laplacian(residual))
-    # A maximum that keeps NaN, which the caller refuses.
-    return float(np.max([unsolved, least]))
+    least_eigenvalue = float(np.finfo(np.float64).eps) / _MOST_SOLUTION_ERROR
+    solution = np.zeros_like(right_hand_side)
+    residual = right_hand_side.copy()
+    direction = right_hand_side.copy()
+    left = float(residual @ residual)
+    along_solution = 0.0
+    steps: list[float] = []
+    ratios: list[float] = []
+    ended = False
+    for _ in range(max_iterations):
+        image = matrix(direction)
+        curvature = float(direction @ image)
+        if not curvature > 0.0:
+            # Rounding leaves nothing of the matrix along this direction.
+            return solution, 0.0, True
+        step = left / curvature
+        solution += step * direction
+        residual -= step * image
+        along_solution += step * left
+        previous, left = left, float(residual @ residual)
+        steps.append(step)
+        ratios.append(left / previous)
+        size = float(solution @ solution)
+        if (
+            left <= tolerance * tolerance * size
+            or along_solution <= least_eigenvalue * size
+        ):
+            ended = True
+            break
+        direction *= ratios[-1]
+        direction += residual
+    step_sizes, shares = np.array(steps), np.array(ratios[:-1])
+    diagonal = 1.0 / step_sizes
+    diagonal[1:] += shares / step_sizes[:-1]
+    smallest = eigvalsh_tridiagonal(
+        diagonal, np.sqrt(shares) / step_sizes[:-1], select="i", select_range=(0, 0)
+    )
+    return solution, float(smallest[0]), ended
 
 
 def pba_potential(
@@ -677,26 +697,28 @@ def pba_potential(
     ``1/2 pinv(L) R`` (Weinreb et al. 2018). The range of ``L`` is orthogonal
     to the degree vector, so ``R`` first loses its component along it, as the
     pseudoinverse drops it. ``L V = R`` is then ``L_sym (D^1/2 V) = D^1/2 R``
-    for the symmetric Laplacian ``L_sym = I - D^-1/2 W D^-1/2``, which SciPy's
-    ``minres`` solves after it checks that the operator is symmetric. Its null
-    mode takes the eigenvalue 1, which leaves the solution as it is and keeps
-    rounding from growing along the mode. The potential is centered at zero, as
-    the pseudoinverse centers it.
+    for the symmetric Laplacian ``L_sym = I - D^-1/2 W D^-1/2``. Its null mode
+    takes the eigenvalue 1, which leaves the solution as it is and makes the
+    matrix positive definite, so conjugate gradients solves it. The potential is
+    centered at zero, as the pseudoinverse centers it.
 
-    ``solver_tol`` is MINRES's ``rtol``: the solve stops once its residual
-    falls below ``solver_tol`` times the estimated norms of ``L_sym`` and of
-    its solution. None, the default, solves to machine precision.
-    ``max_iterations`` bounds the MINRES iterations, one product with
-    ``L_sym`` each, SciPy's five per cell when None. The solve advances a
-    progress bar with its products and logs their count at INFO level every
-    30 seconds.
+    The solve stops once its residual falls below ``solver_tol`` times its
+    solution. None, the default, solves to machine precision.
+    ``max_iterations`` bounds the iterations, one product with ``L_sym`` each,
+    ten per cell when None. The solve advances a progress bar with its products
+    and logs their count at INFO level every 30 seconds.
 
-    The solution's error is estimated, and a potential estimated to be off by
-    more than 3% is refused. That happens where parts of a graph are joined
-    only by links too weak for float64 arithmetic: about 1e-11 of the other
-    weights or weaker among 400 cells, and 1e-9 among 60,000. A set
-    ``solver_tol`` loses stronger links too, and the estimate misses that where
-    sources and sinks lie in one part and send little to the other.
+    The relative error of a solution ``x`` is at most ``|r| / (w |x|)``, with its
+    residual ``r`` and the smallest eigenvalue ``w`` that the solve meets. A
+    potential whose bound is above 3% is refused. That happens where parts of a
+    graph are joined only by links too weak for float64 arithmetic: about 1e-13
+    of the other weights for each cell of the graph, such as 4e-11 among 400
+    cells and 6e-9 among 60,000.
+
+    The bound misses an error that the solve does not meet: with a set
+    ``solver_tol``, in a weakly joined part that receives less than about 100
+    times ``solver_tol`` of what the sources send. Weights that span more than
+    1e16 are beyond float64, and can let a wrong potential pass.
 
     Raises:
         TypeError: If the graph is not a SciPy sparse matrix.
@@ -750,9 +772,7 @@ def pba_potential(
 
     def laplacian(vector: np.ndarray) -> np.ndarray:
         # The null mode, along sqrt_degree, gets the eigenvalue 1 in place of 0. The
-        # right-hand side has no part along it, so the solution is the same, but
-        # MINRES no longer divides the rounding that reaches it by zero, which could
-        # drown the solution of a graph solved in a few steps, such as a star.
+        # right-hand side has no part along it, so the solution is the same.
         return np.asarray(
             vector
             - inverse_sqrt_degree * weights.dot(inverse_sqrt_degree * vector)
@@ -769,56 +789,48 @@ def pba_potential(
 
     def counted(vector: np.ndarray) -> np.ndarray:
         progress.add_product()
-        return laplacian(np.asarray(vector, dtype=np.float64).ravel())
+        return laplacian(vector)
 
     logger.debug(
         f"Pseudotime scoring: solving for the untruncated potential "
         f"(cells={n_cells}, nnz={weights.nnz})"
     )
+    rounding = float(np.finfo(np.float64).eps)
+    most = 10 * n_cells if max_iterations is None else max_iterations
     converged = False
     try:
-        try:
-            solution, info = minres(
-                LinearOperator(
-                    shape=(n_cells, n_cells),
-                    matvec=counted,
-                    dtype=np.dtype(np.float64),
-                ),
-                right_hand_side,
-                # 0 solves to machine precision.
-                rtol=0.0 if solver_tol is None else solver_tol,
-                maxiter=max_iterations,
-                check=True,
-            )
-        except ValueError as exc:
-            if "non-symmetric" not in str(exc):
-                raise
+        # A symmetric A has (A b).(A b) = b.(A (A b)). The margin lets differences
+        # from rounding pass, such as those of weights in float32.
+        image = counted(right_hand_side)
+        square = float(image @ image)
+        mirrored = float(right_hand_side @ counted(image))
+        if abs(square - mirrored) > rounding ** (1 / 3) * square:
             raise ValueError(
                 "graph must be symmetric, with the same weight on each edge in "
                 "both directions"
-            ) from exc
-        converged = info == 0
+            )
+        solution, eigenvalue, converged = _conjugate_gradients(
+            counted, right_hand_side, max(solver_tol or 0.0, rounding), most
+        )
     finally:
         progress.close(converged)
+    residual = float(np.linalg.norm(right_hand_side - laplacian(solution)))
     if not converged:
-        residual = np.linalg.norm(
-            laplacian(solution) - right_hand_side
-        ) / np.linalg.norm(right_hand_side)
         raise PseudotimeConvergenceError(
             method="untruncated",
             n_cells=n_cells,
             operator_products=progress.products,
-            # SciPy's minres stops after five iterations per cell by default.
-            max_iterations=5 * n_cells if max_iterations is None else max_iterations,
+            max_iterations=most,
             solver_tol=solver_tol,
-            relative_residual=float(residual),
+            relative_residual=residual / float(np.linalg.norm(right_hand_side)),
         )
-    error = _solution_error(laplacian, solution, right_hand_side)
-    if not error <= _MOST_SOLUTION_ERROR:
+    size = float(np.linalg.norm(solution))
+    error = residual / (eigenvalue * size) if eigenvalue * size > 0.0 else np.inf
+    if error > _MOST_SOLUTION_ERROR:
         tolerance = "" if solver_tol is None else f" at solver_tol={solver_tol:g}"
         raise ValueError(
-            f"The potential's estimated relative error is {error:.2g}{tolerance}, above "
-            f"the {_MOST_SOLUTION_ERROR} that pseudotime scoring accepts. "
+            f"The bound on the potential's relative error is {error:.2g}{tolerance}, "
+            f"above the {_MOST_SOLUTION_ERROR} that pseudotime scoring accepts. "
             + ("Lower solver_tol or leave it unset. " if tolerance else "")
             + "One possible cause is that only links too weak for float64 arithmetic "
             "join parts of the graph; then select the cells of one part and score them "
@@ -1063,9 +1075,11 @@ def compute_pseudotime(
             ``"largest"``, the first of equal ones by row, ``"sources"``, the
             one with the most source cells, or ``"error"`` to refuse the graph.
         solver_tol: Tolerance of the solve, machine precision when None. An
-            untruncated potential that is estimated to be off by more than 3%
-            is refused, and the estimate can miss an error of a set tolerance.
-        max_iterations: Bound of the solve, SciPy's default when None.
+            untruncated potential that can be off by more than 3% is refused,
+            but a set tolerance can hide an error in a weakly joined part that
+            receives little of what the sources send.
+        max_iterations: Bound of the solve, ten iterations, or ten restarts of
+            the truncated solve, per cell when None.
 
     Returns:
         The pseudotime of each cell, NaN outside the scored component.

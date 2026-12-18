@@ -1479,8 +1479,8 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
         within them.
 
         The default ``method="untruncated"`` solves for that potential over all
-        of the Laplacian's modes, with MINRES on the symmetric graph Laplacian
-        (``cytearc.trajectory.pba_potential``). ``method="truncated"``
+        of the Laplacian's modes, by conjugate gradients on the symmetric graph
+        Laplacian (``cytearc.trajectory.pba_potential``). ``method="truncated"``
         keeps the ``n_singular_vals - 1`` smallest nonzero singular modes,
         which SciPy's ``svds`` finds with ARPACK's Lanczos solve
         (``cytearc.trajectory.truncated_pba_potential``); releases before
@@ -1528,22 +1528,22 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                               negative ``ss_vec`` value, so a smaller component can be scored. ``'error'`` raises
                               instead. Every source and sink label must have cells in the scored component.
             solver_tol: Tolerance of the solve. None, the default, solves to
-                machine precision. For ``method="untruncated"`` it is MINRES's
-                ``rtol``: the solve stops once its residual falls below
-                ``solver_tol`` times the estimated norms of the symmetric
-                Laplacian and of its solution. A potential estimated to be off
-                by more than 3% is refused, and the estimate can miss an error
-                of a set tolerance. For ``method="truncated"`` it is the
+                machine precision. With ``method="untruncated"`` the solve stops
+                once its residual falls below ``solver_tol`` times its
+                solution. A potential that can be off by more than 3% is
+                refused, but a set tolerance can hide an error in a weakly
+                joined part of the graph that receives little of what the
+                sources send. For ``method="truncated"`` it is the
                 relative tolerance of the singular values, passed to ``svds``
                 as ``tol``; a looser tolerance can end the search before it
                 finds the smallest singular values, so the potential can lose
                 modes, and a result without the null mode is refused. A set
                 tolerance is recorded.
-            max_iterations: Bound of the solve: MINRES iterations, one product
-                with the Laplacian each, or for ``method="truncated"`` the
-                implicit restarts of ``svds``, passed as ``maxiter``. None, the
-                default, is SciPy's five iterations or ten restarts per cell;
-                the restarts can run for hours on graphs of several hundred
+            max_iterations: Bound of the solve: iterations of conjugate
+                gradients, one product with the Laplacian each, or for
+                ``method="truncated"`` the implicit restarts of ``svds``, passed
+                as ``maxiter``. None, the default, allows ten per cell; the
+                restarts can run for hours on graphs of several hundred
                 thousand cells. A set bound is recorded, so it gives another
                 artifact than the default.
 
