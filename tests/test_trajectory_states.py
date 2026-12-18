@@ -907,7 +907,7 @@ def test_eigenvalues_that_tie_at_the_last_state_are_named_in_a_warning() -> None
     # from one apart, far below the tolerance of 1e-6.
     cross = [[0, 0.05, 0.05, 0.05]] + [[0.05, 0, 0, 0]] * 3
     weights = _blocks([20] * 4, 1.0, cross)
-    trajectory = _trajectory_store(weights)
+    trajectory = _trajectory_store(weights, dtype=np.float64)
     direction = pd.Series(np.r_[np.zeros(20), np.ones(60)], index=trajectory.cell_ids)
 
     # The second state is one mix of the three ends' directions among many, so

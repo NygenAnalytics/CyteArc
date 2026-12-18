@@ -435,8 +435,12 @@ def test_pseudotime_potential_requires_one_null_mode() -> None:
         )
     )
 
-    with pytest.raises(ValueError, match="does not contain the expected null mode"):
-        truncated_pba_potential(csr_matrix(identity(6)), 3, 0, source_sink)
+    # A matrix without a null mode, and a Laplacian whose degrees miss the sums of its
+    # weights by one part in 100,000.
+    laplacian = random_walk_laplacian_transpose(_path_graph(6))
+    for no_null_mode in (csr_matrix(identity(6)), laplacian + 1e-5 * identity(6)):
+        with pytest.raises(ValueError, match="does not contain the expected null mode"):
+            truncated_pba_potential(no_null_mode, 3, 0, source_sink)
     with pytest.raises(ValueError, match="additional near-zero singular modes"):
         truncated_pba_potential(
             random_walk_laplacian_transpose(two_paths), 3, 0, source_sink

@@ -584,13 +584,20 @@ def test_duplicate_entries_are_summed_without_changing_the_callers_arrays(
         np.testing.assert_array_equal(array, expected)
 
 
-def test_a_graph_of_float32_weights_is_solved_in_float64(scarf_graph, scarf_cells):
+@pytest.mark.parametrize("method", _METHODS)
+@pytest.mark.parametrize(
+    ("sizes", "link"),
+    [([60], 1.0), ([9], 1.0), ([9, 4], 1e-7)],
+    ids=["one-part", "a-small-component", "weakly-joined-parts"],
+)
+def test_float32_weights_are_scored_as_the_same_weights_in_float64(sizes, link, method):
     # A DataStore keeps its graphs in float32, whose values float64 holds exactly.
-    graph, vector = scarf_graph.astype(np.float32), scarf_cells["vector"]
+    graph = _chain(sizes, link).astype(np.float32)
+    vector = next(_one_source_and_sink(sizes))
 
     np.testing.assert_array_equal(
-        compute_pseudotime(graph, ss_vec=vector),
-        compute_pseudotime(graph.astype(np.float64), ss_vec=vector),
+        compute_pseudotime(graph, ss_vec=vector, method=method),
+        compute_pseudotime(graph.astype(np.float64), ss_vec=vector, method=method),
     )
 
 
@@ -1195,6 +1202,45 @@ def test_a_pseudotime_across_weak_links_is_right_or_refused(sizes, solver_tol):
     # Links that float64 can follow are not refused at machine precision.
     if solver_tol is None:
         assert {-11, -10, -8, -6, -3} <= scored
+
+
+@pytest.mark.parametrize("sizes", [[9, 4], [5, 5, 5], [8, 8], [12, 12]], ids=str)
+def test_the_truncated_method_scores_weakly_joined_float32_parts_or_refuses_them(sizes):
+    for exponent in (-30, -16, -11, -9, -7, -6):
+        graph = _chain(sizes, 10.0**exponent).astype(np.float32)
+        for vector in _one_source_and_sink(sizes):
+            if exponent <= -16:
+                with pytest.raises(ValueError, match="additional near-zero singular"):
+                    compute_pseudotime(graph, ss_vec=vector, method="truncated")
+                continue
+            computed = compute_pseudotime(graph, ss_vec=vector, method="truncated")
+            # Across links this weak, the modes left out change little.
+            assert np.abs(computed - _exact_scores(graph, vector)).max() < 0.01
+
+
+# Degrees summed in float32 score the first graph in the reverse order and leave the
+# second without its null mode.
+@pytest.mark.parametrize("sizes", [[6, 11], [7, 10]], ids=str)
+@pytest.mark.parametrize("method", _METHODS)
+def test_a_store_scores_weakly_joined_parts_of_its_float32_graph_in_order(
+    sizes, method
+):
+    trajectory = _trajectory_store(_chain(sizes, 1e-7).toarray())
+    store = trajectory.store
+    graph = store.graph.load(trajectory.graph, symmetric=True)
+    vector = next(_one_source_and_sink(sizes))
+    assert graph.dtype == np.float32
+
+    ref = store.trajectory.pseudotime(
+        trajectory.graph, ss_vec=by_cell_id(store.cells, vector), method=method
+    )
+
+    np.testing.assert_allclose(
+        store.trajectory.load_pseudotime(ref).values,
+        _exact_scores(graph, vector),
+        rtol=0.0,
+        atol=1e-5,
+    )
 
 
 # Importing

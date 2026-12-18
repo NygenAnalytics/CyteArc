@@ -283,7 +283,8 @@ def _graph_of(
         store.zw, "RNA", cell_selection=selection
     )
     if neighbors is None:
-        _write_graph_payload(store, graph, _knn_adjacency(points))
+        # The byte counts of these tests are those of float64 weights.
+        _write_graph_payload(store, graph, _knn_adjacency(points), np.float64)
     else:
         _write_neighbor_graph(store, graph, points, neighbors)
     artifact_group(store.zw, coordinates)["data"][:] = points

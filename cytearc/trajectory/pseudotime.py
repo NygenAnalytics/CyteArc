@@ -359,7 +359,9 @@ def select_pseudotime_component(
 
 
 def random_walk_laplacian_transpose(graph: csr_matrix) -> csr_matrix:
-    degree = np.asarray(graph.sum(axis=1), dtype=float).ravel()
+    # Degrees summed in float32 round by enough to lift the null mode off zero, and
+    # with it the modes of weakly joined parts.
+    degree = np.asarray(graph.astype(np.float64).sum(axis=1)).ravel()
     if np.any(degree <= 0):
         raise ValueError("graph contains isolated cells")
     n_cells = graph.shape[0]

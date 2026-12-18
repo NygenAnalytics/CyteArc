@@ -90,11 +90,14 @@ def _cell_selection(store: Any, operation: str) -> ArtifactRef:
     )
 
 
-def _write_graph_payload(store: Any, graph: ArtifactRef, adjacency: np.ndarray) -> None:
+def _write_graph_payload(
+    store: Any, graph: ArtifactRef, adjacency: np.ndarray, dtype: Any = np.float32
+) -> None:
+    """Store a graph's edges and weights, in float32 as a DataStore keeps them."""
     rows, cols = np.nonzero(adjacency)
     group = artifact_group(store.zw, graph)
     group.create_array("edges", data=np.column_stack((rows, cols)).astype(np.uint64))
-    group.create_array("weights", data=adjacency[rows, cols])
+    group.create_array("weights", data=adjacency[rows, cols].astype(dtype))
     group.attrs.update({"n_cells": adjacency.shape[0], "n_neighbors": 2})
 
 
@@ -150,6 +153,7 @@ def _trajectory_store(
     adjacency: np.ndarray,
     *,
     assays: tuple[str, ...] = ("RNA",),
+    dtype: Any = np.float32,
 ) -> _Trajectory:
     """Store one native graph per assay over one shared cell selection.
 
@@ -158,7 +162,7 @@ def _trajectory_store(
     Each test receives its own copy of a store built once per graph.
     """
     values = np.asarray(adjacency, dtype=np.float64)
-    template = _trajectory_template(values.tobytes(), values.shape, assays)
+    template = _trajectory_template(values.tobytes(), values.shape, assays, dtype)
     return replace(template, store=_copy_store(template.store))
 
 
@@ -167,6 +171,7 @@ def _trajectory_template(
     adjacency_bytes: bytes,
     shape: tuple[int, ...],
     assays: tuple[str, ...],
+    dtype: Any,
 ) -> _Trajectory:
     adjacency = np.frombuffer(adjacency_bytes, dtype=np.float64).reshape(shape)
     n_cells = adjacency.shape[0]
@@ -184,7 +189,7 @@ def _trajectory_template(
             assay,
             cell_selection=selection,
         )
-        _write_graph_payload(store, graph, adjacency)
+        _write_graph_payload(store, graph, adjacency, dtype)
         graphs[assay] = graph
     return _Trajectory(
         store=store,
