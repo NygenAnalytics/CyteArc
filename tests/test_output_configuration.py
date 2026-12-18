@@ -160,6 +160,33 @@ def test_host_output_gives_records_to_the_sink_of_the_calling_library(
     assert capsys.readouterr().out.splitlines() == ["INFO: before", "WARNING: after"]
 
 
+@pytest.mark.parametrize("sink", ["stdout", "file", "standard logging"])
+def test_no_sink_of_cytearc_shows_the_output_of_a_host(
+    sink, host_lines, capsys, caplog, tmp_path
+):
+    log_file = tmp_path / "cytearc.log"
+    set_verbosity("INFO", str(log_file) if sink == "file" else None)
+    configure_output(stdlib=sink == "standard logging")
+    caplog.set_level("INFO", logger="cytearc")
+
+    logger.warning("before")
+    with host_output("host", progress=False):
+        logger.warning("in the block")
+    logger.warning("after")
+
+    shown = {
+        "stdout": capsys.readouterr().out.splitlines(),
+        "file": log_file.read_text().splitlines() if sink == "file" else [],
+        "standard logging": [
+            f"{record.levelname}: {record.message}" for record in caplog.records
+        ],
+    }
+    expected = {"stdout": [], "file": [], "standard logging": []}
+    expected[sink] = ["WARNING: before", "WARNING: after"]
+    assert shown == expected
+    assert host_lines == ["WARNING: in the block"]
+
+
 def test_host_output_restores_what_held_before_also_after_an_error(host_lines, capsys):
     configure_output(level="INFO", progress=True)
 
@@ -267,10 +294,13 @@ def test_host_output_requires_the_name_of_a_library(library):
 
 
 def test_host_output_requires_a_choice_on_progress_bars():
+    # A function of CyteArc checks its flags before its other arguments.
     with pytest.raises(TypeError, match="^progress must be a boolean$"):
-        with host_output("host", progress=None):
+        with host_output(None, progress=None):
             pass
-    # Libraries call it by this signature through CyteArc 1.x.
+
+
+def test_libraries_call_host_output_by_this_signature_through_cytearc_1():
     parameters = inspect.signature(host_output).parameters
     assert [(p.name, p.kind.name, p.default) for p in parameters.values()] == [
         ("library", "POSITIONAL_OR_KEYWORD", inspect.Parameter.empty),

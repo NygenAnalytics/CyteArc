@@ -8,14 +8,16 @@ from typing import Any
 import loguru._defaults
 from loguru import logger as _loguru_logger
 
-# The record extra that names the library whose output a record is. scarf marks
-# its records with the same key, so each library's sink shows only its own.
+# The record extra that names the library whose output a record is part of.
+# scarf marks its records with the same key, so each library's sink shows only
+# its own.
 _LIBRARY_EXTRA = "emitting_library"
-# The record extra of every record that CyteArc logs, whoever's output it is.
+# The record extra of every record that CyteArc logs, whichever library's
+# output it is part of.
 _LOGGED_EXTRA = "cytearc"
 
-# The library whose output CyteArc's is in this context, and whether it shows
-# progress bars there, or None where CyteArc's own setting decides.
+# The library whose output CyteArc's records are part of in this context, and
+# whether progress bars show, or None where CyteArc's own setting decides.
 _HOST: ContextVar[tuple[str, bool | None]] = ContextVar(
     "cytearc_output_host",
     default=("cytearc", None),
@@ -107,7 +109,7 @@ def _log_format() -> str:
 
 
 def _cytearc_output(record: Any) -> bool:
-    """Return whether ``record`` is CyteArc's output, which is all its sink shows."""
+    """Return whether ``record`` is part of CyteArc's own output, which its sink shows."""
     return bool(record["extra"].get(_LIBRARY_EXTRA) == "cytearc")
 
 
@@ -201,7 +203,7 @@ def progress_enabled() -> bool:
 
 @contextmanager
 def host_output(library: str, *, progress: bool) -> Iterator[None]:
-    """Make CyteArc's output that of the library that calls it, within a block.
+    """Make CyteArc's output part of the calling library's, within a block.
 
     Each record that CyteArc logs in the block, in this thread or asyncio task
     and in the threads that CyteArc starts for it, carries
@@ -220,9 +222,10 @@ def host_output(library: str, *, progress: bool) -> Iterator[None]:
     # Imported when called, so this module still loads alone from its file.
     from cytearc.utils.arguments import bool_argument
 
+    progress = bool_argument(progress, "progress")
     if not isinstance(library, str) or not library:
         raise TypeError("library must be a non-empty string")
-    token = _HOST.set((library, bool_argument(progress, "progress")))
+    token = _HOST.set((library, progress))
     try:
         yield
     finally:
