@@ -1,4 +1,3 @@
-import os
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -6,11 +5,32 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
+import loguru._defaults
 from loguru import logger as _loguru_logger
 
-_CYTEARC_RECORD = "cytearc"
+# The record extra that names the library whose output a record is part of.
+# scarf marks its records with the same key, so each library's sink shows only
+# its own.
+_LIBRARY_EXTRA = "emitting_library"
+# The record extra of every record that CyteArc logs, whichever library's
+# output it is part of.
+_LOGGED_EXTRA = "cytearc"
 
-logger = _loguru_logger.bind(**{_CYTEARC_RECORD: True})
+# The library whose output CyteArc's records are part of in this context, and
+# whether progress bars show, or None where CyteArc's own setting decides.
+_HOST: ContextVar[tuple[str, bool | None]] = ContextVar(
+    "cytearc_output_host",
+    default=("cytearc", None),
+)
+
+
+def _mark(record: Any) -> None:
+    """Mark a record that CyteArc logs, once loguru has stored the call's keywords."""
+    library, _ = _HOST.get()
+    record["extra"].update({_LOGGED_EXTRA: True, _LIBRARY_EXTRA: library})
+
+
+logger = _loguru_logger.patch(_mark)
 """Loguru's logger, marking each record that CyteArc logs through it."""
 
 
@@ -88,27 +108,9 @@ def _log_format() -> str:
     return "<level>{level}</level>: {message}"
 
 
-def _cytearc_record(record: Any) -> bool:
-    """Return whether CyteArc logged ``record``, the only records its sink shows."""
-    return record["extra"].get(_CYTEARC_RECORD) is True
-
-
-_LOGURU_FILTER = os.environ.get("LOGURU_FILTER")
-
-
-def _other_record(record: Any) -> bool:
-    """Return whether loguru's default handler shows ``record``.
-
-    That handler shows every record that CyteArc did not log, as filtered by
-    ``LOGURU_FILTER``, a module name whose records and whose submodules'
-    records it keeps.
-    """
-    if _cytearc_record(record):
-        return False
-    if not _LOGURU_FILTER:
-        return True
-    name = record["name"]
-    return name is not None and f"{name}.".startswith(f"{_LOGURU_FILTER}.")
+def _cytearc_output(record: Any) -> bool:
+    """Return whether ``record`` is part of CyteArc's own output, which its sink shows."""
+    return bool(record["extra"].get(_LIBRARY_EXTRA) == "cytearc")
 
 
 def _remove_cytearc_handler() -> None:
@@ -131,7 +133,7 @@ def _install_cytearc_handler() -> None:
             colorize=False,
             format="{message}",
             level=_config.level,
-            filter=_cytearc_record,
+            filter=_cytearc_output,
         )
         return
     if _config.filepath is None:
@@ -140,7 +142,7 @@ def _install_cytearc_handler() -> None:
             colorize=None,
             format=_log_format(),
             level=_config.level,
-            filter=_cytearc_record,
+            filter=_cytearc_output,
         )
         return
     _handler_id = logger.add(
@@ -148,26 +150,34 @@ def _install_cytearc_handler() -> None:
         colorize=False,
         format=_log_format(),
         level=_config.level,
-        filter=_cytearc_record,
+        filter=_cytearc_output,
     )
 
 
-def _leave_cytearc_records_out_of_loguru_default() -> None:
-    """Keep loguru's default handler for other code, without CyteArc's records.
+def _leave_library_records_out_of_loguru_default() -> None:
+    """Keep libraries' records out of loguru's default handler, which other code keeps.
 
     Loguru prints every record on stderr through its default handler 0 until
-    an application removes it. CyteArc shows its own records on stdout, so
-    that handler would print them a second time. When the handler is still
-    installed, it is replaced by one with the same sink and settings that
-    leaves out CyteArc's records; other code keeps its stderr output, level,
-    and format. An application that removed it manages its own handlers, and
-    they are not touched.
+    an application removes it. CyteArc shows its own records on stdout, and
+    scarf shows its records through its own sink, so that handler would print
+    them a second time. It gets a filter that leaves out every record marked
+    with an ``emitting_library`` extra, beside the filter that it has from
+    ``LOGURU_FILTER``, and keeps everything else. Loguru has no public way to
+    do this, so pyproject.toml limits loguru to the versions checked.
     """
-    try:
-        logger.remove(0)
-    except ValueError:
+    default = _loguru_logger._core.handlers.get(0)  # type: ignore[attr-defined]
+    # Loguru adds the handler under these conditions. Otherwise an application's
+    # own first sink has the number 0.
+    if (
+        default is None
+        or not loguru._defaults.LOGURU_AUTOINIT
+        or sys.__stderr__ is None
+    ):
         return
-    logger.add(sys.stderr, filter=_other_record)
+    keeps = default._filter
+    default._filter = lambda record: (
+        _LIBRARY_EXTRA not in record["extra"] and (keeps is None or keeps(record))
+    )
 
 
 def _resolve_level(level: str | None) -> str:
@@ -181,13 +191,47 @@ def _resolve_level(level: str | None) -> str:
         ) from error
 
 
-_leave_cytearc_records_out_of_loguru_default()
+_leave_library_records_out_of_loguru_default()
 _install_cytearc_handler()
 
 
 def progress_enabled() -> bool:
-    """Return whether CyteArc progress reporting is enabled."""
-    return _config.progress
+    """Return whether CyteArc shows progress bars in this context."""
+    _, progress = _HOST.get()
+    return _config.progress if progress is None else progress
+
+
+@contextmanager
+def host_output(library: str, *, progress: bool) -> Iterator[None]:
+    """Make CyteArc's output part of the calling library's, within a block.
+
+    Each record that CyteArc logs in the block, in this thread or asyncio task
+    and in the threads that CyteArc starts for it, carries
+    ``emitting_library=library`` in loguru's ``extra`` mapping in place of
+    ``emitting_library="cytearc"``. A loguru sink of ``library`` whose filter
+    keeps the records with its name then shows them, at its own level and in
+    its own file, and CyteArc's sink does not. Blocks nest, and the end of a
+    block restores what held before it, also after an error. Hold a block around
+    calls to CyteArc, not across a ``yield``: a generator that pauses inside it
+    leaves the block open for the code that reads the generator.
+
+    Args:
+        library: Name that marks the calling library's records, such as
+            ``"scarf"``.
+        progress: Whether CyteArc shows progress bars in the block, whatever
+            :func:`cytearc.configure_output` set.
+    """
+    # Imported when called, so this module still loads alone from its file.
+    from cytearc.utils.arguments import bool_argument
+
+    progress = bool_argument(progress, "progress")
+    if not isinstance(library, str) or not library:
+        raise TypeError("library must be a non-empty string")
+    token = _HOST.set((library, progress))
+    try:
+        yield
+    finally:
+        _HOST.reset(token)
 
 
 # The warnings that CyteArc logs or issues in the current context, while a
@@ -219,7 +263,7 @@ def collect_warnings() -> Iterator[list[str]]:
 
     def collecting(record: Any) -> bool:
         return (
-            _cytearc_record(record)
+            record["extra"].get(_LOGGED_EXTRA) is True
             and not record["extra"].get(UNCOLLECTED_EXTRA)
             and _WARNINGS.get() is collected
         )

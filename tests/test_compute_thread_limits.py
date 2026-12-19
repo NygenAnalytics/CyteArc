@@ -1,4 +1,7 @@
 import ast
+import os
+import subprocess
+import sys
 import threading
 import types
 from collections.abc import Callable
@@ -1060,3 +1063,81 @@ def test_each_family_limits_the_runtimes_it_limits(
         assert (blas_threads(), openmp_threads()) == ({3}, {3})
     expected = ({chosen.blas}, {chosen.blas} if chosen.openmp else outside)
     assert seen and all(counts == expected for counts in seen)
+
+
+# Forks twice in a process whose BLAS runs 3 threads: while another thread holds a limit
+# and the lock of all limits, and while the forking thread holds a limit of its own.
+_FORKS = """
+import os
+import signal
+import threading
+
+import scipy.linalg
+from threadpoolctl import threadpool_limits
+
+from cytearc.utils import compute
+from tests.thread_helpers import blas_threads
+
+held, forked = threading.Event(), threading.Event()
+
+
+def hold_a_limit_and_the_lock():
+    with compute.process_thread_limit(1, user_api="blas"), compute._thread_limit_lock:
+        held.set()
+        forked.wait()
+
+
+def end(child, *seen):
+    if child == 0:
+        print(*seen, flush=True)
+        os._exit(0)
+    print("child exits", os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), flush=True)
+
+
+threadpool_limits(3, user_api="blas")
+print("start", blas_threads(), flush=True)
+
+other = threading.Thread(target=hold_a_limit_and_the_lock)
+other.start()
+held.wait()
+child = os.fork()
+seen = []
+if child == 0:
+    signal.alarm(30)  # A lock that nothing releases would hang the child.
+    seen.append(blas_threads())
+    with compute.process_thread_limit(2, user_api="blas"):
+        seen.append(blas_threads())
+    seen.append(blas_threads())
+end(child, "beside another thread", *seen)
+forked.set()
+other.join()
+
+with compute.process_thread_limit(1, user_api="blas"):
+    child = os.fork()
+    if child == 0:
+        signal.alarm(30)
+    inside = blas_threads()
+end(child, "in its own limit", inside, blas_threads())
+print("parent", blas_threads(), flush=True)
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs a system that forks")
+def test_a_forked_child_keeps_only_the_limits_of_the_thread_that_forked():
+    result = subprocess.run(
+        [sys.executable, "-W", "ignore::DeprecationWarning", "-c", _FORKS],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    lines = result.stdout.splitlines()
+    if lines[:1] != ["start {3}"]:
+        pytest.skip("needs a BLAS that runs 3 threads")
+    assert lines[1:] == [
+        "beside another thread {3} {2} {3}",
+        "child exits 0",
+        "in its own limit {1} {3}",
+        "child exits 0",
+        "parent {3}",
+    ], result.stderr

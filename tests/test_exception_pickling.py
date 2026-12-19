@@ -119,7 +119,7 @@ SAMPLES: dict[type[BaseException], Callable[[], BaseException]] = {
         relative_residual=3.2e-7,
     ),
     SourceSinkLabelsError: lambda: SourceSinkLabelsError(
-        "Source/sink labels were not found in the retained connected component. "
+        "Source/sink labels were not found in the scored component. "
         "Missing sources: ['small_component']; missing sinks: []",
         missing_sources=["small_component"],
         missing_sinks=[],

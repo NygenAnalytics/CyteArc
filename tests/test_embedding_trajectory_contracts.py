@@ -10,7 +10,11 @@ from cytearc.datastore.namespaces import (
 )
 from cytearc.datastore.datastore import DataStore
 from cytearc.embeddings.sgtsne import run_sgtsne
-from cytearc.trajectory import build_cluster_tree
+from cytearc.trajectory import (
+    build_cluster_tree,
+    compute_fate_probabilities,
+    compute_pseudotime,
+)
 from cytearc.trajectory.feature_dynamics import validate_pseudotime_regressor
 from cytearc.trajectory.results import (
     FateMappingResult,
@@ -27,10 +31,15 @@ def test_embedding_and_trajectory_entry_point_signatures_are_stable() -> None:
     # joined the entry points, then trajectory.lineage_membership(curves, *,
     # band=0.5, distance_score=5.0, n_bins=10, invalidate_cache=False), its
     # loader, and trajectory.branch_cells(membership, lineages, *,
-    # window=0.2, invalidate_cache=False).
+    # window=0.2, invalidate_cache=False), and compute_pseudotime(graph, *, ...)
+    # with the keywords and defaults of trajectory.pseudotime, and
+    # compute_fate_probabilities(graph, *, pseudotime, sink_labels, sinks,
+    # beta=10.0, solver_tol=1e-6, max_iterations=1000).
     methods = {
         "branch_cells": TrajectoryAccessor.branch_cells,
         "build_cluster_tree": build_cluster_tree,
+        "compute_fate_probabilities": compute_fate_probabilities,
+        "compute_pseudotime": compute_pseudotime,
         "curves_in_layout": TrajectoryAccessor.curves_in_layout,
         "lineage_membership": TrajectoryAccessor.lineage_membership,
         "load_lineage_membership": TrajectoryAccessor.load_lineage_membership,
@@ -38,7 +47,7 @@ def test_embedding_and_trajectory_entry_point_signatures_are_stable() -> None:
         "validate_pseudotime_regressor": validate_pseudotime_regressor,
     }
     assert signature_digest(methods) == (
-        "f1efa103fdc64eaf6a00c023a0454238f69e4eef3a4f90bae1a79a81d3d1c0bd"
+        "c79d70817b4391fee6ef660b10ef02a6a9cb3f167bb1c2b3217c43115d392d7c"
     )
 
 

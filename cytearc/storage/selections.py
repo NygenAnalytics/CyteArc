@@ -1287,7 +1287,6 @@ def resolve_metadata_snapshot(
     parameters: dict[str, Any],
     inputs: dict[str, Any],
     source_columns: list[str],
-    invalidate_cache: bool = False,
 ) -> ArtifactRef:
     array = np.asarray(values)
     rows = np.asarray(row_ids)
@@ -1326,7 +1325,6 @@ def resolve_metadata_snapshot(
         parameters=snapshot_parameters,
         inputs=snapshot_inputs,
         execution_options={"source_columns": source_columns},
-        invalidate_cache=invalidate_cache,
         required_arrays=(ArrayRequirement("values", shape=stored_values.shape),),
         reuse_validator=reuse_validator,
     )

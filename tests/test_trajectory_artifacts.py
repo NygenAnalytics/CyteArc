@@ -48,12 +48,14 @@ from cytearc.trajectory.artifacts import (
     marker_payload_is_valid,
     pseudotime_payload_is_valid,
     validate_aggregation_parameters,
-    validate_fate_parameters,
     validate_marker_parameters,
-    validate_pseudotime_parameters,
     validate_resolved_ann_parameters,
 )
-from cytearc.trajectory.parameters import resolve_aggregation_ann_params
+from cytearc.trajectory.parameters import (
+    validate_fate_parameters,
+    resolve_aggregation_ann_params,
+    validate_pseudotime_parameters,
+)
 from tests.memory_helpers import held_within_charge, traced_charge, traced_reruns
 
 

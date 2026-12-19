@@ -1,20 +1,33 @@
 import math
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+import pandas as pd
 from scipy.sparse import csr_matrix, diags
-from scipy.sparse.csgraph import connected_components
-from scipy.sparse.linalg import LinearOperator, gmres, splu
+from scipy.sparse.linalg import LinearOperator, gmres
 
-from ..neighbors.graph import _sparse_index_bytes, csr_symmetry_error
+from ..neighbors.graph import _sparse_index_bytes, canonical_graph_copy
+from ..utils.arguments import label_array, require_labels_match_their_text
+from ..utils.compute import process_thread_limit
 from ..utils.logging import logger
 from ..utils.numba import njit
-from .errors import SourceSinkLabelsError
+from .errors import SourceSinkLabelsError, describe_component_sizes
+from .parameters import validate_fate_parameters
+from .pseudotime import pseudotime_components
 
 _GMRES_RESTART = 20
-# Coarse aggregates above this count are merged into fewer pseudotime bins so
-# the coarse factorization stays small.
-_MAX_COARSE_AGGREGATES = 8192
+# A walk of at most this many transient cells is solved by elimination.
+_MOST_ELIMINATED = 500
+# The most cells that grow into one piece, which is a cell of the next smaller walk.
+_PIECE_CELLS = 8
+# A link joins two cells into one piece when each of them takes it more often than this
+# share of its likeliest step.
+_STRONG_LINK = 0.25
+# A solve gives up once this many restarts of GMRES together do not halve its residual.
+_STALLED_RESTARTS = 5
+# What holds the scores, in the errors of a map that does not say it.
+_SCORES = "The scores that direct a fate map"
 
 
 @njit(cache=True, inline="always")
@@ -83,38 +96,21 @@ def _bias_and_normalize_rows(
     return isolated_transient_count
 
 
-def _validate_sink_groups(
-    labels: np.ndarray,
-    sinks: list[Any],
-) -> tuple[tuple[Any, ...], np.ndarray]:
-    if not isinstance(sinks, list):
-        raise TypeError("sinks must be a list")
-    if not sinks:
-        raise ValueError("At least one sink label must be provided")
-    if any(np.ndim(sink) != 0 for sink in sinks):
-        raise TypeError("Sink labels must be hashable scalar values")
-    try:
-        if len(set(sinks)) != len(sinks):
-            raise ValueError("Sink labels must be unique")
-    except TypeError as exc:
-        raise TypeError("Sink labels must be hashable scalar values") from exc
+def sink_groups(labels: pd.Series, sinks: Sequence[Any]) -> np.ndarray:
+    """Return the place of each cell's label among ``sinks``, or -1 for a cell of none.
 
-    sink_labels = tuple(sinks)
-    sink_groups = np.full(labels.shape[0], -1, dtype=np.int32)
-    missing: list[Any] = []
-    for group, sink in enumerate(sink_labels):
-        try:
-            matches = np.asarray(labels == sink)
-        except (TypeError, ValueError) as exc:
-            raise TypeError("Sink labels must be comparable scalar values") from exc
-        if matches.ndim != 1 or matches.dtype.kind != "b":
-            raise TypeError("Sink labels must be comparable scalar values")
+    Labels match as those of a pseudotime's sources and sinks do.
+
+    Raises:
+        SourceSinkLabelsError: If no cell holds one of the sinks.
+    """
+    groups = np.full(len(labels), -1, dtype=np.int32)
+    missing = []
+    for place, sink in enumerate(sinks):
+        matches = labels.isin([sink]).to_numpy(dtype=bool)
+        groups[matches] = place
         if not matches.any():
             missing.append(sink)
-            continue
-        if np.any(sink_groups[matches] >= 0):
-            raise ValueError("Sink groups must be disjoint")
-        sink_groups[matches] = group
     if missing:
         raise SourceSinkLabelsError(
             f"Sink labels were not found in the selected cells: {missing}",
@@ -122,7 +118,7 @@ def _validate_sink_groups(
             missing_sinks=missing,
             missing_from="labels",
         )
-    return sink_labels, sink_groups
+    return groups
 
 
 def _scaled_range(values: np.ndarray) -> tuple[float, float, float]:
@@ -161,11 +157,13 @@ def direction_scores(
     values: Any,
     missing: np.ndarray | None,
     component: np.ndarray,
+    *,
+    name: str = "direction",
 ) -> np.ndarray:
     """Return a direction score of a graph's cells as float64, NaN where it scores none.
 
-    A direction score orders the cells of a fate map's walk in place of a
-    pseudotime, higher meaning later. It scores the cells whose value is
+    A direction score orders the cells of a fate map's walk, higher meaning
+    later, as a pseudotime does. It scores the cells whose value is
     present and finite. Those cells must make up whole connected components
     of the graph, as a pseudotime's scored cells do: each component's cells
     all hold a score, or none of them does.
@@ -175,6 +173,7 @@ def direction_scores(
         missing: True for each cell whose value is missing, or None.
         component: Each cell's connected component of the graph, a
             non-negative integer.
+        name: The argument that holds the values, for the errors.
 
     Raises:
         TypeError: If the values are not real numbers.
@@ -185,20 +184,20 @@ def direction_scores(
     array = np.asarray(values)
     if array.dtype.kind not in "iuf":
         raise TypeError(
-            f"Direction scores must be real numbers, not values of dtype {array.dtype}"
+            f"{name} must hold real numbers, not values of dtype {array.dtype}"
         )
     n_cells = component.shape[0]
     if array.shape != (n_cells,):
         raise ValueError(
-            f"Direction scores must hold one value per cell of the graph, {n_cells} "
-            f"values, not an array of shape {array.shape}"
+            f"{name} must hold one value for each of the graph's {n_cells} cells, "
+            f"but its shape is {array.shape}"
         )
     scores = np.array(array, dtype=np.float64)
     unscored = ~np.isfinite(scores)
     if missing is not None:
         unscored |= np.asarray(missing, dtype=bool)
     if unscored.all():
-        raise ValueError("Direction scores hold no finite value")
+        raise ValueError(f"{name} holds no finite value")
     scores[unscored] = np.nan
     n_components = int(component.max()) + 1
     unscored_cells = np.bincount(component[unscored], minlength=n_components)
@@ -206,11 +205,10 @@ def direction_scores(
     split = (unscored_cells > 0) & (unscored_cells < sizes)
     if split.any():
         raise ValueError(
-            "Direction scores are missing or not finite for "
-            f"{int(unscored_cells[split].sum())} cells of graph components whose "
-            "other cells they score. A direction scores whole connected components "
-            "of the graph, as a pseudotime does: give every cell of a component a "
-            "finite score, or none of them"
+            f"{name} holds no finite value for {int(unscored_cells[split].sum())} "
+            f"of the {int(sizes[split].sum())} cells of graph components whose other "
+            "cells have one. Select only the cells that have one, or give every cell "
+            "of these components a finite value"
         )
     return scores
 
@@ -219,6 +217,8 @@ def fate_map_cells(
     scores: np.ndarray,
     component: np.ndarray,
     sink_cells: np.ndarray,
+    *,
+    name: str = _SCORES,
 ) -> np.ndarray:
     """Return the cells that a fate map covers: the scored cells of components with a sink.
 
@@ -233,6 +233,7 @@ def fate_map_cells(
         scores: Each cell's score, NaN where it has none.
         component: Each cell's connected component of the graph.
         sink_cells: True for each cell that holds a sink label.
+        name: What holds the scores, for the errors.
 
     Raises:
         ValueError: If no scored cell holds a sink label, or the scores of the
@@ -246,41 +247,77 @@ def fate_map_cells(
         raise ValueError("No scored cell holds a sink label")
     if _scaled_range(scores[covered])[2] <= np.finfo(np.float64).eps:
         raise ValueError(
-            "The scores that direct a fate map must hold at least two distinct "
-            "values in the graph components that hold a sink"
+            f"{name} must hold at least two distinct values in the graph "
+            "components that hold a sink"
         )
     return covered
+
+
+def choose_mapped_cells(
+    scores: np.ndarray,
+    component: np.ndarray,
+    component_sizes: Sequence[int],
+    groups: np.ndarray,
+    sinks: Sequence[Any],
+    *,
+    scored_cells: str,
+    name: str = _SCORES,
+) -> np.ndarray:
+    """Return the cells that :func:`fate_map_cells` covers, once each sink has a scored one.
+
+    ``groups`` holds each cell's place among ``sinks``. ``scored_cells`` and
+    ``name`` say in the errors which cells have a score and what holds it.
+
+    Raises:
+        SourceSinkLabelsError: If no scored cell holds one of the sinks.
+        ValueError: If the scores of the covered cells are all equal.
+    """
+    scored_groups = set(np.unique(groups[~np.isnan(scores)]).tolist())
+    unscored = [sink for place, sink in enumerate(sinks) if place not in scored_groups]
+    if unscored:
+        raise SourceSinkLabelsError(
+            f"Sink labels were not found in {scored_cells}: {unscored}. The graph's "
+            "connected components have sizes "
+            f"{describe_component_sizes(component_sizes)}",
+            missing_sources=(),
+            missing_sinks=unscored,
+            missing_from="scored component",
+            component_sizes=component_sizes,
+        )
+    return fate_map_cells(scores, component, groups >= 0, name=name)
+
+
+def cells_by_score(scores: np.ndarray, mapped: np.ndarray) -> np.ndarray:
+    """Return the ``mapped`` cells by rising score, the order that a fate map solves in.
+
+    The sweeps of a solve run through the cells in their order. In this one, neighbors
+    of similar pseudotime lie close together in memory, which saves about a quarter of
+    the time that an arbitrary order takes.
+    """
+    cells = np.flatnonzero(mapped)
+    return np.asarray(cells[np.argsort(scores[cells], kind="stable")])
+
+
+def graph_of_components(graph: csr_matrix, cells: np.ndarray) -> csr_matrix:
+    """Return the graph of ``cells``, which make up whole components, in their order.
+
+    No edge leaves a component, so renumbering the columns of the cells' rows
+    takes no other copy of the weights.
+    """
+    rows = graph[cells]
+    places = np.zeros(graph.shape[0], dtype=rows.indices.dtype)
+    places[cells] = np.arange(cells.size, dtype=places.dtype)
+    shape = (cells.size, cells.size)
+    return csr_matrix((rows.data, places[rows.indices], rows.indptr), shape=shape)
 
 
 def mapped_cells_graph(graph: csr_matrix, mapped: np.ndarray) -> csr_matrix:
     """Return the graph of the ``mapped`` cells, the graph itself when it maps them all.
 
-    Taking the graph of some cells holds what :func:`fate_mapping_bytes`
-    counts for that step.
+    Taking the graph of some cells holds at most two copies of it and, for int32
+    indices, 24 bytes a cell.
     """
     return (graph if mapped.all() else graph[mapped][:, mapped]).tocsr()
-
-
-def _validate_graph(
-    graph: csr_matrix,
-    n_cells: int,
-) -> None:
-    if not isinstance(graph, csr_matrix):
-        raise TypeError("graph must be a scipy.sparse.csr_matrix")
-    try:
-        graph.check_format(full_check=True)
-    except ValueError as exc:
-        raise ValueError("graph has invalid CSR structure") from exc
-    if graph.shape != (n_cells, n_cells):
-        raise ValueError(
-            f"Graph shape {graph.shape} does not match {n_cells} selected cells"
-        )
-    if graph.data.dtype.kind not in "buif":
-        raise TypeError("Graph weights must be real numeric values")
-    if not np.isfinite(graph.data).all():
-        raise ValueError("Graph weights must be finite")
-    if np.any(graph.data < 0):
-        raise ValueError("Graph weights must be non-negative")
 
 
 def _make_transition(
@@ -317,527 +354,662 @@ def _make_transition(
     return transition
 
 
-def _dirichlet_operator(
-    transition: csr_matrix,
-    absorbing: np.ndarray,
-) -> LinearOperator:
-    n_cells = transition.shape[0]
-
-    def matvec(values: np.ndarray) -> np.ndarray:
-        result = np.asarray(values, dtype=np.float64) - transition.dot(values)
-        result[absorbing] = values[absorbing]
-        return np.asarray(result)
-
-    return LinearOperator(
-        shape=(n_cells, n_cells),
-        matvec=matvec,
-        dtype=np.dtype(np.float64),
-    )
-
-
 @njit(cache=True)
-def _ordered_sweep(
+def _step_differences(
     data: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
-    order: np.ndarray,
-    rank: np.ndarray,
-    residual: np.ndarray,
-    out: np.ndarray,
-    descending: bool,
-) -> None:
-    """Apply one Gauss-Seidel sweep of the Dirichlet operator.
+    absorbing: np.ndarray,
+    values: np.ndarray,
+) -> np.ndarray:
+    """Return how far each transient cell's value lies above the mean after one step.
 
-    Transient cells are visited in ``order``, or in reverse, and use values
-    already updated earlier in the sweep. Absorbing cells have rank -1 and
-    keep their residual.
+    The mean is taken over differences between cells. A group of cells that the
+    walk rarely leaves holds nearly one value, whose small differences one minus
+    the sum of a row would lose to rounding. Absorbing cells get 0.
     """
-    for row in range(rank.shape[0]):
-        if rank[row] < 0:
-            out[row] = residual[row]
-    count = order.shape[0]
-    for step in range(count):
-        row = order[step] if descending else order[count - 1 - step]
-        own = rank[row]
-        value = residual[row]
-        for offset in range(indptr[row], indptr[row + 1]):
-            other = rank[indices[offset]]
-            if other < 0 or (other < own if descending else other > own):
-                value += data[offset] * out[indices[offset]]
-        out[row] = value
+    differences = np.zeros(absorbing.shape[0])
+    for row in range(absorbing.shape[0]):
+        if not absorbing[row]:
+            total = 0.0
+            for offset in range(indptr[row], indptr[row + 1]):
+                total += data[offset] * (values[row] - values[indices[offset]])
+            differences[row] = total
+    return differences
+
+
+@njit(cache=True, inline="always")
+def _exact_sum(first: float, second: float) -> tuple[float, float]:
+    """Return the sum of two floats and what it rounds away."""
+    total = first + second
+    added = total - first
+    return total, (first - (total - added)) + (second - added)
+
+
+@njit(cache=True, inline="always")
+def _exact_product(first: float, second: float) -> tuple[float, float]:
+    """Return the product of two floats and what it rounds away.
+
+    Each float is split into halves of 26 bits, whose products are exact.
+    """
+    product = first * second
+    shifted = 134217729.0 * first
+    high = shifted - (shifted - first)
+    low = first - high
+    shifted = 134217729.0 * second
+    other_high = shifted - (shifted - second)
+    other_low = second - other_high
+    rounded = ((high * other_high - product) + high * other_low) + low * other_high
+    return product, rounded + low * other_low
 
 
 @njit(cache=True)
-def _pseudotime_bin_aggregates(
-    indptr: np.ndarray,
+def _exact_step_differences(
+    data: np.ndarray,
     indices: np.ndarray,
-    rank: np.ndarray,
-    n_bins: int,
-) -> tuple[np.ndarray, int]:
-    """Label transient cells by pseudotime bin and connected piece within it."""
-    n_cells = rank.shape[0]
-    n_transient = 0
-    for row in range(n_cells):
-        if rank[row] >= 0:
-            n_transient += 1
-    parent = np.arange(n_cells)
-    for row in range(n_cells):
-        if rank[row] < 0:
-            continue
-        row_bin = (rank[row] * n_bins) // n_transient
-        for offset in range(indptr[row], indptr[row + 1]):
-            col = indices[offset]
-            if rank[col] < 0 or (rank[col] * n_bins) // n_transient != row_bin:
-                continue
-            first = row
-            while parent[first] != first:
-                parent[first] = parent[parent[first]]
-                first = parent[first]
-            second = col
-            while parent[second] != second:
-                parent[second] = parent[parent[second]]
-                second = parent[second]
-            if first < second:
-                parent[second] = first
-            elif second < first:
-                parent[first] = second
-    labels = np.full(n_cells, -1, dtype=np.int64)
-    count = 0
-    for row in range(n_cells):
-        if rank[row] < 0:
-            continue
-        root = row
-        while parent[root] != root:
-            root = parent[root]
-        if labels[root] < 0:
-            labels[root] = count
-            count += 1
-        labels[row] = labels[root]
-    return labels, count
-
-
-def _fate_preconditioner(
-    transition: csr_matrix,
-    pseudotime: np.ndarray,
+    indptr: np.ndarray,
     absorbing: np.ndarray,
-    operator: LinearOperator,
-) -> LinearOperator:
-    """Build a two-level preconditioner for the fate Dirichlet system.
+    values: np.ndarray,
+    remainders: np.ndarray,
+) -> np.ndarray:
+    """Return what :func:`_step_differences` does, in twice the precision of a float.
 
-    Symmetric Gauss-Seidel sweeps in pseudotime order resolve local coupling.
-    A coarse correction over pseudotime bins, split into connected pieces,
-    resolves the slow variation along long trajectories that restarted GMRES
-    otherwise needs many iterations for. Besides four integer arrays per
-    cell and two work vectors per application, it holds the sparse factor of
-    a coarse system with at most ``_MAX_COARSE_AGGREGATES`` rows, unless the
-    transient cells alone form more connected pieces.
+    Each value has a remainder, what it lost to rounding. On a walk of 1e12 steps,
+    an error of 1e-6 in the values shows as one of 1e-18 in these differences, which
+    is less than the rounding of a single term.
     """
-    n_cells = transition.shape[0]
-    transient = np.flatnonzero(~absorbing)
-    order = transient[np.argsort(-pseudotime[transient], kind="stable")]
-    rank = np.full(n_cells, -1, dtype=np.int64)
-    rank[order] = np.arange(order.size, dtype=np.int64)
-    n_bins = max(1, int(round(math.sqrt(order.size))))
-    while True:
-        labels, n_aggregates = _pseudotime_bin_aggregates(
-            transition.indptr,
-            transition.indices,
-            rank,
-            n_bins,
-        )
-        if n_aggregates <= _MAX_COARSE_AGGREGATES or n_bins == 1:
-            break
-        n_bins = max(1, n_bins // 2)
-    aggregates = labels[transient]
-    del labels
-    restriction = csr_matrix(
-        (np.ones(transient.size), (transient, aggregates)),
-        shape=(n_cells, n_aggregates),
-    )
-    coarse_matrix = (
-        diags(np.bincount(aggregates, minlength=n_aggregates).astype(np.float64))
-        - restriction.T @ (transition @ restriction)
-    ).tocsc()
-    del restriction
-    try:
-        coarse_factor: Any = splu(coarse_matrix)
-    except RuntimeError:
-        # A numerically singular coarse system only weakens the
-        # preconditioner, so the smoothing sweeps are used alone.
-        coarse_factor = None
-    del coarse_matrix
+    differences = np.zeros(absorbing.shape[0])
+    for row in range(absorbing.shape[0]):
+        if not absorbing[row]:
+            total = lost = 0.0
+            for offset in range(indptr[row], indptr[row + 1]):
+                col = indices[offset]
+                difference, rest = _exact_sum(values[row], -values[col])
+                rest += remainders[row] - remainders[col]
+                term, rounded = _exact_product(data[offset], difference)
+                total, carried = _exact_sum(total, term)
+                lost += carried + rounded + data[offset] * rest
+            differences[row] = total + lost
+    return differences
 
-    def apply(residual: np.ndarray) -> np.ndarray:
-        residual = np.asarray(residual, dtype=np.float64).ravel()
-        correction = np.empty(n_cells, dtype=np.float64)
-        _ordered_sweep(
+
+@njit(cache=True)
+def _add_correction(
+    transient: np.ndarray,
+    values: np.ndarray,
+    remainders: np.ndarray,
+    correction: np.ndarray,
+) -> None:
+    """Add a correction to the values of the transient cells and to their remainders.
+
+    The remainders go back into the values as far as these hold them. Corrections
+    that are far too large and then taken back would otherwise leave large values
+    and remainders that cancel, with the differences between cells lost to rounding.
+    """
+    for cell in range(transient.shape[0]):
+        if transient[cell]:
+            total, lost = _exact_sum(values[cell], correction[cell])
+            values[cell], remainders[cell] = _exact_sum(total, remainders[cell] + lost)
+
+
+@njit(cache=True)
+def _sweep(
+    data: np.ndarray,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    absorbing: np.ndarray,
+    residual: np.ndarray,
+    values: np.ndarray,
+) -> None:
+    """Give one transient cell after the other the value that its equation asks for.
+
+    This is a Gauss-Seidel sweep: a cell takes its ``residual`` and the mean of the
+    newest values that its steps lead to.
+    """
+    for row in range(absorbing.shape[0]):
+        if not absorbing[row]:
+            value = residual[row]
+            for offset in range(indptr[row], indptr[row + 1]):
+                value += data[offset] * values[indices[offset]]
+            values[row] = value
+
+
+@njit(cache=True)
+def _eliminate(chances: np.ndarray) -> None:
+    """Take the cells out of a small walk one after the other, in place.
+
+    ``chances`` holds a row per transient cell, and a column for each of them and for
+    the end of the walk. What led to a cell that is taken out leads on to where the walk
+    goes from there. The chance to leave a cell is the sum of the chances that lead away
+    from it, not one minus the chance to stay. Nothing is subtracted, so the walk may
+    take any number of steps. A cell that it cannot leave gets its residual alone.
+    """
+    for cell in range(chances.shape[0]):
+        leaving = chances[cell, cell + 1 :].sum()
+        chances[cell, cell] = 1.0 / leaving if leaving > 0.0 else 1.0
+        chances[cell, cell + 1 :] *= chances[cell, cell]
+        for row in range(cell + 1, chances.shape[0]):
+            chances[row, cell + 1 :] += chances[row, cell] * chances[cell, cell + 1 :]
+
+
+@njit(cache=True)
+def _substitute(chances: np.ndarray, values: np.ndarray) -> None:
+    """Turn the residuals of a walk into its values, in place, after :func:`_eliminate`."""
+    n_cells = values.shape[0]
+    for cell in range(n_cells):
+        values[cell] += chances[cell, :cell] @ values[:cell]
+        values[cell] *= chances[cell, cell]
+    for cell in range(n_cells - 1, -1, -1):
+        values[cell] += chances[cell, cell + 1 : n_cells] @ values[cell + 1 :]
+
+
+@njit(cache=True, inline="always")
+def _chance(
+    data: np.ndarray,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    row: int,
+    col: int,
+) -> float:
+    """Return the chance of a step from one cell to another, 0 where no link leads there."""
+    first, end = indptr[row], indptr[row + 1]
+    offset = first + np.searchsorted(indices[first:end], col)
+    return data[offset] if offset < end and indices[offset] == col else 0.0
+
+
+@njit(cache=True)
+def _grow_pieces(
+    data: np.ndarray,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    absorbing: np.ndarray,
+    most_cells: int,
+    strong: float,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Return each cell's piece and its visits there, and the number of pieces.
+
+    A piece grows from the last free cell, up to ``most_cells``, over links that both
+    cells take more often than ``strong`` of their likeliest step. A group of cells
+    that hangs on the others by weak links thus keeps pieces of its own. A cell that
+    stays alone joins the cell that its likeliest step leads to, so that each piece has
+    two cells or more. Absorbing cells stay outside, in piece -1, as do the lone cells
+    whose likeliest step ends the walk.
+
+    The visits tell how often a walk that stays in the piece for long comes to each of
+    its cells. It takes a link about as often in either direction, so where a step to a
+    neighbor is twice as likely as the step back, it visits the neighbor twice as often.
+    """
+    n_cells = absorbing.shape[0]
+    # An absorbing cell takes no link often enough for a piece.
+    likeliest = np.where(absorbing, np.inf, 0.0)
+    nearest = np.full(n_cells, -1, dtype=np.int64)
+    for row in range(n_cells):
+        for offset in range(indptr[row], indptr[row + 1]):
+            if data[offset] > likeliest[row]:
+                col = indices[offset]
+                likeliest[row] = data[offset]
+                nearest[row] = -1 if absorbing[col] else col
+    pieces = np.full(n_cells, -1, dtype=np.int64)
+    visits = np.zeros(n_cells)
+    queue = np.empty(most_cells, dtype=np.int64)
+    count = 0
+    for start in range(n_cells - 1, -1, -1):
+        if pieces[start] >= 0:
+            continue
+        pieces[start], visits[start] = count, 1.0
+        queue[0] = start
+        head, tail = 0, 1
+        while head < tail and tail < most_cells:
+            row = queue[head]
+            head += 1
+            for offset in range(indptr[row + 1] - 1, indptr[row] - 1, -1):
+                col = indices[offset]
+                if (
+                    tail < most_cells
+                    and pieces[col] < 0
+                    and data[offset] > strong * likeliest[row]
+                ):
+                    back = _chance(data, indices, indptr, col, row)
+                    if back > strong * likeliest[col]:
+                        pieces[col] = count
+                        visits[col] = visits[row] * data[offset] / back
+                        queue[tail] = col
+                        tail += 1
+        if tail > 1:
+            count += 1
+        else:
+            pieces[start], visits[start] = -1, 0.0
+    for row in range(n_cells - 1, -1, -1):
+        near = nearest[row]
+        if pieces[row] < 0 and near >= 0:
+            if pieces[near] < 0:
+                pieces[near], visits[near] = count, 1.0
+                count += 1
+            pieces[row] = pieces[near]
+            there = _chance(data, indices, indptr, near, row)
+            visits[row] = visits[near] * there / likeliest[row]
+    return pieces, visits, count
+
+
+class _AbsorbedWalk:
+    """The equations of a walk that absorbing cells end, and their solver.
+
+    The equation of a transient cell states how far its value lies above the mean
+    value after one step of the walk: by 0 for the chance to end at one of the
+    absorbing cells, and by 1 for the expected number of steps. GMRES solves the
+    equations with a preconditioner of several levels. What varies slowly, along a
+    trajectory or between groups that few links join, has nearly one value within a
+    small piece of cells. The flows between the pieces make up a smaller walk, which is
+    solved in the same way, piece by piece, until few cells are left, which are taken
+    out of the walk one by one. A sweep over the cells then settles neighbors.
+    """
+
+    def __init__(self, transition: csr_matrix, absorbing: np.ndarray) -> None:
+        self._steps = (
             transition.data,
             transition.indices,
             transition.indptr,
-            order,
-            rank,
-            residual,
-            correction,
-            True,
+            absorbing,
         )
-        if coarse_factor is not None:
-            remainder = residual - operator.matvec(correction)
-            coarse = coarse_factor.solve(
-                np.bincount(
-                    aggregates,
-                    weights=remainder[transient],
-                    minlength=n_aggregates,
-                )
+        self._transient = ~absorbing
+        self._between: _AbsorbedWalk | None = None
+        if np.count_nonzero(self._transient) <= _MOST_ELIMINATED:
+            steps = transition[self._transient]
+            self._chances = np.column_stack(
+                [steps[:, self._transient].toarray(), steps @ absorbing]
             )
-            if np.isfinite(coarse).all():
-                correction[transient] += coarse[aggregates]
-        remainder = residual - operator.matvec(correction)
-        smoothed = np.empty(n_cells, dtype=np.float64)
-        _ordered_sweep(
-            transition.data,
-            transition.indices,
-            transition.indptr,
-            order,
-            rank,
-            remainder,
-            smoothed,
-            False,
+            _eliminate(self._chances)
+            return
+        grown, visits, count = _grow_pieces(*self._steps, _PIECE_CELLS, _STRONG_LINK)
+        # The pieces take the order of their last cells. The cells outside of them make
+        # up the last cell of the next walk, which is its absorbing one.
+        self._piece: np.ndarray = count - 1 - grown
+        cells, shape = np.arange(absorbing.size), (count + 1, absorbing.size)
+        self._gathered = csr_matrix((visits, (self._piece, cells)), shape)
+        pieces = csr_matrix((np.ones(cells.size), (cells, self._piece)), shape[::-1])
+        flows = self._gathered @ (transition @ pieces)
+        flows = csr_matrix(flows - diags(flows.diagonal()))
+        flows.sort_indices()
+        leaving = np.ravel(flows.sum(axis=1))
+        # A piece that the walk cannot leave gets its residual alone.
+        leaving[leaving == 0.0] = 1.0
+        for matrix in (flows, self._gathered):
+            matrix.data /= np.repeat(leaving, np.diff(matrix.indptr))
+        self._between = _AbsorbedWalk(flows, np.arange(count + 1) == count)
+
+    def _apply(self, values: np.ndarray) -> np.ndarray:
+        """Return the left-hand sides of the equations, 0 for absorbing cells."""
+        return np.asarray(_step_differences(*self._steps, values))
+
+    def _precondition(self, residual: np.ndarray) -> np.ndarray:
+        """Return about the values whose equations have this ``residual``.
+
+        Absorbing cells have neither a residual nor a value here. The walk between the
+        pieces takes two rounds of its own preconditioner. With one, the errors of all
+        levels add up, and GMRES takes about twice as many iterations.
+        """
+        if self._between is None:
+            values = np.zeros_like(residual)
+            found = residual[self._transient]
+            _substitute(self._chances, found)
+            values[self._transient] = found
+            return values
+        between, totals = self._between, self._gathered @ residual
+        values = between._precondition(totals)
+        values += between._precondition(totals - between._apply(values))
+        values = np.asarray(values[self._piece])
+        _sweep(*self._steps, residual, values)
+        return values
+
+    def solve(
+        self,
+        values: np.ndarray,
+        above: float,
+        limit: np.ndarray | float,
+        max_iterations: int,
+    ) -> tuple[np.ndarray, float, int]:
+        """Solve for the values that lie ``above`` the mean after one step.
+
+        ``values`` holds those of the absorbing cells, which stay, and takes the
+        others. Each restart of GMRES solves for what the last one left, until no
+        equation is off by more than its ``limit``. The sum of the corrections keeps
+        what it rounds away, and what is left is computed in twice the precision of a
+        float, so that an equation still tells its error where the walk takes very
+        many steps.
+
+        Returns:
+            The values, the largest residual over its limit, at most 1 for a
+            solve that succeeded, and the iterations that it took.
+        """
+        shape = (values.size, values.size)
+        # Kept on the walk, these would form a reference cycle with it, which holds
+        # its arrays until Python's cyclic collector runs.
+        operator = LinearOperator(shape, matvec=self._apply, dtype=np.float64)
+        preconditioner = LinearOperator(
+            shape, matvec=self._precondition, dtype=np.float64
         )
-        correction += smoothed
-        return correction
+        remainders = np.zeros_like(values)
+        iterations = 0
+        excesses: list[float] = []
 
-    return LinearOperator(
-        shape=(n_cells, n_cells),
-        matvec=apply,
-        dtype=np.dtype(np.float64),
-    )
+        def count(_residual: float) -> None:
+            nonlocal iterations
+            iterations += 1
+
+        while True:
+            differences = _exact_step_differences(*self._steps, values, remainders)
+            residual = np.where(self._transient, above - differences, 0.0)
+            excess = float(np.max(np.abs(residual) / limit))
+            if excess <= 1.0 or iterations >= max_iterations:
+                return values, excess, iterations
+            # What the first restart leaves is the first to compare with, as it can
+            # raise the residual of a long walk. Restarts count also when GMRES makes
+            # no iteration, as for a residual whose norm underflows.
+            excesses.append(excess)
+            if len(excesses) > 1 + _STALLED_RESTARTS and not (
+                excess < excesses[-1 - _STALLED_RESTARTS] / 2
+            ):
+                return values, excess, iterations
+            correction, _ = gmres(
+                operator,
+                residual,
+                rtol=0.0,
+                atol=float(np.min(limit)),
+                restart=_GMRES_RESTART,
+                maxiter=min(_GMRES_RESTART, max_iterations - iterations),
+                M=preconditioner,
+                callback=count,
+                # This mode makes maxiter count inner iterations, not restart cycles.
+                callback_type="legacy",
+            )
+            _add_correction(self._transient, values, remainders, correction)
 
 
-def fate_solver_bytes(n_cells: int, n_edges: int, n_sinks: int) -> int:
-    """Estimate the working memory of :func:`compute_fate_probabilities`.
+def fate_solver_bytes(n_cells: int, n_entries: int, n_sinks: int) -> int:
+    """Return the most bytes that :func:`solve_fates` holds beside its graph.
 
-    Counts the biased transition matrix and its product with the coarse
-    restriction, and per cell the GMRES Krylov basis, the solver's float64
-    work vectors, the preconditioner's four int64 arrays, and the float32
-    probability output. The coarse factor is bounded separately by
-    ``_MAX_COARSE_AGGREGATES``.
+    The call holds the walk's weights as float64, the probabilities, the basis of
+    GMRES, 17 more vectors of 8 bytes a cell and the walks between pieces. The pieces
+    of a walk take 26 bytes a cell. Each walk has at most half the cells of the one
+    before, so all pieces take at most 52 bytes a cell of the graph.
+
+    The entries of all walks between pieces are counted as twice those of the graph.
+    They were up to 1.3 times as many on graphs of 1 to 3 million cells with noise in 30
+    dimensions or with random links, and a tenth to a fifth of them on the graphs of
+    real cells that we tried. Building the walks holds less than solving them: the
+    chances to step into each piece, the flows between the pieces and 92 bytes a cell,
+    but no vectors.
+
+    The last walk is held as the chance of a step from each cell to each, twice while
+    it is gathered.
     """
-    sparse = 2 * int(n_edges) * (8 + 4)
-    krylov = (_GMRES_RESTART + 2) * 8
-    work = 8 * 8
-    preconditioner = 4 * 8
-    output = int(n_sinks) * 4
-    return sparse + int(n_cells) * (krylov + work + preconditioner + output)
+    n_cells, n_entries = int(n_cells), int(n_entries)
+    entry_bytes = 8 + 2 * (8 + _sparse_index_bytes(n_cells, n_entries))
+    cell_bytes = 4 * int(n_sinks) + 8 * (_GMRES_RESTART + 1 + 17) + 52
+    last = 16 * min(n_cells, _MOST_ELIMINATED) ** 2
+    return entry_bytes * n_entries + cell_bytes * n_cells + last
 
 
 def fate_mapping_bytes(
     n_cells: int, graph_bytes: int, n_entries: int, n_sinks: int
 ) -> int:
-    """Return the most bytes that mapping fates holds, in the larger of its two steps.
+    """Return the most bytes that mapping fates holds.
 
     The call holds a graph of at most ``graph_bytes`` throughout, beside 64
     bytes a cell: the cells' scores, components, sink labels' codes and
-    groups, whether each is mapped, and the mapped cells' scores and codes.
-    Taking the mapped cells' graph holds the graph, its mapped rows and their
-    mapped columns, at most two copies beside it, and for each cell SciPy's
-    int64 position of a mapped cell and four values of the graph's index
-    type: the mapped cells in that type, their order, the column offsets and
-    the row pointers, 24 bytes a cell for int32 indices. The graph then goes,
-    and the solve holds the mapped cells' graph, at most the graph, beside
-    what :func:`fate_solver_bytes` states. The two steps never hold their
-    work together.
+    groups, whether each is mapped, and the mapped cells' order, scores,
+    components and groups. The solve holds the mapped cells' graph, at most the
+    graph, beside what :func:`fate_solver_bytes` states. That is more than taking the
+    mapped cells' graph holds before it: the graph, at most a copy of it, the
+    renumbered columns and 24 bytes a cell.
     """
-    n_cells = int(n_cells)
-    graph_bytes = int(graph_bytes)
-    index_bytes = _sparse_index_bytes(n_cells, int(n_entries))
-    taking = 2 * graph_bytes + (8 + 4 * index_bytes) * n_cells
     solving = fate_solver_bytes(n_cells, n_entries, n_sinks)
-    return graph_bytes + 64 * n_cells + max(taking, solving)
+    return int(graph_bytes) + 64 * int(n_cells) + solving
 
 
-def _residual_limit(solver_tol: float, n_sinks: int) -> float:
-    """Return the Bellman residual limit that validated probabilities meet."""
-    validation_scale = 10.0 * solver_tol * max(1, n_sinks - 1)
-    float32_tolerance = 5.0 * float(np.finfo(np.float32).eps)
-    return max(float32_tolerance, min(1e-3, validation_scale))
-
-
-def _bellman_residual(
-    transition: csr_matrix,
-    probabilities: np.ndarray,
-    sink_groups: np.ndarray,
-    group: int,
-) -> float:
-    boundary = np.asarray(sink_groups == group, dtype=np.float64)
-    residual = probabilities[:, group] - transition.dot(probabilities[:, group])
-    absorbing = sink_groups >= 0
-    residual[absorbing] = probabilities[absorbing, group] - boundary[absorbing]
-    minimum = float(residual.min(initial=0.0))
-    maximum = float(residual.max(initial=0.0))
-    return max(-minimum, maximum)
-
-
-def _solve_fates(
-    transition: csr_matrix,
-    sink_groups: np.ndarray,
+def solve_fates(
+    graph: csr_matrix,
+    scores: np.ndarray,
     component: np.ndarray,
-    n_sinks: int,
+    groups: np.ndarray,
+    sinks: Sequence[Any],
+    *,
+    beta: float,
     solver_tol: float,
     max_iterations: int,
-    pseudotime: np.ndarray,
 ) -> np.ndarray:
-    n_cells = transition.shape[0]
-    probabilities = np.zeros((n_cells, n_sinks), dtype=np.float32)
-    last_probability = np.ones(n_cells, dtype=np.float64)
-    absorbing = sink_groups >= 0
-    residual_limit = _residual_limit(solver_tol, n_sinks)
-    # The last column is one minus the others, so its residual can add up the
-    # residuals of every solved column. Each solve therefore stops at the
-    # smaller of solver_tol and half of its share of the limit, measured as
-    # the largest residual over all cells, so sink size cannot loosen it.
-    target = min(solver_tol, 0.5 * residual_limit / max(1, n_sinks - 1))
+    """Return the probability that a directed walk from each cell ends at each sink.
 
-    operator = _dirichlet_operator(transition, absorbing)
-    preconditioner = _fate_preconditioner(transition, pseudotime, absorbing, operator)
-    for group in range(n_sinks - 1):
-        boundary = np.asarray(sink_groups == group, dtype=np.float64)
-        solution = boundary
-        iterations = 0
+    The cells are those that a fate map covers, as :func:`cells_by_score` orders
+    them: each lies in a connected component that holds a sink cell. ``graph`` is
+    their graph, whose arrays the walk overwrites. ``scores`` holds what directs the
+    walk, ``component`` numbers the cells' components, and ``groups`` holds each
+    cell's place among ``sinks``, or -1. Another order of the cells gives the same
+    probabilities more slowly.
 
-        def count_iteration(_residual: float) -> None:
-            nonlocal iterations
-            iterations += 1
+    Every column but the last is solved, and the last one is what they leave of 1.
+    A solve first finds the expected number of steps ``T`` from each cell to a
+    sink, to within a factor of 3. A step lowers ``T`` by 1 in the mean, so it
+    lowers ``log(1 + T)``, which is concave, by at least ``1 / (1 + T)``. A column
+    whose equations are off by at most ``e / (1 + T)`` is therefore off by at most
+    ``e log(1 + T)``, and is solved until that is within ``solver_tol``.
 
-        while True:
-            completed = iterations
-            # Run one restart cycle at a time. GMRES reports success only when
-            # the two-norm residual, which bounds the maximum residual, meets
-            # the target. Otherwise the true maximum residual decides.
-            solution, info = gmres(
-                operator,
-                boundary,
-                x0=solution,
-                rtol=0.0,
-                atol=target,
-                restart=_GMRES_RESTART,
-                maxiter=min(_GMRES_RESTART, max_iterations - iterations),
-                M=preconditioner,
-                callback=count_iteration,
-                # This mode makes maxiter count inner iterations, not restart cycles.
-                callback_type="legacy",
+    Returns:
+        The probabilities as float32, one column per sink, whose rows sum to 1.
+
+    Raises:
+        RuntimeError: If a solve cannot bring the probabilities within
+            ``solver_tol``.
+    """
+    n_cells, n_solved = graph.shape[0], len(sinks) - 1
+    if n_solved == 0:
+        return np.ones((n_cells, 1), dtype=np.float32)
+    absorbing = groups >= 0
+    if absorbing.all():
+        return np.asarray(np.eye(n_solved + 1, dtype=np.float32)[groups])
+    pseudotime = _normalize_pseudotime(scores)
+    transition = _make_transition(graph, pseudotime, absorbing, beta)
+    probabilities = np.zeros((n_cells, n_solved + 1), dtype=np.float32)
+    last = np.ones(n_cells, dtype=np.float64)
+    # The norms of GMRES can overflow on a walk that is too long. The excess of each
+    # solve judges what comes out.
+    with process_thread_limit(1, user_api="blas"), np.errstate(all="ignore"):
+        walk = _AbsorbedWalk(transition, absorbing)
+        # The equations hold to within 1/2, so twice these steps is no fewer than the
+        # walk takes.
+        steps, excess, iterations = walk.solve(
+            np.zeros(n_cells), 1.0, 0.5, max_iterations
+        )
+        if not excess <= 1.0:
+            raise RuntimeError(
+                _unconfirmed(
+                    "the expected number of steps of the walk was not solved after "
+                    f"{iterations} iterations",
+                    beta,
+                    solver_tol,
+                    out_of_iterations=iterations >= max_iterations,
+                    bounded=False,
+                )
             )
-            iteration_unit = "iteration" if iterations == 1 else "iterations"
-            if info < 0:
-                raise RuntimeError(
-                    f"Fate probability solve for sink index {group} broke down "
-                    f"after {iterations} {iteration_unit}"
-                )
-            if not np.isfinite(solution).all():
-                raise RuntimeError(
-                    f"Fate probability solve for sink index {group} produced "
-                    "non-finite values"
-                )
-            if info == 0:
-                break
-            residual = float(np.max(np.abs(boundary - operator.matvec(solution))))
-            if residual <= target:
-                break
-            if iterations >= max_iterations or iterations == completed:
-                raise RuntimeError(
-                    f"Fate probability solve for sink index {group} did not "
-                    f"converge after {iterations} {iteration_unit} (maximum "
-                    f"residual {residual:.3e}, target {target:.3e})"
-                )
-        probabilities[:, group] = solution
-        last_probability -= solution
+        steps *= 2.0
+        most_steps = float(np.max(steps))
         logger.debug(
-            f"Fate mapping: sink {group + 1}/{n_sinks} converged "
-            f"in {iterations} {iteration_unit}"
+            f"Fate mapping: steps of the walk solved in {iterations} iterations"
         )
-
-    probabilities[:, -1] = last_probability
-    del boundary, last_probability, solution
-    probabilities[absorbing] = 0.0
-    probabilities[absorbing, sink_groups[absorbing]] = 1.0
-
-    if not np.isfinite(probabilities).all():
-        raise RuntimeError("Fate probability calculation produced non-finite values")
-    minimum = float(probabilities.min())
-    maximum = float(probabilities.max())
-    if minimum < -residual_limit or maximum > 1.0 + residual_limit:
-        raise RuntimeError(
-            "Fate probabilities exceeded numerical bounds "
-            f"(minimum={minimum:.3e}, maximum={maximum:.3e})"
-        )
-    # A walk stays in its graph component, so a cell reaches no sink without
-    # a cell there. In such a component the last column holds the rounding of
-    # the solved ones instead of 0, so every such probability is set to 0, and
-    # the sinks that the cell can reach must then sum to one on their own.
-    reachable = np.zeros((int(component.max()) + 1, n_sinks), dtype=bool)
-    reachable[component[absorbing], sink_groups[absorbing]] = True
-    for group in range(n_sinks):
-        reaches = reachable[component, group]
-        if not reaches.all():
-            probabilities[~reaches, group] = 0.0
-    row_sums = probabilities.sum(axis=1, dtype=np.float64)
-    if not np.allclose(row_sums, 1.0, rtol=0.0, atol=residual_limit):
-        deviation = float(np.max(np.abs(row_sums - 1.0)))
-        raise RuntimeError(
-            f"Fate probabilities do not sum to one (maximum deviation={deviation:.3e})"
-        )
-
+        limit = solver_tol / n_solved / math.log1p(most_steps) / (1.0 + steps)
+        for place, sink in enumerate(sinks[:n_solved]):
+            solution, excess, iterations = walk.solve(
+                np.asarray(groups == place, dtype=np.float64),
+                0.0,
+                limit,
+                max_iterations,
+            )
+            if not excess <= 1.0:
+                raise RuntimeError(
+                    _unconfirmed(
+                        f"those of sink {sink!r} can still be off by "
+                        f"{min(1.0, excess * solver_tol / n_solved):.3g} after "
+                        f"{iterations} iterations. From some cells, the walk takes about "
+                        f"{most_steps:.0e} steps to a sink",
+                        beta,
+                        solver_tol,
+                        out_of_iterations=iterations >= max_iterations,
+                        bounded=True,
+                    )
+                )
+            logger.debug(
+                f"Fate mapping: sink {place + 1} of {n_solved + 1} solved in "
+                f"{iterations} iterations"
+            )
+            probabilities[:, place] = solution
+            last -= solution
+    probabilities[:, -1] = last
+    # A walk stays in its component, so a cell reaches no sink without a cell there.
+    # The last column holds the rounding of the others in such a component.
+    reachable = np.zeros((int(component.max()) + 1, n_solved + 1), dtype=bool)
+    reachable[component[absorbing], groups[absorbing]] = True
+    for place in range(n_solved + 1):
+        probabilities[~reachable[component, place], place] = 0.0
     np.clip(probabilities, 0.0, 1.0, out=probabilities)
-    row_sums = probabilities.sum(axis=1, dtype=np.float64)
-    probabilities /= row_sums[:, None]
-    probabilities[absorbing] = 0.0
-    probabilities[absorbing, sink_groups[absorbing]] = 1.0
-
-    residuals = [
-        _bellman_residual(transition, probabilities, sink_groups, group)
-        for group in range(n_sinks)
-    ]
-    if max(residuals) > residual_limit:
-        raise RuntimeError(
-            "Fate probabilities failed the Bellman residual check "
-            f"(maximum={max(residuals):.3e}, limit={residual_limit:.3e})"
-        )
+    probabilities /= probabilities.sum(axis=1, dtype=np.float64)[:, None]
     return probabilities
+
+
+def _unconfirmed(
+    what: str,
+    beta: float,
+    solver_tol: float,
+    *,
+    out_of_iterations: bool,
+    bounded: bool,
+) -> str:
+    """Return the message of a solve that cannot confirm its probabilities.
+
+    More iterations help only a solve that used up its own, and a larger tolerance
+    only one that has a bound.
+    """
+    remedies = [
+        *(["raise max_iterations"] if out_of_iterations else []),
+        "lower beta",
+        "leave out such links",
+        *(["raise solver_tol"] if bounded else []),
+    ]
+    return (
+        f"Fate mapping cannot confirm its probabilities to solver_tol={solver_tol:g}: "
+        f"{what}. A strong bias against earlier cells (beta={beta:g}) makes a walk "
+        "long, and so do links far weaker than the others where they alone join parts "
+        f"of the graph. To confirm them, {', '.join(remedies[:-1])} or {remedies[-1]}"
+    )
 
 
 def compute_fate_probabilities(
     graph: csr_matrix,
-    pseudotime: np.ndarray,
-    labels: np.ndarray,
-    sinks: list[Any],
     *,
+    pseudotime: Any,
+    sink_labels: Any,
+    sinks: list[Any],
     beta: float = 10.0,
     solver_tol: float = 1e-6,
     max_iterations: int = 1000,
-    _copy_graph: bool = True,
-) -> tuple[np.ndarray, np.ndarray, tuple[Any, ...]]:
-    """Compute grouped absorption probabilities on a pseudotime-biased graph.
+) -> np.ndarray:
+    """Return each cell's probability to reach each sink, without a store.
 
-    ``pseudotime`` may be any per-cell score that orders the cells, higher
-    meaning later, such as a direction score: an edge to a cell of lower score
+    The probabilities are those of ``ds.trajectory.fate``, which computes them with
+    the same code: a random walk on the graph from a cell ends at the first sink
+    cell that it meets. The walk is directed: an edge to a cell of lower pseudotime
     keeps ``2 / (1 + exp(beta * d))`` of its weight, where ``d`` is the drop in
-    the score rescaled to [0, 1] over the cells of the components that hold a
-    sink. A cell's probability is exactly 0 for each sink without a cell in
-    the cell's graph component.
+    pseudotime, rescaled to between 0 and 1. The graph's rows are the cells, so
+    ``pseudotime`` and ``sink_labels`` are read by position.
 
-    Each sink column except the last solves a Dirichlet system with
-    preconditioned, restarted GMRES. ``solver_tol`` bounds the largest
-    absolute Bellman residual of a solved column over all cells, so its meaning
-    does not depend on sink size. ``max_iterations`` counts GMRES inner
-    iterations per solved column. The finished probabilities are checked
-    independently against a residual limit of
-    ``10 * solver_tol * (len(sinks) - 1)``, bounded below by float32 precision
-    and above by ``1e-3``.
+    Args:
+        graph: Symmetric neighbor graph of the cells, with finite, non-negative
+            weights. Duplicate entries are summed, and a cell's edge to itself is
+            left out of the walk.
+        pseudotime: Pseudotime of each cell, such as that of
+            :func:`cytearc.trajectory.compute_pseudotime`, or any score that rises
+            along the process. NaN marks a cell without one. The cells of a
+            connected component of the graph all have one, or none of them does.
+        sink_labels: Label of each cell, such as its cluster.
+        sinks: Labels of the cells where the walk ends, one or more.
+        beta: Strength of the bias against edges to earlier cells. At 0, the walk
+            follows the weights alone.
+        solver_tol: The most that a probability may be off, beside the rounding of
+            float32.
+        max_iterations: The most iterations of the solve for one sink, and of the
+            one for the expected number of steps of the walk, which comes first
+            with two sinks or more.
+
+    Returns:
+        The probabilities as float32, one row per cell and one column per sink in
+        the order of ``sinks``. The probabilities of a cell sum to 1. Cells
+        without a pseudotime, and those of components without a sink, hold NaN,
+        with a warning of their numbers.
+
+    Raises:
+        TypeError: If ``graph`` is not a ``scipy.sparse.csr_matrix`` of real
+            numbers, or another argument has the wrong type.
+        ValueError: If the graph or another argument cannot be used; the message
+            names it.
+        SourceSinkLabelsError: If no cell, or no cell with a pseudotime, holds one
+            of the sinks.
+        RuntimeError: If the solve cannot show that each probability is within
+            ``solver_tol``, as where the walk takes very many steps to a sink.
     """
-    try:
-        beta = float(beta)
-    except (TypeError, ValueError) as exc:
-        raise TypeError("beta must be numeric") from exc
-    if not np.isfinite(beta) or beta < 0:
-        raise ValueError("beta must be finite and non-negative")
-    try:
-        solver_tol = float(solver_tol)
-    except (TypeError, ValueError) as exc:
-        raise TypeError("solver_tol must be numeric") from exc
-    if not np.isfinite(solver_tol) or not 0.0 < solver_tol < 1.0:
-        raise ValueError("solver_tol must be finite and between 0 and 1")
-    if not isinstance(max_iterations, int) or isinstance(max_iterations, bool):
-        raise TypeError("max_iterations must be an integer")
-    if max_iterations < 1:
-        raise ValueError("max_iterations must be at least 1")
-
-    labels = np.asarray(labels)
-    if labels.ndim != 1:
-        raise ValueError("Sink labels must be one-dimensional")
-    _validate_graph(graph, labels.shape[0])
-    if graph.shape[0] == 0:
-        raise ValueError("No cells were selected for fate mapping")
-    try:
-        pseudotime_values = np.asarray(pseudotime, dtype=np.float64)
-    except (TypeError, ValueError) as exc:
-        raise TypeError("Pseudotime values must be numeric") from exc
-    if pseudotime_values.shape != (labels.shape[0],):
-        raise ValueError("Pseudotime values must align with the selected cells")
-    if not np.isfinite(pseudotime_values).all():
-        raise ValueError("Pseudotime values must be finite")
-
-    sink_labels, sink_groups = _validate_sink_groups(labels, sinks)
-    component_graph = graph
-    if not graph.has_canonical_format or np.count_nonzero(graph.data) != graph.nnz:
-        component_graph = graph.copy()
-        component_graph.sum_duplicates()
-        component_graph.eliminate_zeros()
-    if not np.isfinite(component_graph.data).all():
-        raise ValueError("Graph weights became non-finite when duplicates were summed")
-    if csr_symmetry_error(
-        component_graph.indptr,
-        component_graph.indices,
-        None,
-        True,
-    ):
-        raise ValueError("Graph support must be symmetric")
-    n_components, component_labels = connected_components(
-        component_graph,
-        directed=False,
-        return_labels=True,
+    if not isinstance(sinks, list):
+        raise TypeError("sinks must be a list")
+    parameters = validate_fate_parameters(
+        {
+            "sinks": sinks,
+            "beta": beta,
+            "solver_tol": solver_tol,
+            "max_iterations": max_iterations,
+        }
     )
-    retained_components = np.zeros(n_components, dtype=bool)
-    retained_components[component_labels[sink_groups >= 0]] = True
-    valid = retained_components[component_labels]
-    all_components_retained = bool(retained_components.all())
-    if not all_components_retained:
-        component_sizes = np.bincount(component_labels, minlength=n_components)
-        omitted_sizes = component_sizes[~retained_components]
-        displayed_sizes = omitted_sizes[:20].astype(int).tolist()
-        display_suffix = (
-            "" if omitted_sizes.size <= 20 else f" (showing 20 of {omitted_sizes.size})"
+    graph = canonical_graph_copy(graph)
+    n_cells = int(graph.shape[0])
+    if n_cells == 0:
+        raise ValueError("graph holds no cells")
+    if np.shape(sink_labels) != (n_cells,):
+        raise ValueError(
+            f"sink_labels must hold one label for each of the graph's {n_cells} "
+            f"cells, but its shape is {np.shape(sink_labels)}"
+        )
+    labels = pd.Series(label_array(sink_labels))
+    require_labels_match_their_text(labels, name="sink_labels")
+    groups = sink_groups(labels, parameters["sinks"])
+    component, component_sizes, _ = pseudotime_components(graph, None, "largest")
+    missing = np.ma.getmask(pseudotime) if np.ma.is_masked(pseudotime) else None
+    scores = direction_scores(pseudotime, missing, component, name="pseudotime")
+    mapped = choose_mapped_cells(
+        scores,
+        component,
+        component_sizes,
+        groups,
+        parameters["sinks"],
+        scored_cells="the cells with a pseudotime",
+        name="pseudotime",
+    )
+    if not mapped.all():
+        n_mapped, unscored = int(mapped.sum()), int(np.isnan(scores).sum())
+        left_out = (
+            (unscored, "without a pseudotime"),
+            (n_cells - n_mapped - unscored, "in graph components without a sink"),
         )
         logger.warning(
-            "Fate mapping: omitting sinkless graph components with sizes "
-            f"{displayed_sizes}{display_suffix}; "
-            f"{int(omitted_sizes.sum())} cells marked invalid"
+            f"Fate mapping covers {n_mapped} of {n_cells} cells. The others get NaN: "
+            + " and ".join(f"{count} {where}" for count, where in left_out if count)
         )
-
-    retained_pseudotime = _normalize_pseudotime(pseudotime_values[valid])
-    if len(sink_labels) == 1:
-        probabilities = np.full((labels.shape[0], 1), np.nan, dtype=np.float32)
-        probabilities[valid, 0] = 1.0
-        return probabilities, valid, sink_labels
-
-    retained_sink_groups = sink_groups[valid]
-    if all_components_retained:
-        retained_graph = component_graph
-        if retained_graph is graph and _copy_graph:
-            retained_graph = graph.copy()
-    else:
-        retained_graph = component_graph[valid][:, valid].tocsr()
-    transition = _make_transition(
-        retained_graph,
-        retained_pseudotime,
-        retained_sink_groups >= 0,
-        beta,
+    cells = cells_by_score(scores, mapped)
+    graph = graph_of_components(graph, cells)
+    probabilities = np.full((n_cells, len(parameters["sinks"])), np.nan, np.float32)
+    probabilities[cells] = solve_fates(
+        graph,
+        scores[cells],
+        component[cells],
+        groups[cells],
+        parameters["sinks"],
+        beta=parameters["beta"],
+        solver_tol=parameters["solver_tol"],
+        max_iterations=parameters["max_iterations"],
     )
-    retained_probabilities = _solve_fates(
-        transition,
-        retained_sink_groups,
-        component_labels[valid],
-        len(sink_labels),
-        solver_tol,
-        max_iterations,
-        retained_pseudotime,
-    )
-
-    if all_components_retained:
-        probabilities = retained_probabilities
-    else:
-        probabilities = np.full(
-            (labels.shape[0], len(sink_labels)),
-            np.nan,
-            dtype=np.float32,
-        )
-        probabilities[valid] = retained_probabilities
-    return probabilities, valid, sink_labels
+    return probabilities

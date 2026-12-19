@@ -46,10 +46,12 @@ from cytearc.trajectory.artifacts import (
     pseudotime_payload_is_valid,
     true_array_indices,
     validate_aggregation_parameters,
-    validate_fate_parameters,
     validate_marker_parameters,
 )
-from cytearc.trajectory.parameters import resolve_aggregation_ann_params
+from cytearc.trajectory.parameters import (
+    resolve_aggregation_ann_params,
+    validate_fate_parameters,
+)
 from cytearc.utils.memory_budget import MemoryBudgetError
 
 from .test_graph_coverage import _memory_graph_store
@@ -90,11 +92,14 @@ def _cell_selection(store: Any, operation: str) -> ArtifactRef:
     )
 
 
-def _write_graph_payload(store: Any, graph: ArtifactRef, adjacency: np.ndarray) -> None:
+def _write_graph_payload(
+    store: Any, graph: ArtifactRef, adjacency: np.ndarray, dtype: Any = np.float32
+) -> None:
+    """Store a graph's edges and weights, in float32 as a DataStore keeps them."""
     rows, cols = np.nonzero(adjacency)
     group = artifact_group(store.zw, graph)
     group.create_array("edges", data=np.column_stack((rows, cols)).astype(np.uint64))
-    group.create_array("weights", data=adjacency[rows, cols])
+    group.create_array("weights", data=adjacency[rows, cols].astype(dtype))
     group.attrs.update({"n_cells": adjacency.shape[0], "n_neighbors": 2})
 
 
@@ -150,6 +155,7 @@ def _trajectory_store(
     adjacency: np.ndarray,
     *,
     assays: tuple[str, ...] = ("RNA",),
+    dtype: Any = np.float32,
 ) -> _Trajectory:
     """Store one native graph per assay over one shared cell selection.
 
@@ -158,7 +164,7 @@ def _trajectory_store(
     Each test receives its own copy of a store built once per graph.
     """
     values = np.asarray(adjacency, dtype=np.float64)
-    template = _trajectory_template(values.tobytes(), values.shape, assays)
+    template = _trajectory_template(values.tobytes(), values.shape, assays, dtype)
     return replace(template, store=_copy_store(template.store))
 
 
@@ -167,6 +173,7 @@ def _trajectory_template(
     adjacency_bytes: bytes,
     shape: tuple[int, ...],
     assays: tuple[str, ...],
+    dtype: Any,
 ) -> _Trajectory:
     adjacency = np.frombuffer(adjacency_bytes, dtype=np.float64).reshape(shape)
     n_cells = adjacency.shape[0]
@@ -184,7 +191,7 @@ def _trajectory_template(
             assay,
             cell_selection=selection,
         )
-        _write_graph_payload(store, graph, adjacency)
+        _write_graph_payload(store, graph, adjacency, dtype)
         graphs[assay] = graph
     return _Trajectory(
         store=store,
@@ -666,7 +673,7 @@ def test_a_source_sink_vector_keyed_by_cell_id_scores_the_cells_of_its_ids() -> 
 
 def test_pseudotime_scoring_requires_a_graph_of_at_least_four_cells() -> None:
     triangle = _trajectory_store(_adjacency(3, [(0, 1), (1, 2), (0, 2)]))
-    with pytest.raises(ValueError, match="must contain at least 4 cells"):
+    with pytest.raises(ValueError, match="at least 4 connected cells"):
         triangle.store.trajectory.pseudotime(
             triangle.graph,
             ss_vec=by_cell_id(triangle.store.cells, np.array([-1.0, 0.0, 1.0])),
@@ -790,9 +797,15 @@ def test_pseudotime_scoring_keeps_requested_modes_and_raw_potential(
 
     parameters = store.artifacts.inspect(raw).parameters or {}
     if method == "truncated":
-        # Five cells support three singular modes, so the default 30 is reduced.
-        assert "Reducing n_singular_vals from 30 to 3 for the retained graph size" in (
+        # Five cells have four singular modes beside the largest, so the default
+        # 30 is reduced.
+        assert (
             messages
+            == [
+                "Reducing n_singular_vals from 30 to 4, because it must be smaller than "
+                "the number of scored cells (5)"
+            ]
+            * 2
         )
         assert parameters["n_singular_vals"] == 30
     else:
@@ -821,8 +834,15 @@ _TWO_COMPONENTS = block_diag((csr_matrix(_y_graph()), csr_matrix(_path(2)))).toa
         pytest.param(
             _TWO_COMPONENTS,
             np.array([0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 1.0]),
-            "Pseudotime calculation produced a constant potential",
+            "ss_vec has the same value, 0, for each of the 5 scored cells",
             id="source-sink-outside-retained-component",
+        ),
+        # Values in the proportions of the cells' degrees leave nothing to score.
+        pytest.param(
+            _TWO_COMPONENTS,
+            np.array([0.2, 0.2, 0.1, 0.2, 0.1, -0.4, -0.4]),
+            "Pseudotime calculation produced a constant potential",
+            id="source-sink-along-the-degrees",
         ),
         # The source/sink validator accepts any finite zero-sum vector, so a
         # potential beyond the float64 range must be refused before writing.
@@ -866,8 +886,15 @@ def test_pseudotime_scoring_refuses_degenerate_potentials(
         pytest.param(
             _TWO_COMPONENTS,
             np.array([0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 1.0]),
-            "Pseudotime calculation produced a constant potential",
+            "ss_vec has the same value, 0, for each of the 5 scored cells",
             id="source-sink-outside-retained-component",
+        ),
+        # Values in the proportions of the cells' degrees leave nothing to score.
+        pytest.param(
+            _TWO_COMPONENTS,
+            np.array([0.2, 0.2, 0.1, 0.2, 0.1, -0.4, -0.4]),
+            "Pseudotime calculation produced a constant potential",
+            id="source-sink-along-the-degrees",
         ),
         # The untruncated potential of the path from -1 to 1 is -1.5, -0.5,
         # 0.5 and 1.5, so 1.5e308 overflows it, and 1e308 only its range.

@@ -110,15 +110,20 @@ from ...trajectory.feature_dynamics import (
     validate_pseudotime_regressor,
 )
 from ...trajectory.parameters import (
+    FATE_PARAMETERS as _FATE_PARAMETERS,
+    pseudotime_parameter_names as _pseudotime_parameter_names,
     requested_ann_params,
+    require_exact_record_keys as _require_exact_record_keys,
     resolve_aggregation_ann_params,
+    resolve_pseudotime_parameters as _resolve_pseudotime_parameters,
+    validate_fate_parameters as _validate_fate_parameters,
+    validate_pseudotime_parameters as _validate_pseudotime_parameters,
 )
 from ...trajectory.artifacts import (
     AGGREGATION_INPUTS as _AGGREGATION_INPUTS,
     AGGREGATION_PAYLOAD as _AGGREGATION_PAYLOAD,
     FATE_DIRECTION_INPUTS as _FATE_DIRECTION_INPUTS,
     FATE_INPUTS as _FATE_INPUTS,
-    FATE_PARAMETERS as _FATE_PARAMETERS,
     LINEAGE_AGGREGATION_INPUTS as _LINEAGE_AGGREGATION_INPUTS,
     LINEAGE_AGGREGATION_PAYLOAD as _LINEAGE_AGGREGATION_PAYLOAD,
     LINEAGE_CURVE_INPUTS as _LINEAGE_CURVE_INPUTS,
@@ -165,17 +170,13 @@ from ...trajectory.artifacts import (
     marker_check_bytes as _marker_check_bytes_impl,
     marker_load_bytes as _marker_load_bytes_impl,
     marker_payload_is_valid as _marker_payload_is_valid,
-    pseudotime_method as _pseudotime_method,
-    pseudotime_parameter_names as _pseudotime_parameter_names,
     pseudotime_payload_is_valid as _pseudotime_payload_is_valid,
-    require_exact_record_keys as _require_exact_record_keys,
     selection_size as _selection_size,
     states_payload_is_valid as _states_payload_is_valid,
     stored_states_bytes as _stored_states_bytes_impl,
     stored_profile_sizes as _stored_profile_sizes_impl,
     true_array_indices as _true_array_indices,
     validate_aggregation_parameters as _validate_aggregation_parameters,
-    validate_fate_parameters as _validate_fate_parameters,
     validate_lineage_aggregation_parameters as _validate_lineage_aggregation_parameters,
     validate_lineage_curve_parameters as _validate_lineage_curve_parameters,
     validate_lineage_driver_parameters as _validate_lineage_driver_parameters,
@@ -183,7 +184,6 @@ from ...trajectory.artifacts import (
     validate_lineage_membership_parameters as _validate_lineage_membership_parameters,
     validate_lineage_tree_parameters as _validate_lineage_tree_parameters,
     validate_marker_parameters as _validate_marker_parameters,
-    validate_pseudotime_parameters as _validate_pseudotime_parameters,
     validate_resolved_ann_parameters as _validate_resolved_ann_parameters,
     validate_states_parameters as _validate_states_parameters,
 )
@@ -197,14 +197,16 @@ from ...trajectory.curves import (
     projection_scratch_bytes,
     smooth_against_progress as _smooth_against_progress_impl,
 )
-from ...trajectory.errors import SourceSinkLabelsError
 from ...trajectory.fate import (
-    _validate_sink_groups,
-    compute_fate_probabilities as _compute_fate_probabilities_impl,
+    cells_by_score as _cells_by_score_impl,
+    choose_mapped_cells as _choose_mapped_cells_impl,
     direction_scores as _direction_scores_impl,
     fate_map_cells as _fate_map_cells_impl,
     fate_mapping_bytes as _fate_mapping_bytes_impl,
+    graph_of_components as _graph_of_components_impl,
     mapped_cells_graph as _mapped_cells_graph_impl,
+    sink_groups as _sink_groups_impl,
+    solve_fates as _solve_fates_impl,
 )
 from ...trajectory.lineage_tree import (
     cluster_codes as _cluster_codes_impl,
@@ -255,13 +257,11 @@ from ...trajectory.potency import (
     unit_ranks as _unit_ranks_impl,
 )
 from ...trajectory.pseudotime import (
+    choose_scored_component as _choose_scored_component_impl,
     component_numbering_bytes as _component_numbering_bytes_impl,
-    make_source_sink_vector as _make_source_sink_vector_impl,
-    pba_potential as _pba_potential_impl,
     pseudotime_components as _pseudotime_components_impl,
     pseudotime_working_bytes as _pseudotime_working_bytes_impl,
-    random_walk_laplacian_transpose as _random_walk_laplacian_transpose_impl,
-    truncated_pba_potential as _truncated_pba_potential_impl,
+    solve_pseudotime as _solve_pseudotime_impl,
     validate_source_sink_labels as _validate_source_sink_labels_impl,
     validate_source_sink_vector as _validate_source_sink_vector_impl,
 )
@@ -313,10 +313,6 @@ else:
 
 #: The rows of a chunk of the cells' positions and distances on lineage curves.
 _PLACEMENT_CHUNK_ROWS = 100_000
-#: The singular modes and start-vector seed of ``method="truncated"`` when a
-#: pseudotime call leaves them unset, the defaults of releases before 1.4.0.
-_TRUNCATED_MODES = 30
-_TRUNCATED_SEED = 4444
 
 
 def _placement_write_bytes(n_cells: int, n_lineages: int, chunk_rows: int) -> int:
@@ -1480,14 +1476,17 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
         within them.
 
         The default ``method="untruncated"`` solves for that potential over all
-        of the Laplacian's modes, with MINRES on the symmetric graph Laplacian
-        (``cytearc.trajectory.pba_potential``). ``method="truncated"``
+        of the Laplacian's modes, by conjugate gradients on the symmetric graph
+        Laplacian (``cytearc.trajectory.pba_potential``). ``method="truncated"``
         keeps the ``n_singular_vals - 1`` smallest nonzero singular modes,
         which SciPy's ``svds`` finds with ARPACK's Lanczos solve
         (``cytearc.trajectory.truncated_pba_potential``); releases before
         1.4.0 computed only this potential, so it reproduces their
-        pseudotimes. Either solve advances a progress bar with its products of
-        the Laplacian and logs their count at INFO level every 30 seconds.
+        pseudotimes to within 1e-4, except on a scored component of at most
+        ``n_singular_vals + 1`` cells, where it keeps one mode more, and
+        across very weak links, where they could reverse the order. Either
+        solve advances a progress bar with its products of the Laplacian and
+        logs their count at INFO level every 30 seconds.
 
         Args:
             graph: Explicit connectivity-map or integrated-graph artifact.
@@ -1513,6 +1512,8 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 graph or of ``cells``, as a pandas Series indexed by cell ID;
                 values of other cells are left out. It must sum to zero, with
                 negative values for sources and positive values for sinks.
+                Values that do not sum to zero over the scored component of a
+                disconnected graph are scored with a warning.
                 This is mutually exclusive with label-based arguments.
             min_max_norm_ptime: Whether to perform min-max normalization on the final pseudotime values so that values
                                 are in 0 to 1 range. (Default: True)
@@ -1524,21 +1525,22 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                               negative ``ss_vec`` value, so a smaller component can be scored. ``'error'`` raises
                               instead. Every source and sink label must have cells in the scored component.
             solver_tol: Tolerance of the solve. None, the default, solves to
-                machine precision. For ``method="untruncated"`` it is MINRES's
-                ``rtol``: the solve stops once its residual falls below
-                ``solver_tol`` times the estimated norms of the symmetric
-                Laplacian and of its solution, and the potential's error grows
-                smoothly with it. For ``method="truncated"`` it is the relative
-                tolerance of the singular values, passed to ``svds`` as
-                ``tol``; a looser tolerance can end the search before it finds
-                the smallest singular values, so the potential can lose modes,
-                and a result without the null mode is refused. A set tolerance
-                is recorded.
-            max_iterations: Bound of the solve: MINRES iterations, one product
-                with the Laplacian each, or for ``method="truncated"`` the
-                implicit restarts of ``svds``, passed as ``maxiter``. None, the
-                default, is SciPy's five iterations or ten restarts per cell;
-                the restarts can run for hours on graphs of several hundred
+                machine precision. With ``method="untruncated"`` the solve stops
+                once its residual falls below ``solver_tol`` times its
+                solution. A potential that can be off by more than 3% is
+                refused, but a set tolerance can hide an error in a weakly
+                joined part of the graph that receives little of what the
+                sources send. For ``method="truncated"`` it is the
+                relative tolerance of the singular values, passed to ``svds``
+                as ``tol``; a looser tolerance can end the search before it
+                finds the smallest singular values, so the potential can lose
+                modes, and a result without the null mode is refused. A set
+                tolerance is recorded.
+            max_iterations: Bound of the solve: iterations of conjugate
+                gradients, one product with the Laplacian each, or for
+                ``method="truncated"`` the implicit restarts of ``svds``, passed
+                as ``maxiter``. None, the default, allows ten per cell; the
+                restarts can run for hours on graphs of several hundred
                 thousand cells. A set bound is recorded, so it gives another
                 artifact than the default.
 
@@ -1556,8 +1558,9 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             ValueError: If ``method`` is neither ``"untruncated"`` nor
                 ``"truncated"``, ``n_singular_vals`` or ``random_seed`` is
                 set with ``method="untruncated"``, ``cells`` holds cells
-                outside the graph's, or ``ss_vec`` lacks a scored cell or
-                repeats a cell ID.
+                outside the graph's, ``ss_vec`` lacks a scored cell or
+                repeats a cell ID, or the solve is not accurate enough, as
+                where only links too weak for float64 join parts of the graph.
         """
         if ss_vec is not None:
             require_keyed(
@@ -1565,68 +1568,33 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 name="trajectory.pseudotime(ss_vec=)",
                 remedy=keyed_values_remedy(),
             )
-        min_max_norm_ptime = bool_argument(min_max_norm_ptime, "min_max_norm_ptime")
         invalidate_cache = bool_argument(invalidate_cache, "invalidate_cache")
-
+        parameters = _resolve_pseudotime_parameters(
+            method=method,
+            n_singular_vals=n_singular_vals,
+            source_sink=source_sink,
+            sources=sources,
+            sinks=sinks,
+            ss_vec=ss_vec,
+            min_max_norm_ptime=min_max_norm_ptime,
+            random_seed=random_seed,
+            component_policy=component_policy,
+            solver_tol=solver_tol,
+            max_iterations=max_iterations,
+        )
         if not isinstance(graph, ArtifactRef):
             raise TypeError("graph must be an ArtifactRef")
         require_graph_kind(graph)
         cells = _cells_argument(cells)
-        if sources is not None and not isinstance(sources, list):
-            raise TypeError("sources must be a list")
-        if sinks is not None and not isinstance(sinks, list):
-            raise TypeError("sinks must be a list")
-        method = cast(Literal["untruncated", "truncated"], _pseudotime_method(method))
-        parameters: dict[str, Any] = {
-            "method": method,
-            "sources": [] if sources is None else sources,
-            "sinks": [] if sinks is None else sinks,
-            "min_max_norm_ptime": min_max_norm_ptime,
-            "component_policy": component_policy,
-        }
-        if method == "truncated":
-            parameters["n_singular_vals"] = (
-                _TRUNCATED_MODES if n_singular_vals is None else n_singular_vals
-            )
-            parameters["random_seed"] = (
-                _TRUNCATED_SEED if random_seed is None else random_seed
-            )
-        else:
-            unused = [
-                name
-                for name, value in (
-                    ("n_singular_vals", n_singular_vals),
-                    ("random_seed", random_seed),
-                )
-                if value is not None
-            ]
-            if unused:
-                verb, pronoun = (
-                    ("apply", "them") if len(unused) > 1 else ("applies", "it")
-                )
-                raise ValueError(
-                    f"{' and '.join(unused)} {verb} only to method='truncated'; "
-                    f"leave {pronoun} unset for the untruncated potential, or pass "
-                    "method='truncated' for the potential of the smallest "
-                    "singular modes"
-                )
-        # A record holds the solver's bounds only when the call sets them.
-        if solver_tol is not None:
-            parameters["solver_tol"] = solver_tol
-        if max_iterations is not None:
-            parameters["max_iterations"] = max_iterations
-        validated_parameters = _validate_pseudotime_parameters(parameters)
-        n_singular_vals = validated_parameters["n_singular_vals"]
-        source_labels = list(validated_parameters["sources"])
-        sink_labels = list(validated_parameters["sinks"])
-        min_max_norm_ptime = validated_parameters["min_max_norm_ptime"]
-        random_seed = validated_parameters["random_seed"]
-        component_policy = cast(
-            Literal["largest", "sources", "error"],
-            validated_parameters["component_policy"],
-        )
-        solver_tol = validated_parameters["solver_tol"]
-        max_iterations = validated_parameters["max_iterations"]
+        method = parameters["method"]
+        n_singular_vals = parameters["n_singular_vals"]
+        source_labels = list(parameters["sources"])
+        sink_labels = list(parameters["sinks"])
+        min_max_norm_ptime = parameters["min_max_norm_ptime"]
+        random_seed = parameters["random_seed"]
+        component_policy = parameters["component_policy"]
+        solver_tol = parameters["solver_tol"]
+        max_iterations = parameters["max_iterations"]
         graph_ref = graph
         graph_selection = graph_cell_selection(self.zw, graph_ref)
         stored_selection = graph_selection if cells is None else cells
@@ -1643,19 +1611,6 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
         )
         _refuse_cells_outside_the_graph(places)
 
-        label_arguments_supplied = (
-            source_sink is not None or sources is not None or sinks is not None
-        )
-        if ss_vec is not None and label_arguments_supplied:
-            raise ValueError(
-                "Provide either ss_vec or source_sink with source/sink labels, not both"
-            )
-        if ss_vec is None and source_sink is None:
-            if sources is not None or sinks is not None:
-                raise ValueError(
-                    "source_sink is required when sources or sinks are provided"
-                )
-            raise ValueError("Provide source/sink labels or a custom zero-sum ss_vec")
         n_graph_cells = self._get_graph_ncells_k(self._graph_location(graph_ref))[0]
         if n_graph_cells == 0:
             raise ValueError("No cells were selected for pseudotime scoring")
@@ -1700,7 +1655,7 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             codec_threads=self.nthreads,
         )
         ledger.hold("the cells of the pseudotime and its graph", held)
-        selected_labels: pd.Series | None = None
+        cell_values: pd.Series | np.ndarray
         if ss_vec is not None:
             ledger.peak(
                 "the cells' IDs and ss_vec keyed by them",
@@ -1718,7 +1673,7 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             owned_source_sink = np.array(aligned_source_sink.to_numpy(), copy=True)
             # The cells' IDs go before the graph is read.
             del scored_ids, aligned_source_sink
-            full_source_sink = np.array(
+            cell_values = np.array(
                 _validate_source_sink_vector_impl(
                     owned_source_sink,
                     n_cells,
@@ -1728,15 +1683,11 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 copy=True,
             )
             del owned_source_sink
-            full_source_sink.setflags(write=False)
-            source_cells = full_source_sink < 0
-            ledger.hold("the source/sink vector", full_source_sink.nbytes)
+            cell_values.setflags(write=False)
+            ledger.hold("the source/sink vector", cell_values.nbytes)
         else:
-            if not source_labels and not sink_labels:
-                raise ValueError("At least one source or sink label must be provided")
-
             assert source_sink is not None
-            selected_labels = pd.Series(
+            cell_values = pd.Series(
                 self._read_listed_labels(
                     ledger,
                     source_sink,
@@ -1750,12 +1701,11 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 )
             )
             _validate_source_sink_labels_impl(
-                selected_labels,
+                cell_values,
                 source_labels,
                 sink_labels,
                 "the selected cells",
             )
-            source_cells = selected_labels.isin(source_labels).to_numpy(dtype=bool)
 
         logger.info(f"Pseudotime scoring: loading graph {graph_ref.artifact_id}")
         graph_matrix = self._load_graph_artifact(
@@ -1773,88 +1723,33 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             # The subgraph that the cells induce: the graph's edges among them.
             graph_matrix = graph_matrix[places][:, places].tocsr()
 
-        component, component_sizes, scored_component = _pseudotime_components_impl(
+        component = _choose_scored_component_impl(
             graph_matrix,
-            selected_cell_indices,
-            component_policy,
-            source_cells=source_cells if component_policy == "sources" else None,
+            cell_values,
+            sources=source_labels,
+            sinks=sink_labels,
+            component_policy=component_policy,
         )
-        retained_mask = component == scored_component
-        retained_graph = (
-            graph_matrix
-            if retained_mask.all()
-            else graph_matrix[retained_mask][:, retained_mask]
-        ).tocsr()
-        if len(component_sizes) > 1:
-            scored = (
-                "the component that holds the most source cells,"
-                if component_policy == "sources"
-                else "the largest component"
-            )
-            logger.warning(
-                f"Selected graph components have sizes {list(component_sizes)}. "
-                f"Scoring {scored} with {retained_graph.shape[0]} cells"
-            )
-
-        retained_n_cells = retained_graph.shape[0]
-        if retained_n_cells < 4:
-            raise ValueError(
-                "The retained graph must contain at least 4 cells for pseudotime scoring"
-            )
-        effective_k = 0
-        if method == "truncated":
-            effective_k = min(n_singular_vals, retained_n_cells - 2)
-            if effective_k != n_singular_vals:
-                logger.warning(
-                    f"Reducing n_singular_vals from {n_singular_vals} to "
-                    f"{effective_k} for the retained graph size"
-                )
-
-        if selected_labels is None:
+        source_sink_input: ArtifactRef | np.ndarray
+        if isinstance(cell_values, pd.Series):
+            assert source_sink is not None
+            source_sink_input = source_sink
+        else:
             selected_row_ids = read_metadata_rows_chunkwise(
                 self.cells,
                 "ids",
                 selected_cell_indices,
             )
-            source_sink_input: ArtifactRef | np.ndarray = resolve_metadata_snapshot(
+            source_sink_input = resolve_metadata_snapshot(
                 self.zw,
-                values=full_source_sink,
+                values=cell_values,
                 row_ids=selected_row_ids,
                 operation="snapshot_pseudotime_source_sink",
                 parameters={},
                 inputs={"cell_selection": stored_selection},
                 source_columns=["ss_vec"],
-                invalidate_cache=invalidate_cache,
             )
             del selected_row_ids
-            retained_source_sink = _validate_source_sink_vector_impl(
-                full_source_sink[retained_mask],
-                retained_n_cells,
-                "ss_vec restricted to the retained component",
-            )
-        else:
-            assert source_sink is not None
-            retained_labels = selected_labels.iloc[
-                np.flatnonzero(retained_mask)
-            ].reset_index(drop=True)
-            _validate_source_sink_labels_impl(
-                retained_labels,
-                source_labels,
-                sink_labels,
-                "the retained connected component",
-                missing_from="scored component",
-                component_sizes=component_sizes,
-            )
-            retained_source_sink = _validate_source_sink_vector_impl(
-                _make_source_sink_vector_impl(
-                    retained_labels,
-                    source_labels,
-                    sink_labels,
-                ),
-                retained_n_cells,
-                "generated source/sink vector",
-            )
-            source_sink_input = source_sink
 
         arguments = PseudotimeScoringArguments(
             connectivity_map=graph_ref,
@@ -1898,59 +1793,34 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 group,
                 n_cells=graph_matrix.shape[0],
                 min_max_normalized=min_max_norm_ptime,
-                expected_valid=retained_mask,
+                expected_valid=component.cells,
             ),
         )
         if planned.reused:
             return planned.ref
         self._require_writable("run_pseudotime_scoring")
 
-        if method == "untruncated":
-            retained_ptime = _pba_potential_impl(
-                retained_graph,
-                retained_source_sink,
-                solver_tol=solver_tol,
-                max_iterations=max_iterations,
-            )
-        else:
-            logger.debug("Pseudotime scoring: constructing Laplacian")
-            laplacian_transpose = _random_walk_laplacian_transpose_impl(retained_graph)
-            retained_ptime = _truncated_pba_potential_impl(
-                laplacian_transpose,
-                effective_k,
-                random_seed,
-                retained_source_sink,
-                solver_tol=solver_tol,
-                max_iterations=max_iterations,
-            )
-        if not np.isfinite(retained_ptime).all():
-            raise ValueError("Pseudotime calculation produced non-finite values")
-        value_range = float(np.ptp(retained_ptime))
-        potential_scale = max(1.0, float(np.abs(retained_ptime).max()))
-        if value_range <= np.finfo(float).eps * potential_scale:
-            raise ValueError("Pseudotime calculation produced a constant potential")
-        if min_max_norm_ptime:
-            retained_ptime = (retained_ptime - retained_ptime.min()) / value_range
-            retained_ptime = np.clip(retained_ptime, 0.0, 1.0)
-            if not np.isfinite(retained_ptime).all():
-                raise ValueError("Pseudotime normalization produced non-finite values")
-
-        ptime = np.full(graph_matrix.shape[0], np.nan, dtype=float)
-        ptime[retained_mask] = retained_ptime
+        ptime = _solve_pseudotime_impl(
+            component,
+            method=method,
+            n_singular_vals=n_singular_vals,
+            random_seed=random_seed,
+            solver_tol=solver_tol,
+            max_iterations=max_iterations,
+            min_max_norm_ptime=min_max_norm_ptime,
+        )
         write_cell_data_artifact(
             self.zw,
             planned,
             {
                 "pseudotime": ptime,
-                "valid": retained_mask,
+                "valid": component.cells,
             },
             fingerprint_payload=True,
         )
-        if not retained_mask.all():
-            logger.warning("Unscored cells contain NaN pseudotime in the artifact")
         logger.info(
             f"Stored pseudotime scores for "
-            f"{int(retained_mask.sum())}/{len(retained_mask)} cells"
+            f"{int(component.cells.sum())}/{len(component.cells)} cells"
         )
         return planned.ref
 
@@ -2222,20 +2092,14 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             ref,
             value_name="valid",
         )
-        if source_labels is None:
-            _validate_source_sink_vector_impl(
-                source_vector[expected_valid],
-                int(expected_valid.sum()),
-                "stored source/sink vector restricted to the retained component",
-            )
-        else:
+        if source_labels is not None:
             _validate_source_sink_labels_impl(
                 source_labels.iloc[np.flatnonzero(expected_valid)].reset_index(
                     drop=True
                 ),
                 raw_sources,
                 raw_sinks,
-                "the stored retained pseudotime component",
+                "the stored pseudotime's scored component",
                 missing_from="scored component",
                 component_sizes=component_sizes,
             )
@@ -2387,8 +2251,6 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
         ledger: MemoryLedger,
         scores: np.ndarray,
         selection: ArtifactRef,
-        *,
-        invalidate_cache: bool,
     ) -> ArtifactRef:
         """Save a direction score given as a Series as a snapshot of the graph's cells.
 
@@ -2423,7 +2285,6 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             parameters={},
             inputs={"cell_selection": selection},
             source_columns=["direction"],
-            invalidate_cache=invalidate_cache,
         )
 
     @validation_scoped
@@ -2484,20 +2345,19 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 cells by ID; values of other cells are left out. A missing or
                 non-finite value leaves a cell unscored.
             beta: Strength of the penalty applied to backward graph edges.
-            solver_tol: Absolute tolerance on the Bellman residual of each
-                solved sink column. A solve stops once its largest residual
-                over all cells is at most ``solver_tol``, or half of its share
-                of the validation limit when that is smaller, independent of
-                sink size. Results are rejected when any residual exceeds
-                ``10 * solver_tol * (len(sinks) - 1)``, bounded below by
-                float32 precision and above by ``1e-3``.
-            max_iterations: Maximum number of preconditioned GMRES inner
-                iterations per sink. GMRES restart is fixed at 20.
+            solver_tol: The most that a probability may be off, beside the
+                rounding of float32.
+            max_iterations: The most iterations of GMRES for one sink, and for
+                the expected number of steps of the walk, which a map of two
+                sinks or more solves first.
 
         Returns:
             Reference to an artifact containing ``probabilities`` and ``valid``.
 
         Raises:
+            RuntimeError: If the solve cannot show that each probability is
+                within ``solver_tol``, as where the walk takes very many steps
+                to a sink.
             SourceSinkLabelsError: If no selected cell, or no cell that the
                 pseudotime or the direction scores, holds a sink label.
             TypeError: If ``direction`` is neither an artifact reference nor
@@ -2624,27 +2484,15 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             name="sink labels",
         )
         # The solve runs on the scored cells alone, so each sink needs some.
-        ordered_sinks, sink_groups = _validate_sink_groups(
-            sink_values,
-            list(requested_sink_labels),
+        groups = _sink_groups_impl(pd.Series(sink_values), requested_sink_labels)
+        mapped = _choose_mapped_cells_impl(
+            scores,
+            directed.component,
+            directed.component_sizes,
+            groups,
+            requested_sink_labels,
+            scored_cells=directed.scored_cells,
         )
-        scored_groups = set(np.unique(sink_groups[~np.isnan(scores)]).tolist())
-        unscored_sinks = [
-            sink
-            for group, sink in enumerate(ordered_sinks)
-            if group not in scored_groups
-        ]
-        if unscored_sinks:
-            raise SourceSinkLabelsError(
-                f"Sink labels were not found in {directed.scored_cells}: "
-                f"{unscored_sinks}. The graph's connected components hold "
-                f"{list(directed.component_sizes)} cells",
-                missing_sources=(),
-                missing_sinks=unscored_sinks,
-                missing_from="scored component",
-                component_sizes=directed.component_sizes,
-            )
-        mapped = _fate_map_cells_impl(scores, directed.component, sink_groups >= 0)
         sinkless = ~np.isnan(scores) & ~mapped
         if sinkless.any():
             # Only a direction score can cover a component without a sink: a
@@ -2657,9 +2505,7 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 "of the fate map"
             )
         if direction is not None and not isinstance(direction, ArtifactRef):
-            direction = self._direction_snapshot(
-                ledger, scores, stored_selection, invalidate_cache=invalidate_cache
-            )
+            direction = self._direction_snapshot(ledger, scores, stored_selection)
 
         arguments = FateMappingArguments(
             connectivity_map=graph_ref,
@@ -2711,7 +2557,8 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
             return planned.ref
         self._require_writable("run_fate_mapping")
         logger.info(f"Fate mapping: solving on graph {graph_ref.artifact_id}")
-        retained_graph = _mapped_cells_graph_impl(graph_matrix, mapped)
+        cells = _cells_by_score_impl(scores, mapped)
+        retained_graph = _graph_of_components_impl(graph_matrix, cells)
         del graph_matrix
         needed = _fate_mapping_bytes_impl(
             retained_graph.shape[0],
@@ -2731,39 +2578,35 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 item="the fate solver",
                 remedy="compute the pseudotime or the direction score on fewer cells",
             )
-        retained_scores = scores[mapped]
-        retained_sink_values = sink_values[mapped]
-        retained_probabilities, retained_valid, _ = _compute_fate_probabilities_impl(
+        # The graph was loaded for this call, so the solve may overwrite it.
+        retained_probabilities = _solve_fates_impl(
             retained_graph,
-            retained_scores,
-            retained_sink_values,
-            list(requested_sink_labels),
+            scores[cells],
+            directed.component[cells],
+            groups[cells],
+            requested_sink_labels,
             beta=beta,
             solver_tol=solver_tol,
             max_iterations=max_iterations,
-            # The graph was loaded for this call, so the solve may modify it.
-            _copy_graph=False,
         )
         probabilities = np.full(
             (n_cells, len(requested_sink_labels)),
             np.nan,
             dtype=retained_probabilities.dtype,
         )
-        valid = np.zeros(n_cells, dtype=bool)
-        probabilities[mapped] = retained_probabilities
-        valid[mapped] = retained_valid
+        probabilities[cells] = retained_probabilities
         write_cell_data_artifact(
             self.zw,
             planned,
             {
                 "probabilities": probabilities,
-                "valid": valid,
+                "valid": mapped,
             },
             fingerprint_payload=True,
         )
         logger.info(
             f"Stored fate probabilities for {len(requested_sink_labels)} sinks "
-            f"across {int(valid.sum())}/{len(valid)} cells"
+            f"across {int(mapped.sum())}/{len(mapped)} cells"
         )
         return planned.ref
 
@@ -3030,10 +2873,7 @@ class _TrajectoryOperationsMixin(_TrajectoryOperationsBase):
                 + directed.component.nbytes,
             )
             direction = self._direction_snapshot(
-                ledger,
-                scores,
-                directed.cell_selection,
-                invalidate_cache=invalidate_cache,
+                ledger, scores, directed.cell_selection
             )
         arguments = TrajectoryStatesArguments(
             connectivity_map=graph,

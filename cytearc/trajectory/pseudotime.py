@@ -1,32 +1,38 @@
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
+from scipy.linalg import eigvalsh_tridiagonal
 from scipy.sparse import csr_matrix, issparse, sparray, spmatrix
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import (
     ArpackNoConvergence,
     LinearOperator,
     aslinearoperator,
-    minres,
     svds,
 )
 
 from ..neighbors.diffusion import inverse_degree_diagonal
+from ..neighbors.graph import canonical_graph_copy
 from ..utils.arguments import (
     float_argument,
     integer_argument,
+    label_array,
     require_labels_match_their_text,
 )
+from ..utils.compute import process_thread_limit
 from ..utils.logging import logger
 from ..utils.progress import tqdmbar
 from .errors import (
     PseudotimeConvergenceError,
     SourceSinkLabelsError,
     _check_missing_from,
+    describe_component_sizes,
 )
+from .parameters import resolve_pseudotime_parameters
 
 _COMPONENT_POLICIES = ("largest", "sources", "error")
 # The seconds between the INFO records that report a running solve.
@@ -34,9 +40,18 @@ _PROGRESS_INTERVAL_SECONDS = 30.0
 # The seconds between updates of the solve's progress bar. A progress
 # observer receives every update, so the bar is not updated per product.
 _BAR_INTERVAL_SECONDS = 0.5
-# The products of SciPy's check, before MINRES iterates, that its operator is
-# symmetric.
+# The products that pba_potential takes to check that its graph is symmetric.
 _SYMMETRY_CHECK_PRODUCTS = 2
+# The largest relative error, as pba_potential bounds it, of a solution that it
+# accepts. On 68,000 random graphs whose weights spanned less than 1e16, no score of
+# an accepted potential was off by more than 3%. Weights that span more than float64
+# can hold let wrong ones pass, 1 or 2 in 1,000 graphs.
+#
+# The weakest link that a solve can follow grows with the graph. Neighbor graphs of
+# 400 to 60,000 cells, in 2 to 10 parts that single links join, are refused below
+# about 1e-13 of the other weights for each cell, and no accepted score was off by
+# more than 0.2%.
+_MOST_SOLUTION_ERROR = 0.03
 
 
 def validate_source_sink_labels(
@@ -68,17 +83,19 @@ def validate_source_sink_labels(
     if overlap:
         raise ValueError(f"Source and sink labels overlap in {context}: {overlap}")
 
-    present = set(pd.unique(labels))
-    missing_sources = [source for source in sources if source not in present]
-    missing_sinks = [sink for sink in sinks if sink not in present]
+    present = pd.Series(pd.unique(labels))
+    missing_sources = _labels_without_a_cell(present, sources)
+    missing_sinks = _labels_without_a_cell(present, sinks)
     if missing_sources or missing_sinks:
         message = (
             f"Source/sink labels were not found in {context}. "
-            f"Missing sources: {missing_sources}; missing sinks: {missing_sinks}"
+            f"Missing sources: {missing_sources}; missing sinks: {missing_sinks}; "
+            "name only labels that these cells hold"
         )
         if component_sizes is not None:
             message += (
-                f". The graph's connected components hold {list(component_sizes)} cells"
+                ". The graph's connected components have sizes "
+                f"{describe_component_sizes(component_sizes)}"
             )
         raise SourceSinkLabelsError(
             message,
@@ -89,6 +106,20 @@ def validate_source_sink_labels(
         )
 
 
+def _labels_without_a_cell(present: pd.Series, named: list[Any]) -> list[Any]:
+    """Return the ``named`` labels that match none of the distinct ``present`` ones.
+
+    The match is the one that :func:`make_source_sink_vector` marks the cells with.
+    Python's equality can find a label that it does not, such as True among
+    categories 0 and 1.
+    """
+    marked = present[present.isin(named)]
+    # Each label matches one distinct label at most, so as many of both match all.
+    if len(marked) == len(named):
+        return []
+    return [label for label in named if not marked.isin([label]).any()]
+
+
 def make_source_sink_vector(
     labels: pd.Series,
     sources: list[Any],
@@ -97,26 +128,36 @@ def make_source_sink_vector(
     """Mark sink cells 1 and source cells -1, and balance the vector over the other cells.
 
     Raises:
-        ValueError: If every cell is a source or a sink, or ``labels`` hold
-            values that would form one label but print differently, such as
-            ``1``, ``1.0`` and ``True``, or values that print alike but would
-            form separate labels, such as ``1`` and ``"1"``.
+        ValueError: If every cell is a source or a sink and their numbers
+            differ, or ``labels`` hold values that would form one label but
+            print differently, such as ``1``, ``1.0`` and ``True``, or values
+            that print alike but would form separate labels, such as ``1`` and
+            ``"1"``.
     """
     require_labels_match_their_text(labels, name="labels")
     sink_mask = labels.isin(sinks).to_numpy(dtype=bool)
     source_mask = labels.isin(sources).to_numpy(dtype=bool)
-    labeled = sink_mask | source_mask
-    if labeled.all():
-        raise ValueError(
-            "All selected cells are labeled as sources or sinks, so the "
-            "source/sink vector cannot be balanced over unlabeled cells"
-        )
+    unlabeled = ~(sink_mask | source_mask)
 
     vector = np.zeros(labels.shape[0], dtype=float)
     vector[sink_mask] = 1.0
     vector[source_mask] = -1.0
-    vector[~labeled] = -vector.sum() / int((~labeled).sum())
+    if unlabeled.any():
+        vector[unlabeled] = -vector.sum() / int(unlabeled.sum())
+    elif vector.sum() != 0.0:
+        raise ValueError(
+            "All selected cells are labeled as sources or sinks (sources: "
+            f"{source_mask.sum()}, sinks: {sink_mask.sum()}), so no unlabeled cell is "
+            "left to balance the source/sink vector; leave some cells unlabeled, or "
+            "label as many sources as sinks"
+        )
     return vector
+
+
+def _sums_to_zero(vector: np.ndarray) -> bool:
+    """Return whether a source-sink vector balances, up to the rounding of its sum."""
+    tolerance = 1e-10 * max(1.0, float(np.abs(vector).sum()))
+    return bool(np.isclose(vector.sum(), 0.0, atol=tolerance, rtol=0.0))
 
 
 def validate_source_sink_vector(
@@ -140,18 +181,17 @@ def validate_source_sink_vector(
         raise ValueError(
             f"Size mismatch between {context} ({vector.shape[0]}) and graph ({n_cells})"
         )
-    if not np.isfinite(vector).all():
+    if np.ma.is_masked(values) or not np.isfinite(vector).all():
         raise ValueError(f"{context} must contain only finite values")
 
-    tolerance = 1e-10 * max(1.0, float(np.abs(vector).sum()))
-    if not np.isclose(vector.sum(), 0.0, atol=tolerance, rtol=0.0):
+    if not _sums_to_zero(vector):
         raise ValueError(f"The values in {context} must sum to zero")
     return vector
 
 
 def pseudotime_components(
     graph: csr_matrix,
-    selected_cell_indices: np.ndarray,
+    selected_cell_indices: np.ndarray | None,
     component_policy: Literal["largest", "sources", "error"],
     *,
     source_cells: np.ndarray | None = None,
@@ -160,11 +200,11 @@ def pseudotime_components(
 
     Components are numbered by decreasing size. Components of equal size are
     numbered in the order of the smallest selected cell index that each
-    holds, then of SciPy's component labels, so component 0 is the one that
-    ``"largest"`` scores. ``"sources"`` scores the component that holds the
-    most of ``source_cells``, a boolean mask that it requires, and a tie goes
-    to the lower number. ``"error"`` refuses a graph of more than one
-    component.
+    holds, or of its first row when the indices are None, then of SciPy's
+    component labels, so component 0 is the one that ``"largest"`` scores.
+    ``"sources"`` scores the component that holds the most of
+    ``source_cells``, a boolean mask that it requires, and a tie goes to the
+    lower number. ``"error"`` refuses a graph of more than one component.
 
     Returns:
         Each cell's component number, the components' cell counts in number
@@ -172,7 +212,10 @@ def pseudotime_components(
     """
     if component_policy not in _COMPONENT_POLICIES:
         raise ValueError("component_policy must be 'largest', 'sources' or 'error'")
-    if graph.shape[0] != graph.shape[1] or graph.shape[0] != len(selected_cell_indices):
+    n_cells = graph.shape[0]
+    if graph.shape[1] != n_cells or (
+        selected_cell_indices is not None and len(selected_cell_indices) != n_cells
+    ):
         raise ValueError(
             "The graph must be square with one row per selected cell index"
         )
@@ -198,6 +241,8 @@ def pseudotime_components(
         return_labels=True,
     )
     sizes = np.bincount(labels, minlength=n_components)
+    if selected_cell_indices is None:
+        selected_cell_indices = np.arange(n_cells)
     smallest_index = np.full(n_components, np.iinfo(np.int64).max, dtype=np.int64)
     np.minimum.at(
         smallest_index,
@@ -213,7 +258,7 @@ def pseudotime_components(
     if n_components > 1 and component_policy == "error":
         raise ValueError(
             f"The selected graph has {n_components} connected components with "
-            f"sizes {list(component_sizes)}"
+            f"sizes {describe_component_sizes(component_sizes)}"
         )
     scored = 0
     if component_policy == "sources":
@@ -253,8 +298,8 @@ def pseudotime_solve_bytes(
     :func:`pba_potential`, ``method="untruncated"``, copies the graph with
     float64 weights, as a graph stored with float32 weights needs, numbers
     its components, which SciPy 1.16 does on a copy of its transpose and its
-    index arrays, and then holds MINRES's vectors and the products of each
-    step. ``method="truncated"`` builds the transposed random-walk Laplacian,
+    index arrays, and then holds the right-hand side and the vectors of the
+    solve, 21 a cell. ``method="truncated"`` builds the transposed random-walk Laplacian,
     a float64 copy of the graph and its difference from the identity, and
     ARPACK's Lanczos basis of ``max(2 * n_modes + 1, 20)`` vectors, at most
     one a cell, beside its own vectors, then the ``n_modes`` singular vectors
@@ -263,7 +308,7 @@ def pseudotime_solve_bytes(
     cells, entries = int(n_cells), int(n_entries)
     weights = 12 * entries + 4 * (cells + 1)
     if method == "untruncated":
-        return weights + max(weights + 4 * entries + 20 * cells, 25 * 8 * cells)
+        return weights + max(weights + 4 * entries + 20 * cells, 21 * 8 * cells)
     if method != "truncated":
         raise ValueError("method must be 'untruncated' or 'truncated'")
     basis = min(cells, max(2 * int(n_modes) + 1, 20))
@@ -325,9 +370,11 @@ def select_pseudotime_component(
 
 
 def random_walk_laplacian_transpose(graph: csr_matrix) -> csr_matrix:
-    degree = np.asarray(graph.sum(axis=1), dtype=float).ravel()
+    # Degrees summed in float32 round by enough to lift the null mode off zero, and
+    # with it the modes of weakly joined parts.
+    degree = np.asarray(graph.astype(np.float64).sum(axis=1)).ravel()
     if np.any(degree <= 0):
-        raise ValueError("The retained graph contains isolated cells")
+        raise ValueError("graph contains isolated cells")
     n_cells = graph.shape[0]
     inverse_degree = inverse_degree_diagonal(degree)
     identity = csr_matrix(
@@ -561,14 +608,14 @@ def truncated_pba_potential(
         * max(1.0, float(singular_values.max()))
     )
     if singular_values[0] > max(1e-8, rank_tolerance):
-        message = "The graph Laplacian does not contain the expected null mode"
+        message = (
+            "The truncated solve did not find the null mode of the graph's Laplacian, "
+            "which it can miss for some start vectors; set another random_seed"
+        )
         if solver_tol is not None:
             # A loose tolerance lets the unshifted search stop before it
             # finds the smallest singular values.
-            message += (
-                f", which the solve can miss at solver_tol={solver_tol}; lower "
-                "solver_tol or leave it unset"
-            )
+            message += f", or lower solver_tol={solver_tol} or leave it unset"
         raise ValueError(message)
     if np.any(singular_values[1:] <= rank_tolerance):
         raise ValueError(
@@ -582,6 +629,68 @@ def truncated_pba_potential(
         left_vectors
         @ (inverse_singular_values * (right_vectors.T @ source_sink).ravel())
     )
+
+
+def _conjugate_gradients(
+    matrix: Callable[[np.ndarray], np.ndarray],
+    right_hand_side: np.ndarray,
+    tolerance: float,
+    max_iterations: int,
+) -> tuple[np.ndarray, float, bool]:
+    """Solve ``A x = b`` for a symmetric positive definite ``A`` by conjugate gradients.
+
+    Each step shrinks the energy ``e.(A e)`` of the error ``e`` of ``x``. A
+    potential that is wrong across a weak link stands out there, and hardly in
+    the residual ``b - A x``.
+
+    The solve ends once the residual is at most ``tolerance`` times ``x``, by
+    their Euclidean norms. It also ends once the eigenvalue of ``A`` along ``x``,
+    ``b.x / x.x``, is so small that rounding alone leaves ``x`` more uncertain
+    than ``_MOST_SOLUTION_ERROR``.
+
+    Returns:
+        ``x``; the smallest eigenvalue of the tridiagonal matrix that the steps
+        build, which comes down to the smallest one of ``A`` along ``b``; and
+        whether the solve ended before ``max_iterations`` did.
+    """
+    least_eigenvalue = float(np.finfo(np.float64).eps) / _MOST_SOLUTION_ERROR
+    solution = np.zeros_like(right_hand_side)
+    residual = right_hand_side.copy()
+    direction = right_hand_side.copy()
+    left = float(residual @ residual)
+    along_solution = 0.0
+    steps: list[float] = []
+    ratios: list[float] = []
+    ended = False
+    for _ in range(max_iterations):
+        image = matrix(direction)
+        curvature = float(direction @ image)
+        if not curvature > 0.0:
+            # Rounding leaves nothing of the matrix along this direction.
+            return solution, 0.0, True
+        step = left / curvature
+        solution += step * direction
+        residual -= step * image
+        along_solution += step * left
+        previous, left = left, float(residual @ residual)
+        steps.append(step)
+        ratios.append(left / previous)
+        size = float(solution @ solution)
+        if (
+            left <= tolerance * tolerance * size
+            or along_solution <= least_eigenvalue * size
+        ):
+            ended = True
+            break
+        direction *= ratios[-1]
+        direction += residual
+    step_sizes, shares = np.array(steps), np.array(ratios[:-1])
+    diagonal = 1.0 / step_sizes
+    diagonal[1:] += shares / step_sizes[:-1]
+    smallest = eigvalsh_tridiagonal(
+        diagonal, np.sqrt(shares) / step_sizes[:-1], select="i", select_range=(0, 0)
+    )
+    return solution, float(smallest[0]), ended
 
 
 def pba_potential(
@@ -600,23 +709,34 @@ def pba_potential(
     ``1/2 pinv(L) R`` (Weinreb et al. 2018). The range of ``L`` is orthogonal
     to the degree vector, so ``R`` first loses its component along it, as the
     pseudoinverse drops it. ``L V = R`` is then ``L_sym (D^1/2 V) = D^1/2 R``
-    for the symmetric Laplacian ``L_sym = I - D^-1/2 W D^-1/2``, which SciPy's
-    ``minres`` solves after it checks that the operator is symmetric. The
-    potential is centered at zero, as the pseudoinverse centers it.
+    for the symmetric Laplacian ``L_sym = I - D^-1/2 W D^-1/2``. Its null mode
+    takes the eigenvalue 1, which leaves the solution as it is and makes the
+    matrix positive definite, so conjugate gradients solves it. The potential is
+    centered at zero, as the pseudoinverse centers it.
 
-    ``solver_tol`` is MINRES's ``rtol``: the solve stops once its residual
-    falls below ``solver_tol`` times the estimated norms of ``L_sym`` and of
-    its solution. None, the default, solves to machine precision.
-    ``max_iterations`` bounds the MINRES iterations, one product with
-    ``L_sym`` each, SciPy's five per cell when None. The solve advances a
-    progress bar with its products and logs their count at INFO level every
-    30 seconds.
+    The solve stops once its residual falls below ``solver_tol`` times its
+    solution. None, the default, solves to machine precision.
+    ``max_iterations`` bounds the iterations, one product with ``L_sym`` each,
+    ten per cell when None. The solve advances a progress bar with its products
+    and logs their count at INFO level every 30 seconds.
+
+    The relative error of a solution ``x`` is at most ``|r| / (w |x|)``, with its
+    residual ``r`` and the smallest eigenvalue ``w`` that the solve meets. A
+    potential whose bound is above 3% is refused. That happens where parts of a
+    graph are joined only by links too weak for float64 arithmetic: about 1e-13
+    of the other weights for each cell of the graph, such as 4e-11 among 400
+    cells and 6e-9 among 60,000.
+
+    The bound misses an error that the solve does not meet: with a set
+    ``solver_tol``, in a weakly joined part that receives less than about 100
+    times ``solver_tol`` of what the sources send. Weights that span more than
+    1e16 are beyond float64, and can let a wrong potential pass.
 
     Raises:
         TypeError: If the graph is not a SciPy sparse matrix.
         ValueError: If the graph is not square, symmetric or connected, or
-            holds isolated cells, or ``source_sink`` does not hold one finite
-            value per cell.
+            holds isolated cells, ``source_sink`` does not hold one finite
+            value per cell, or the solution is not accurate enough.
         PseudotimeConvergenceError: If the solve reaches ``max_iterations``
             before it meets ``solver_tol``.
     """
@@ -637,7 +757,7 @@ def pba_potential(
         weights = weights.astype(np.float64)
     degree = np.asarray(weights.sum(axis=1), dtype=np.float64).ravel()
     if np.any(degree <= 0):
-        raise ValueError("The retained graph contains isolated cells")
+        raise ValueError("graph contains isolated cells")
     n_components = connected_components(weights, directed=False, return_labels=False)
     if n_components > 1:
         # Each component adds a null mode to L, so the pseudoinverse would
@@ -652,14 +772,26 @@ def pba_potential(
     # The potential is linear in R, so the solve takes R scaled to a largest
     # magnitude of 1, which none of its products can overflow.
     unit = values / magnitude
-    projected = unit - degree * float(degree @ unit) / float(degree @ degree)
-    sqrt_degree = np.sqrt(degree)
-    inverse_sqrt_degree = 1.0 / sqrt_degree
-    right_hand_side = sqrt_degree * projected
+    # The unit of the weights cancels out of it, so the degrees count as shares of the
+    # largest one, except beside the weights themselves.
+    share = degree / float(degree.max())
+    projected = unit - share * float(share @ unit) / float(share @ share)
+    if np.abs(projected).max() <= n_cells * np.finfo(np.float64).eps:
+        # R lies along the degrees, and only rounding is left of it.
+        return np.zeros(n_cells)
+    sqrt_share = np.sqrt(share)
+    inverse_sqrt_degree = 1.0 / np.sqrt(degree)
+    right_hand_side = sqrt_share * projected
 
-    def symmetric_laplacian(vector: np.ndarray) -> np.ndarray:
+    volume = float(share.sum())
+
+    def laplacian(vector: np.ndarray) -> np.ndarray:
+        # The null mode, along sqrt_share, gets the eigenvalue 1 in place of 0. The
+        # right-hand side has no part along it, so the solution is the same.
         return np.asarray(
-            vector - inverse_sqrt_degree * weights.dot(inverse_sqrt_degree * vector)
+            vector
+            - inverse_sqrt_degree * weights.dot(inverse_sqrt_degree * vector)
+            + sqrt_share * (float(sqrt_share @ vector) / volume)
         )
 
     progress = _SolveProgress(
@@ -672,50 +804,328 @@ def pba_potential(
 
     def counted(vector: np.ndarray) -> np.ndarray:
         progress.add_product()
-        return symmetric_laplacian(np.asarray(vector, dtype=np.float64).ravel())
+        return laplacian(vector)
 
     logger.debug(
         f"Pseudotime scoring: solving for the untruncated potential "
         f"(cells={n_cells}, nnz={weights.nnz})"
     )
+    rounding = float(np.finfo(np.float64).eps)
+    most = 10 * n_cells if max_iterations is None else max_iterations
     converged = False
     try:
-        try:
-            solution, info = minres(
-                LinearOperator(
-                    shape=(n_cells, n_cells),
-                    matvec=counted,
-                    dtype=np.dtype(np.float64),
-                ),
-                right_hand_side,
-                # 0 solves to machine precision.
-                rtol=0.0 if solver_tol is None else solver_tol,
-                maxiter=max_iterations,
-                check=True,
-            )
-        except ValueError as exc:
-            if "non-symmetric" not in str(exc):
-                raise
+        # A symmetric A has (A b).(A b) = b.(A (A b)). The margin lets differences
+        # from rounding pass, such as those of weights in float32.
+        image = counted(right_hand_side)
+        square = float(image @ image)
+        mirrored = float(right_hand_side @ counted(image))
+        if abs(square - mirrored) > rounding ** (1 / 3) * square:
             raise ValueError(
                 "graph must be symmetric, with the same weight on each edge in "
                 "both directions"
-            ) from exc
-        converged = info == 0
+            )
+        solution, eigenvalue, converged = _conjugate_gradients(
+            counted, right_hand_side, max(solver_tol or 0.0, rounding), most
+        )
     finally:
         progress.close(converged)
+    residual = float(np.linalg.norm(right_hand_side - laplacian(solution)))
     if not converged:
-        residual = np.linalg.norm(
-            symmetric_laplacian(solution) - right_hand_side
-        ) / np.linalg.norm(right_hand_side)
         raise PseudotimeConvergenceError(
             method="untruncated",
             n_cells=n_cells,
             operator_products=progress.products,
-            # SciPy's minres stops after five iterations per cell by default.
-            max_iterations=5 * n_cells if max_iterations is None else max_iterations,
+            max_iterations=most,
             solver_tol=solver_tol,
-            relative_residual=float(residual),
+            relative_residual=residual / float(np.linalg.norm(right_hand_side)),
         )
-    potential = solution * inverse_sqrt_degree
+    size = float(np.linalg.norm(solution))
+    error = residual / (eigenvalue * size) if eigenvalue * size > 0.0 else np.inf
+    if not error <= _MOST_SOLUTION_ERROR:
+        tolerance = "" if solver_tol is None else f" at solver_tol={solver_tol:g}"
+        raise ValueError(
+            f"The bound on the potential's relative error is {error:.2g}{tolerance}, "
+            f"above the {_MOST_SOLUTION_ERROR} that pseudotime scoring accepts. "
+            + ("Lower solver_tol or leave it unset. " if tolerance else "")
+            + "One possible cause is that only links too weak for float64 arithmetic "
+            "join parts of the graph; then select the cells of one part and score them "
+            "on their own"
+        )
+    potential = solution / sqrt_share
     potential -= potential.mean()
     return np.asarray(potential * magnitude)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ScoredComponent:
+    """The connected component that a pseudotime scores, and its source-sink vector.
+
+    ``cells`` marks the component's cells among the graph's. ``graph`` is the
+    graph of those cells alone, and ``source_sink_vector`` holds a value for
+    each of them.
+    """
+
+    cells: np.ndarray
+    graph: csr_matrix
+    source_sink_vector: np.ndarray
+
+
+def choose_scored_component(
+    graph: csr_matrix,
+    source_sink: pd.Series | np.ndarray,
+    *,
+    sources: list[Any],
+    sinks: list[Any],
+    component_policy: Literal["largest", "sources", "error"],
+) -> ScoredComponent:
+    """Choose the component that a pseudotime scores, and its source-sink vector.
+
+    ``source_sink`` is a Series of the cells' labels, of which ``sources`` and
+    ``sinks`` name some, or an array of the cells' source-sink values. The
+    caller has checked it over all of the graph's cells with
+    :func:`validate_source_sink_labels` or :func:`validate_source_sink_vector`.
+    Labels are balanced over the component's cells. Values that do not sum to
+    zero there are kept, with a warning: the potential leaves out the part that
+    cannot be balanced, as the pseudoinverse does.
+
+    Raises:
+        ValueError: If the component holds fewer than 4 cells, or its
+            source-sink values are all the same.
+        SourceSinkLabelsError: If no cell of the component holds a source or
+            sink label.
+    """
+    source_cells = None
+    if component_policy == "sources":
+        source_cells = (
+            source_sink.isin(sources).to_numpy(dtype=bool)
+            if isinstance(source_sink, pd.Series)
+            else source_sink < 0
+        )
+    component, component_sizes, scored = pseudotime_components(
+        graph, None, component_policy, source_cells=source_cells
+    )
+    cells = component == scored
+    scored_graph = (graph if cells.all() else graph[cells][:, cells]).tocsr()
+    n_cells = int(scored_graph.shape[0])
+    if len(component_sizes) > 1:
+        chosen = (
+            "the component that holds the most source cells,"
+            if component_policy == "sources"
+            else "the largest component"
+        )
+        logger.warning(
+            f"The graph has {len(component_sizes)} connected components, with sizes "
+            f"{describe_component_sizes(component_sizes)}. Scoring {chosen} with "
+            f"{n_cells} cells; the other {len(cells) - n_cells} cells get NaN"
+        )
+    if n_cells < 4:
+        raise ValueError(
+            "Pseudotime scoring needs at least 4 connected cells, but the scored "
+            f"component has {n_cells}"
+        )
+    if isinstance(source_sink, pd.Series):
+        labels = source_sink.iloc[np.flatnonzero(cells)].reset_index(drop=True)
+        validate_source_sink_labels(
+            labels,
+            sources,
+            sinks,
+            "the scored component",
+            missing_from="scored component",
+            component_sizes=component_sizes,
+        )
+        vector = validate_source_sink_vector(
+            make_source_sink_vector(labels, sources, sinks),
+            n_cells,
+            "generated source/sink vector",
+        )
+    else:
+        vector = source_sink[cells]
+        if vector.min() == vector.max():
+            raise ValueError(
+                f"ss_vec has the same value, {vector[0]:g}, for each of the {n_cells} "
+                "scored cells, so it marks no source and no sink among them"
+            )
+        if not _sums_to_zero(vector):
+            logger.warning(
+                f"The values in ss_vec sum to {vector.sum():.6g} over the {n_cells} "
+                "scored cells, not to zero. They are scored without the part that "
+                "cannot be balanced there"
+            )
+    return ScoredComponent(cells, scored_graph, vector)
+
+
+def solve_pseudotime(
+    component: ScoredComponent,
+    *,
+    method: Literal["untruncated", "truncated"],
+    n_singular_vals: int | None,
+    random_seed: int | None,
+    solver_tol: float | None,
+    max_iterations: int | None,
+    min_max_norm_ptime: bool,
+) -> np.ndarray:
+    """Return the pseudotime of a graph's cells, NaN outside its scored component.
+
+    Raises:
+        ValueError: If the potential is constant or not finite.
+        PseudotimeConvergenceError: If the solve reaches ``max_iterations``
+            before it converges.
+    """
+    # A sparse solve's vector operations gain little from more BLAS threads, can take
+    # several times as long on many, and round differently on each count.
+    with process_thread_limit(1, user_api="blas"):
+        if method == "untruncated":
+            potential = pba_potential(
+                component.graph,
+                component.source_sink_vector,
+                solver_tol=solver_tol,
+                max_iterations=max_iterations,
+            )
+        else:
+            assert n_singular_vals is not None and random_seed is not None
+            n_cells = int(component.graph.shape[0])
+            n_modes = min(n_singular_vals, n_cells - 1)
+            if n_modes != n_singular_vals:
+                logger.warning(
+                    f"Reducing n_singular_vals from {n_singular_vals} to {n_modes}, "
+                    "because it must be smaller than the number of scored cells "
+                    f"({n_cells})"
+                )
+            logger.debug("Pseudotime scoring: constructing Laplacian")
+            potential = truncated_pba_potential(
+                random_walk_laplacian_transpose(component.graph),
+                n_modes,
+                random_seed,
+                component.source_sink_vector,
+                solver_tol=solver_tol,
+                max_iterations=max_iterations,
+            )
+    if not np.isfinite(potential).all():
+        raise ValueError("Pseudotime calculation produced non-finite values")
+    value_range = float(np.ptp(potential))
+    # The potential spans at least the part of the vector that it balances, so a range
+    # this far below the vector is the rounding of a potential that is zero.
+    if value_range <= 1e-10 * float(np.abs(component.source_sink_vector).max()):
+        raise ValueError("Pseudotime calculation produced a constant potential")
+    if min_max_norm_ptime:
+        potential = np.clip((potential - potential.min()) / value_range, 0.0, 1.0)
+        if not np.isfinite(potential).all():
+            raise ValueError("Pseudotime normalization produced non-finite values")
+    pseudotime = np.full(component.cells.shape[0], np.nan, dtype=float)
+    pseudotime[component.cells] = potential
+    return pseudotime
+
+
+def compute_pseudotime(
+    graph: csr_matrix,
+    *,
+    method: Literal["untruncated", "truncated"] = "untruncated",
+    n_singular_vals: int | None = None,
+    source_sink: Any = None,
+    sources: list[Any] | None = None,
+    sinks: list[Any] | None = None,
+    ss_vec: Any = None,
+    min_max_norm_ptime: bool = True,
+    random_seed: int | None = None,
+    component_policy: Literal["largest", "sources", "error"] = "largest",
+    solver_tol: float | None = None,
+    max_iterations: int | None = None,
+) -> np.ndarray:
+    """Order a graph's cells from their sources to their sinks, without a store.
+
+    The pseudotime is that of ``ds.trajectory.pseudotime``, which computes it
+    with the same code: the potential of population balance analysis (Weinreb
+    et al. 2018) on one connected component of the graph. Pass either
+    ``source_sink`` with ``sources``, ``sinks`` or both, or ``ss_vec``. The
+    graph's rows are the cells, so both are read by position.
+
+    Args:
+        graph: Symmetric neighbor graph of the cells, with finite, non-negative
+            weights. Duplicate entries are summed, and a cell's edge to itself
+            counts as a weight of the walk.
+        method: The potential, ``"untruncated"`` over all modes of the graph's
+            Laplacian or ``"truncated"`` over the smallest ones.
+        n_singular_vals: Number of smallest singular modes, including the null
+            mode, for ``method="truncated"`` only, which takes 30 when it is
+            None. A component of at most ``n_singular_vals`` cells takes one
+            fewer than its cells, with a warning.
+        source_sink: Label of each cell, such as its cluster.
+        sources: Labels of the cells where the trajectory starts.
+        sinks: Labels of the cells where it ends. The unlabeled cells balance
+            the source and sink cells.
+        ss_vec: Value of each cell, negative for sources and positive for
+            sinks, which sum to zero. Values that do not sum to zero over the
+            scored component alone are scored with a warning.
+        min_max_norm_ptime: Whether to scale the scored cells' values to
+            between 0 and 1.
+        random_seed: Seed of the truncated solve's start vector, for
+            ``method="truncated"`` only, which takes 4444 when it is None.
+        component_policy: The component to score in a disconnected graph:
+            ``"largest"``, the first of equal ones by row, ``"sources"``, the
+            one with the most source cells, or ``"error"`` to refuse the graph.
+        solver_tol: Tolerance of the solve, machine precision when None. An
+            untruncated potential that can be off by more than 3% is refused,
+            but a set tolerance can hide an error in a weakly joined part that
+            receives little of what the sources send.
+        max_iterations: Bound of the solve, ten iterations, or ten restarts of
+            the truncated solve, per cell when None.
+
+    Returns:
+        The pseudotime of each cell, NaN outside the scored component.
+
+    Raises:
+        TypeError: If ``graph`` is not a ``scipy.sparse.csr_matrix`` of real
+            numbers, or another argument has the wrong type.
+        ValueError: If the graph or another argument cannot be scored; the
+            message names it.
+        SourceSinkLabelsError: If no cell, or no cell of the scored component,
+            holds a source or sink label.
+        PseudotimeConvergenceError: If the solve reaches ``max_iterations``
+            before it converges.
+    """
+    parameters = resolve_pseudotime_parameters(
+        method=method,
+        n_singular_vals=n_singular_vals,
+        source_sink=source_sink,
+        sources=sources,
+        sinks=sinks,
+        ss_vec=ss_vec,
+        min_max_norm_ptime=min_max_norm_ptime,
+        random_seed=random_seed,
+        component_policy=component_policy,
+        solver_tol=solver_tol,
+        max_iterations=max_iterations,
+    )
+    source_labels = list(parameters["sources"])
+    sink_labels = list(parameters["sinks"])
+    graph = canonical_graph_copy(graph)
+    n_cells = int(graph.shape[0])
+    cell_values: pd.Series | np.ndarray
+    if ss_vec is None:
+        if np.shape(source_sink) != (n_cells,):
+            raise ValueError(
+                f"source_sink must hold one label for each of the graph's {n_cells} "
+                f"cells, but its shape is {np.shape(source_sink)}"
+            )
+        cell_values = pd.Series(label_array(source_sink))
+        validate_source_sink_labels(
+            cell_values, source_labels, sink_labels, "the selected cells"
+        )
+    else:
+        cell_values = validate_source_sink_vector(ss_vec, n_cells, "ss_vec")
+    component = choose_scored_component(
+        graph,
+        cell_values,
+        sources=source_labels,
+        sinks=sink_labels,
+        component_policy=parameters["component_policy"],
+    )
+    return solve_pseudotime(
+        component,
+        method=parameters["method"],
+        n_singular_vals=parameters["n_singular_vals"],
+        random_seed=parameters["random_seed"],
+        solver_tol=parameters["solver_tol"],
+        max_iterations=parameters["max_iterations"],
+        min_max_norm_ptime=parameters["min_max_norm_ptime"],
+    )

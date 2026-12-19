@@ -105,12 +105,17 @@ def label_array(labels: object) -> np.ndarray:
     """Return labels as a NumPy array, the labels of a list each of its own type.
 
     An array, or a pandas Series, Index or Categorical, gives its values as
-    they are. NumPy would cast a list to one type: ``[b"a", "a"]`` to text
+    they are, and the masked cells of a NumPy masked array give None, a missing
+    label. NumPy would cast a list to one type: ``[b"a", "a"]`` to text
     that reads ``a`` twice, ``[b"1", 1]`` to bytes, and integers above 2**53
     beside floats to floats that merge them.
     """
     import pandas as pd
 
+    if isinstance(labels, np.ma.MaskedArray) and np.ma.is_masked(labels):
+        values = np.array(labels, dtype=object)
+        values[np.ma.getmaskarray(labels)] = None
+        return values
     if isinstance(
         labels, np.ndarray | pd.Series | pd.Index | pd.api.extensions.ExtensionArray
     ):

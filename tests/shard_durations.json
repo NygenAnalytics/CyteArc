@@ -103,6 +103,8 @@
   "tests/test_composite_count_pass.py": 2.6,
   "tests/test_composite_reader.py": 18.3,
   "tests/test_composite_source_cache.py": 4.3,
+  "tests/test_compute_fate_probabilities.py": 17.3,
+  "tests/test_compute_pseudotime.py": 11.7,
   "tests/test_compute_thread_limits.py": 22.0,
   "tests/test_concurrent_writers.py": 30.7,
   "tests/test_consolidated_metadata.py": 2.2,

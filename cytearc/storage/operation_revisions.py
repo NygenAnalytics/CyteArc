@@ -187,6 +187,21 @@ def _scores_the_default_potential(
     return parameters.get("method") != "truncated"
 
 
+def _truncates_or_sets_a_tolerance(
+    kind: str, parameters: Mapping[str, Any], inputs: Mapping[str, Any]
+) -> bool:
+    """Select the pseudotimes of the truncated potential and those that set ``solver_tol``."""
+    return parameters.get("method") == "truncated" or "solver_tol" in parameters
+
+
+def _solves_for_its_sinks(
+    kind: str, parameters: Mapping[str, Any], inputs: Mapping[str, Any]
+) -> bool:
+    """Select the fate maps of two sinks or more; a single sink takes every walk."""
+    sinks = parameters.get("sinks")
+    return not (isinstance(sinks, list) and len(sinks) == 1)
+
+
 def _finite_number(value: object) -> bool:
     """Return whether a recorded value is a finite number, not a special float."""
     return (
@@ -345,6 +360,19 @@ _OPERATION_REVISIONS: dict[str, tuple[OperationRevision, ...]] = {
             applies=_chooses_its_doublet_thresholds,
         ),
     ),
+    "run_fate_mapping": (
+        OperationRevision(
+            revision=2,
+            release="1.6.0",
+            change=(
+                "No probability is off by more than solver_tol, which bounded the "
+                "residual of the solve before. Groups of cells that few or weak links "
+                "join to the rest, and cells that a much heavier link pairs, could "
+                "get wrong probabilities; affects maps of two sinks or more"
+            ),
+            applies=_solves_for_its_sinks,
+        ),
+    ),
     "run_harmony": (_HARMONY2,),
     "run_lineage_aggregation": (_EXACT_FEATURE_NEIGHBORS,),
     "run_marker_search": (
@@ -379,6 +407,21 @@ _OPERATION_REVISIONS: dict[str, tuple[OperationRevision, ...]] = {
                 "computes the earlier potential"
             ),
             applies=_scores_the_default_potential,
+        ),
+        OperationRevision(
+            revision=3,
+            release="1.6.0",
+            change=(
+                "The truncated potential sums the graph's weights in float64; sums "
+                "in float32 could score weakly joined parts in the reverse order and "
+                "refuse small components. On a component of at most "
+                "n_singular_vals + 1 cells it keeps every singular mode but the "
+                "largest, one more than before. The untruncated potential is "
+                "solved by conjugate gradients, which a solver_tol stops much "
+                "nearer to the potential of machine precision; affects pseudotimes "
+                "that record method='truncated' or a solver_tol"
+            ),
+            applies=_truncates_or_sets_a_tolerance,
         ),
     ),
     "run_statistical_testing": (_NORMALIZER_CODE,),

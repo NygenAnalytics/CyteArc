@@ -104,6 +104,7 @@ _EXPECTED_UTILS_EXPORTS = [
     "tqdmbar",
     "tqdm_params",
     "configure_output",
+    "host_output",
     "set_verbosity",
     "rescale_array",
     "clean_array",

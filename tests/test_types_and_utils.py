@@ -942,6 +942,25 @@ def test_label_array_keeps_the_type_of_each_label_of_a_list(labels, expected):
 
 
 @pytest.mark.parametrize(
+    ("labels", "expected"),
+    [
+        ([2**53 + 1, 7, 2**53], [2**53 + 1, None, 2**53]),
+        (["a", "hidden", "b"], ["a", None, "b"]),
+        ([1.5, 2.5, 3.5], [1.5, None, 3.5]),
+    ],
+)
+def test_the_masked_cells_of_a_masked_array_have_no_label(labels, expected):
+    masked = np.ma.masked_array(labels, mask=[False, True, False])
+
+    assert label_array(masked).tolist() == expected
+    codes, n_codes = categorical_label_codes(masked)
+    assert (codes[1], n_codes) == (-1, 2)
+    # The caller's array keeps its data, and one without a masked cell its type.
+    assert masked.data.tolist() == labels
+    assert label_array(np.ma.masked_array([1, 2])).dtype == np.int64
+
+
+@pytest.mark.parametrize(
     ("labels", "codes", "count"),
     [
         # A categorical keeps its categories, unused ones included, and their

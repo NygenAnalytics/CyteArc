@@ -4,6 +4,7 @@ Each error carries the numbers or labels that a caller acts on, so a caller
 reads its fields instead of parsing its message.
 """
 
+from collections import Counter
 from collections.abc import Sequence
 from typing import Any, Literal
 
@@ -27,9 +28,9 @@ def _check_missing_from(missing_from: object, component_sizes: object) -> None:
 class PseudotimeConvergenceError(RuntimeError):
     """The solve of a pseudotime's potential stopped at its bound.
 
-    ``method`` names the solve: ``"untruncated"`` for MINRES on the symmetric
-    graph Laplacian, ``"truncated"`` for the Lanczos solve of the smallest
-    singular values. The fields of the other solve are None.
+    ``method`` names the solve: ``"untruncated"`` for conjugate gradients on the
+    symmetric graph Laplacian, ``"truncated"`` for the Lanczos solve of the
+    smallest singular values. The fields of the other solve are None.
 
     Attributes:
         method: The potential that the solve computed, ``"untruncated"`` or
@@ -38,10 +39,9 @@ class PseudotimeConvergenceError(RuntimeError):
             Laplacian each.
         operator_products: The products of the graph Laplacian, or of its
             transpose, with a vector that the solve computed.
-        max_iterations: The bound that stopped the solve, on MINRES iterations
-            or on the implicit restarts of the singular value solve: the
-            caller's, or SciPy's default of five iterations or ten restarts
-            per cell.
+        max_iterations: The bound that stopped the solve, on the iterations of
+            conjugate gradients or on the implicit restarts of the singular
+            value solve: the caller's, or the default of ten per cell.
         solver_tol: The tolerance of the solve, or None for machine precision.
         relative_residual: For ``"untruncated"``, the residual of the
             symmetric system relative to its right-hand side when the solve
@@ -106,13 +106,12 @@ class PseudotimeConvergenceError(RuntimeError):
             )
         else:
             message = (
-                f"MINRES reached max_iterations={self.max_iterations} after "
+                f"The solve reached max_iterations={self.max_iterations} after "
                 f"{self.operator_products} operator products with a relative "
                 f"residual of {self.relative_residual:.1e} "
-                f"(solver_tol={self.solver_tol}). MINRES needs more iterations "
-                "the more weakly the graph's parts are joined. Raise "
-                "max_iterations, or score each weakly joined part on a graph of "
-                "its own cells."
+                f"(solver_tol={self.solver_tol}). It needs more iterations the "
+                "more weakly the graph's parts are joined. Raise max_iterations, "
+                "or score each weakly joined part on a graph of its own cells."
             )
         super().__init__(
             "Pseudotime scoring did not converge on the graph Laplacian of "
@@ -148,6 +147,20 @@ def _restore_pseudotime_convergence_error(
     error = PseudotimeConvergenceError.__new__(error_type)
     PseudotimeConvergenceError.__init__(error, **fields)
     return error
+
+
+def describe_component_sizes(sizes: Sequence[int], most: int = 10) -> str:
+    """List the sizes of a graph's components for a message, such as ``8 (2 times), 5``.
+
+    The largest come first, and at most ``most`` different sizes are listed,
+    since a fragmented graph can have thousands of components.
+    """
+    counts = sorted(Counter(sizes).items(), reverse=True)
+    listed = ", ".join(
+        str(size) if times == 1 else f"{size} ({times} times)"
+        for size, times in counts[:most]
+    )
+    return f"{listed} and smaller" if len(counts) > most else listed
 
 
 class SourceSinkLabelsError(ValueError):

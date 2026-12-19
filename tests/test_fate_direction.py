@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import cytearc.datastore._operations.trajectory as trajectory_operations
 from cytearc.graph.feature_projection import resolve_native_graph_inputs
 from cytearc.metadata.artifacts import plan_cell_data_artifact, write_cell_data_artifact
 from cytearc.metadata.selection import cell_selection_indices
@@ -247,6 +248,30 @@ def test_a_score_equal_to_the_pseudotime_directs_the_same_fate_map() -> None:
     )
 
 
+def test_a_refresh_that_fails_leaves_the_saved_map_of_a_score_in_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scored, pseudotime = _y_with_island()
+    store = scored.store
+    saved = _direct(scored, pseudotime.values)
+    snapshots = _direction_snapshots(store)
+
+    def interrupted(*_arguments: Any, **_settings: Any) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(trajectory_operations, "_solve_fates_impl", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            _direct(scored, pseudotime.values, invalidate_cache=True)
+    assert _direct(scored, pseudotime.values) == saved
+
+    # A refresh that ends takes the saved map's place, for the same score.
+    refreshed = _direct(scored, pseudotime.values, invalidate_cache=True)
+    assert refreshed != saved
+    assert _direct(scored, pseudotime.values) == refreshed
+    assert _direction_snapshots(store) == snapshots
+
+
 def test_a_score_directs_the_walk_that_a_direct_solve_predicts() -> None:
     # Branch B runs backward from the root: its cells score lower the farther
     # they lie, so the walk from the root turns away from B.
@@ -398,8 +423,8 @@ def test_a_score_missing_inside_a_scored_component_is_refused(cell: int) -> None
     with pytest.raises(
         ValueError,
         match=(
-            "Direction scores are missing or not finite for 1 cells of graph "
-            "components whose other cells they score"
+            "direction holds no finite value for 1 of the 5 cells of graph "
+            "components whose other cells have one"
         ),
     ):
         _direct(scored, values)
@@ -481,7 +506,7 @@ _ARGUMENT_REFUSALS: dict[
             "graph": scored.graph,
         },
         TypeError,
-        "Direction scores must be real numbers",
+        "direction must hold real numbers",
     ),
     "direction-booleans": (
         lambda scored: {
@@ -489,7 +514,7 @@ _ARGUMENT_REFUSALS: dict[
             "graph": scored.graph,
         },
         TypeError,
-        "Direction scores must be real numbers",
+        "direction must hold real numbers",
     ),
     "direction-too-short": (
         lambda scored: {
@@ -506,7 +531,7 @@ _ARGUMENT_REFUSALS: dict[
             "graph": scored.graph,
         },
         ValueError,
-        "Direction scores hold no finite value",
+        "direction holds no finite value$",
     ),
     "direction-constant-where-mapped": (
         lambda scored: {
@@ -534,7 +559,7 @@ _ARGUMENT_REFUSALS: dict[
     "text-snapshot-as-direction": (
         lambda scored: {"direction": scored.labels, "graph": scored.graph},
         TypeError,
-        "Direction scores must be real numbers",
+        "direction must hold real numbers",
     ),
     "direction-of-another-selection": (
         lambda scored: {
@@ -721,7 +746,7 @@ _DIRECTED_RECORD_TAMPERS: dict[
     ),
     "score-missing-inside-a-component": (
         lambda scored, ref: _rescore(scored, ref, _SPLIT_Y),
-        "Direction scores are missing or not finite for 1 cells",
+        "direction holds no finite value for 1 of the 5 cells",
     ),
     "sinks-without-a-score": (
         lambda scored, ref: _rescore(scored, ref, _ISLAND_ONLY),
@@ -930,10 +955,10 @@ def test_fate_names_what_mapping_its_fates_holds_when_that_outweighs_the_load(
     # weights, whose union holds at most 2,650 entries of an int32 index and
     # a float32 weight beside 266 int32 row pointers, 22,264 bytes. Mapping
     # the fates of 2 sinks holds it, 64 bytes for each cell and the solver's
-    # 2 * 2,650 * 12 + 265 * 280 = 137,800, more than taking the mapped
-    # cells' graph would, two more copies and 24 bytes a cell. Loading the
-    # graph holds its stored pairs and weights and their COO coordinates, 20
-    # bytes an edge, beside the directed matrix and the allowance of a read,
+    # 2,650 * 32 + 265 * 364 and twice the chances of a step between all cells,
+    # 2 * 8 * 265**2, together 1,304,860. Loading the graph holds its stored
+    # pairs and weights and their COO coordinates, 20 bytes an edge, beside the
+    # directed matrix and the allowance of a read,
     # 1,325 * 20 + 11,664 + 131,072 = 169,236 bytes, and forming the union 7 *
     # 1,325 * 8 + 5 * 1,064 = 79,520, each beside the cells' positions and
     # their labels' codes or scores, 13 or 17 bytes a cell, less than
@@ -962,14 +987,14 @@ def test_fate_names_what_mapping_its_fates_holds_when_that_outweighs_the_load(
 
     maps = _fate_maps(store)
     reads = _count_calls(monkeypatch, store, "_store_to_sparse")
-    needed = 22_264 + 64 * 265 + 137_800
+    needed = 22_264 + 64 * 265 + 1_304_860
     _set_budget(store, needed // 2)
     with pytest.raises(MemoryBudgetError) as refused:
         call()
     assert str(refused.value) == (
         f"Mapping fates of 265 cells needs about {refused.value.needed_bytes} bytes "
         "in memory for a graph of 1325 edges, but the operation limit is "
-        f"{needed // 2} bytes. Raise mem_budget to at least 1 MiB."
+        f"{needed // 2} bytes. Raise mem_budget to at least 2 MiB."
     )
     assert reads == {}
     assert _fate_maps(store) == maps
@@ -1081,11 +1106,11 @@ def test_direction_scores_keep_the_finite_values_of_whole_components() -> None:
     # The caller's values stay as they were.
     assert values[2] == 7.0
 
-    with pytest.raises(ValueError, match="for 1 cells of graph components"):
+    with pytest.raises(ValueError, match="for 1 of the 2 cells of graph components"):
         direction_scores(np.array([0.5, -1.0, 7.0, np.nan, 1.0]), None, component)
-    with pytest.raises(ValueError, match="hold no finite value"):
+    with pytest.raises(ValueError, match="^direction holds no finite value$"):
         direction_scores(np.array([1.0] * 5), np.ones(5, dtype=bool), component)
-    with pytest.raises(ValueError, match=r"5 values, not an array of shape \(5, 1\)"):
+    with pytest.raises(ValueError, match=r"5 cells, but its shape is \(5, 1\)"):
         direction_scores(np.ones((5, 1)), None, component)
     with pytest.raises(TypeError, match="not values of dtype bool"):
         direction_scores(np.ones(5, dtype=bool), None, component)

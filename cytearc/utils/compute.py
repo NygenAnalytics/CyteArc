@@ -1,4 +1,5 @@
 import itertools
+import os
 import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -200,6 +201,31 @@ def exit_thread_limit(token: int) -> None:
     """
     with _thread_limit_lock:
         _end_thread_limit(token, threading.get_ident())
+
+
+def _drop_thread_limits_of_other_threads() -> None:
+    """Keep only the forking thread's limits in a forked child, where it alone runs on.
+
+    Another thread of the parent may have held the lock, which nothing in the
+    child would release, or a limit, which nothing would end.
+    """
+    global _thread_limit_lock
+    _thread_limit_lock = threading.Lock()
+    thread = threading.get_ident()
+    for token, limit in list(_active_thread_limits.items()):
+        if limit.thread != thread:
+            del _active_thread_limits[token]
+    for other in set(_original_openmp_threads) - {thread}:
+        del _original_openmp_threads[other]
+    if _original_threads:
+        libraries = _shared_thread_pool_controller().lib_controllers
+        _apply_thread_limits(libraries, thread, openmp=False)
+        if not _active_thread_limits:
+            _original_threads.clear()
+
+
+if hasattr(os, "register_at_fork"):  # Windows has no fork.
+    os.register_at_fork(after_in_child=_drop_thread_limits_of_other_threads)
 
 
 @contextmanager

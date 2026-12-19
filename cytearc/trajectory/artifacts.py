@@ -25,23 +25,14 @@ from ..storage.types import as_zarr_array
 from .parameters import (
     AGGREGATION_ANN_PARAMETER_NAMES,
     AGGREGATION_ANN_STATIC_PARAMETER_NAMES,
+    label_parameters,
+    real_parameter,
+    require_exact_record_keys,
 )
-from ..utils.arguments import RANDOM_STATE_MAX, bool_argument, integer_argument
+from ..utils.arguments import bool_argument, integer_argument
 from ..utils.memory_budget import READ_ALLOWANCE_BYTES, MemoryBudgetError
 
 PSEUDOTIME_INPUTS = frozenset({"connectivity_map", "source_sink", "cell_selection"})
-# The potentials that a pseudotime records as its method. A record without a
-# method comes from a release before 1.4.0, which computed the truncated one.
-PSEUDOTIME_METHODS = ("untruncated", "truncated")
-# The parameters that every pseudotime records.
-PSEUDOTIME_PARAMETERS = frozenset(
-    {"sources", "sinks", "min_max_norm_ptime", "component_policy"}
-)
-# The parameters of the truncated potential, which a record holds with the
-# method "truncated" or with no method.
-PSEUDOTIME_TRUNCATED_PARAMETERS = frozenset({"n_singular_vals", "random_seed"})
-# The solver bounds that a pseudotime records only when its call set them.
-PSEUDOTIME_SOLVER_PARAMETERS = frozenset({"solver_tol", "max_iterations"})
 FATE_INPUTS = frozenset(
     {"connectivity_map", "pseudotime", "sink_labels", "cell_selection"}
 )
@@ -50,7 +41,6 @@ FATE_INPUTS = frozenset(
 FATE_DIRECTION_INPUTS = frozenset(
     {"connectivity_map", "direction", "sink_labels", "cell_selection"}
 )
-FATE_PARAMETERS = frozenset({"sinks", "beta", "solver_tol", "max_iterations"})
 # A state search records its labels and its eigen-solve's bound only when set.
 STATES_INPUTS = frozenset({"connectivity_map", "direction", "cell_selection"})
 STATES_OPTIONAL_INPUTS = frozenset({"labels"})
@@ -162,63 +152,6 @@ _MARKER_METHODS = {
 }
 
 
-def _real_parameter(
-    value: Any,
-    name: str,
-    *,
-    minimum: float | None = None,
-    maximum: float | None = None,
-    minimum_open: bool = False,
-    maximum_open: bool = False,
-) -> float:
-    if isinstance(value, bool | np.bool_) or not isinstance(
-        value,
-        int | float | np.integer | np.floating,
-    ):
-        raise TypeError(f"{name} must be a real number")
-    try:
-        resolved = float(value)
-    except OverflowError:
-        # A JSON integer beyond the float range is not a finite real.
-        raise ValueError(f"{name} must be finite") from None
-    if not np.isfinite(resolved):
-        raise ValueError(f"{name} must be finite")
-    if minimum is not None and (
-        resolved < minimum or (minimum_open and resolved == minimum)
-    ):
-        qualifier = "greater than" if minimum_open else "at least"
-        raise ValueError(f"{name} must be {qualifier} {minimum}")
-    if maximum is not None and (
-        resolved > maximum or (maximum_open and resolved == maximum)
-    ):
-        qualifier = "less than" if maximum_open else "at most"
-        raise ValueError(f"{name} must be {qualifier} {maximum}")
-    return resolved
-
-
-def _label_parameters(
-    values: Any,
-    name: str,
-    *,
-    required: bool,
-) -> tuple[Any, ...]:
-    if not isinstance(values, list | tuple):
-        raise TypeError(f"{name} must be a list")
-    labels: list[Any] = []
-    for value in values:
-        label = value.item() if isinstance(value, np.generic) else value
-        if isinstance(label, float) and not np.isfinite(label):
-            raise ValueError(f"{name} must contain finite scalar labels")
-        if not isinstance(label, str | bool | int | float):
-            raise TypeError(f"{name} must contain scalar labels")
-        if any(bool(label == existing) for existing in labels):
-            raise ValueError(f"{name} must not contain duplicate labels")
-        labels.append(label)
-    if required and not labels:
-        raise ValueError(f"{name} must contain at least one label")
-    return tuple(labels)
-
-
 def _normalization_parameters(value: Any) -> dict[str, bool]:
     if not isinstance(value, Mapping) or set(value) != {
         "log_transform",
@@ -247,116 +180,7 @@ def _normalization_method(value: Any) -> dict[str, str]:
 def _size_factor(value: Any) -> float | None:
     if value is None:
         return None
-    return _real_parameter(value, "size_factor", minimum=0.0, minimum_open=True)
-
-
-def pseudotime_method(value: Any) -> str:
-    """Return a pseudotime's method, ``"untruncated"`` or ``"truncated"``."""
-    if not isinstance(value, str) or value not in PSEUDOTIME_METHODS:
-        raise ValueError("method must be 'untruncated' or 'truncated'")
-    return value
-
-
-def pseudotime_parameter_names(parameters: Mapping[str, Any]) -> frozenset[str]:
-    """Return the parameter names that a pseudotime with ``parameters`` records.
-
-    A record names its method, and holds the parameters of the truncated
-    potential with the method ``"truncated"`` or, from a release before
-    1.4.0, without a method.
-    """
-    names = PSEUDOTIME_PARAMETERS | (PSEUDOTIME_SOLVER_PARAMETERS & parameters.keys())
-    if "method" in parameters:
-        names |= {"method"}
-        if parameters["method"] != "truncated":
-            return names
-    return names | PSEUDOTIME_TRUNCATED_PARAMETERS
-
-
-def validate_pseudotime_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate a pseudotime's parameters, recorded or requested.
-
-    ``method`` is ``"truncated"`` for a record without one. ``n_singular_vals``
-    and ``random_seed`` are None for the untruncated potential, and
-    ``solver_tol`` and ``max_iterations`` are None when absent, as a record
-    leaves them out unless its call set them.
-    """
-    require_exact_record_keys(
-        parameters, pseudotime_parameter_names(parameters), "Pseudotime parameters"
-    )
-    method = pseudotime_method(parameters.get("method", "truncated"))
-    truncated = method == "truncated"
-    sources = _label_parameters(parameters["sources"], "sources", required=False)
-    sinks = _label_parameters(parameters["sinks"], "sinks", required=False)
-    if any(bool(source == sink) for source in sources for sink in sinks):
-        raise ValueError("sources and sinks must be disjoint")
-    component_policy = parameters["component_policy"]
-    if component_policy not in {"largest", "sources", "error"}:
-        raise ValueError("component_policy must be 'largest', 'sources' or 'error'")
-    solver_tol = None
-    if "solver_tol" in parameters:
-        solver_tol = _real_parameter(
-            parameters["solver_tol"],
-            "solver_tol",
-            minimum=0.0,
-            maximum=1.0,
-            minimum_open=True,
-            maximum_open=True,
-        )
-    max_iterations = None
-    if "max_iterations" in parameters:
-        max_iterations = integer_argument(
-            parameters["max_iterations"],
-            "max_iterations",
-            minimum=1,
-        )
-    return {
-        "method": method,
-        "n_singular_vals": integer_argument(
-            parameters["n_singular_vals"],
-            "n_singular_vals",
-            minimum=2,
-        )
-        if truncated
-        else None,
-        "sources": sources,
-        "sinks": sinks,
-        "min_max_norm_ptime": bool_argument(
-            parameters["min_max_norm_ptime"],
-            "min_max_norm_ptime",
-        ),
-        "random_seed": integer_argument(
-            parameters["random_seed"],
-            "random_seed",
-            minimum=0,
-            maximum=RANDOM_STATE_MAX,
-        )
-        if truncated
-        else None,
-        "component_policy": component_policy,
-        "solver_tol": solver_tol,
-        "max_iterations": max_iterations,
-    }
-
-
-def validate_fate_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
-    require_exact_record_keys(parameters, FATE_PARAMETERS, "Fate-map parameters")
-    return {
-        "sinks": _label_parameters(parameters["sinks"], "sinks", required=True),
-        "beta": _real_parameter(parameters["beta"], "beta", minimum=0.0),
-        "solver_tol": _real_parameter(
-            parameters["solver_tol"],
-            "solver_tol",
-            minimum=0.0,
-            maximum=1.0,
-            minimum_open=True,
-            maximum_open=True,
-        ),
-        "max_iterations": integer_argument(
-            parameters["max_iterations"],
-            "max_iterations",
-            minimum=1,
-        ),
-    }
+    return real_parameter(value, "size_factor", minimum=0.0, minimum_open=True)
 
 
 def validate_states_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
@@ -370,7 +194,7 @@ def validate_states_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
         "cells_per_state": integer_argument(
             parameters["cells_per_state"], "cells_per_state", minimum=1
         ),
-        "beta": _real_parameter(parameters["beta"], "beta", minimum=0.0),
+        "beta": real_parameter(parameters["beta"], "beta", minimum=0.0),
     }
     if "max_iterations" in parameters:
         validated["max_iterations"] = integer_argument(
@@ -462,7 +286,7 @@ def validate_aggregation_parameters(parameters: Mapping[str, Any]) -> dict[str, 
             parameters["normalization_method"]
         ),
         "size_factor": _size_factor(parameters["size_factor"]),
-        "min_exp": _real_parameter(parameters["min_exp"], "min_exp", minimum=0.0),
+        "min_exp": real_parameter(parameters["min_exp"], "min_exp", minimum=0.0),
         "window_size": integer_argument(
             parameters["window_size"],
             "window_size",
@@ -484,15 +308,6 @@ def validate_aggregation_parameters(parameters: Mapping[str, Any]) -> dict[str, 
         "ann_params": _ann_parameters(parameters["ann_params"]),
         "nan_cluster_value": nan_cluster_value,
     }
-
-
-def require_exact_record_keys(
-    values: Mapping[str, Any],
-    expected: frozenset[str],
-    label: str,
-) -> None:
-    if set(values) != expected:
-        raise ValueError(f"{label} does not match its persisted contract")
 
 
 def selection_size(root: Any, selection: ArtifactRef) -> int:
@@ -1444,9 +1259,7 @@ def _feature_analysis_parameters(parameters: Mapping[str, Any]) -> dict[str, Any
             parameters["normalization_method"]
         ),
         "size_factor": _size_factor(parameters["size_factor"]),
-        "lineages": _label_parameters(
-            parameters["lineages"], "lineages", required=True
-        ),
+        "lineages": label_parameters(parameters["lineages"], "lineages", required=True),
     }
 
 
@@ -1460,7 +1273,7 @@ def validate_lineage_marker_parameters(
     )
     return {
         **_feature_analysis_parameters(parameters),
-        "min_cells": _real_parameter(
+        "min_cells": real_parameter(
             parameters["min_cells"], "min_cells", minimum=0.0, minimum_open=True
         ),
         **_fixed_methods(parameters, LINEAGE_MARKER_METHODS),
@@ -1479,7 +1292,7 @@ def validate_lineage_driver_parameters(
         **_feature_analysis_parameters(parameters),
         "include_sinks": bool_argument(parameters["include_sinks"], "include_sinks"),
         "min_cells": integer_argument(parameters["min_cells"], "min_cells", minimum=1),
-        "confidence_level": _real_parameter(
+        "confidence_level": real_parameter(
             parameters["confidence_level"],
             "confidence_level",
             minimum=0.0,
@@ -1508,8 +1321,8 @@ def validate_lineage_aggregation_parameters(
     return {
         **_feature_analysis_parameters(parameters),
         "n_bins": integer_argument(parameters["n_bins"], "n_bins", minimum=2),
-        "smoothing": _real_parameter(parameters["smoothing"], "smoothing", minimum=0.0),
-        "min_exp": _real_parameter(parameters["min_exp"], "min_exp", minimum=0.0),
+        "smoothing": real_parameter(parameters["smoothing"], "smoothing", minimum=0.0),
+        "min_exp": real_parameter(parameters["min_exp"], "min_exp", minimum=0.0),
         "z_scale": bool_argument(parameters["z_scale"], "z_scale"),
         "n_neighbours": integer_argument(
             parameters["n_neighbours"], "n_neighbours", minimum=1
@@ -1532,11 +1345,9 @@ def validate_lineage_curve_parameters(
         parameters["spline_basis"], "spline_basis", minimum=8, maximum=4096
     )
     return {
-        "lineages": _label_parameters(
-            parameters["lineages"], "lineages", required=True
-        ),
+        "lineages": label_parameters(parameters["lineages"], "lineages", required=True),
         "n_points": integer_argument(parameters["n_points"], "n_points", minimum=2),
-        "df": _real_parameter(
+        "df": real_parameter(
             parameters["df"],
             "df",
             minimum=2.0,
@@ -1559,10 +1370,10 @@ def validate_lineage_membership_parameters(
         "Lineage-membership parameters",
     )
     return {
-        "band": _real_parameter(
+        "band": real_parameter(
             parameters["band"], "band", minimum=0.0, maximum=1.0, minimum_open=True
         ),
-        "distance_score": _real_parameter(
+        "distance_score": real_parameter(
             parameters["distance_score"],
             "distance_score",
             minimum=0.0,
@@ -1586,9 +1397,9 @@ def validate_lineage_tree_parameters(
     root = (
         None
         if raw_root is None
-        else _label_parameters([raw_root], "root", required=True)[0]
+        else label_parameters([raw_root], "root", required=True)[0]
     )
-    ends = _label_parameters(parameters["ends"], "ends", required=False)
+    ends = label_parameters(parameters["ends"], "ends", required=False)
     if root is not None and any(bool(root == end) for end in ends):
         raise ValueError("The root cannot also be an end")
     return {"root": root, "ends": ends}
