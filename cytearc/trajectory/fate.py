@@ -728,53 +728,43 @@ class _AbsorbedWalk:
 def fate_solver_bytes(n_cells: int, n_entries: int, n_sinks: int) -> int:
     """Return the most bytes that :func:`solve_fates` holds beside its graph.
 
-    The call holds the walk's weights as float64, the probabilities and, for the last
-    walk, the chance of a step from each cell to each in full. Beside them, it holds the
-    larger of its two steps.
+    The call holds the walk's weights as float64, the probabilities, the basis of
+    GMRES, 17 more vectors of 8 bytes a cell and the walks between pieces. The pieces
+    of a walk take 26 bytes a cell. Each walk has at most half the cells of the one
+    before, so all pieces take at most 52 bytes a cell of the graph.
 
-    Building the walk between the pieces holds the chances to step into each piece and
-    the flows between the pieces, each of at most one entry per entry of the graph, and
-    92 bytes a cell: the pseudotime, pieces and visits of the cells, and the cells'
-    places in the pieces as sparse matrices. The chances of the last walk are held a
-    second time while they are gathered.
+    The entries of all walks between pieces are counted as twice those of the graph.
+    They were up to 1.3 times as many on graphs of 1 to 3 million cells with noise in 30
+    dimensions or with random links, and a tenth to a fifth of them on the graphs of
+    real cells that we tried. Building the walks holds less than solving them: the
+    chances to step into each piece, the flows between the pieces and 92 bytes a cell,
+    but no vectors.
 
-    A solve holds the walks between pieces, which on a graph of neighbors take fewer
-    entries together than the graph. The pieces of a walk take 26 bytes a cell, and each
-    walk has at most half the cells of the one before, so all pieces take at most 52
-    bytes a cell of the graph. Beside them are the basis of GMRES and 17 more vectors of
-    8 bytes a cell.
+    The last walk is held as the chance of a step from each cell to each, twice while
+    it is gathered.
     """
     n_cells, n_entries = int(n_cells), int(n_entries)
-    entry_bytes = 8 + _sparse_index_bytes(n_cells, n_entries)
-    last = 8 * min(n_cells, _MOST_ELIMINATED) ** 2
-    building = 2 * entry_bytes * n_entries + 92 * n_cells + last
-    solving = entry_bytes * n_entries + (52 + 8 * (_GMRES_RESTART + 1 + 17)) * n_cells
-    held = 8 * n_entries + 4 * int(n_sinks) * n_cells + last
-    return held + max(building, solving)
+    entry_bytes = 8 + 2 * (8 + _sparse_index_bytes(n_cells, n_entries))
+    cell_bytes = 4 * int(n_sinks) + 8 * (_GMRES_RESTART + 1 + 17) + 52
+    last = 16 * min(n_cells, _MOST_ELIMINATED) ** 2
+    return entry_bytes * n_entries + cell_bytes * n_cells + last
 
 
 def fate_mapping_bytes(
     n_cells: int, graph_bytes: int, n_entries: int, n_sinks: int
 ) -> int:
-    """Return the most bytes that mapping fates holds, in the larger of its two steps.
+    """Return the most bytes that mapping fates holds.
 
     The call holds a graph of at most ``graph_bytes`` throughout, beside 64
     bytes a cell: the cells' scores, components, sink labels' codes and
     groups, whether each is mapped, and the mapped cells' order, scores,
-    components and groups. Taking the mapped cells' graph holds the graph, its
-    mapped rows, at most a copy of it, their renumbered columns, and for each cell
-    SciPy's int64 position of a mapped cell and four values of the graph's index
-    type, 24 bytes a cell for int32 indices. The graph then goes, and the solve
-    holds the mapped cells' graph, at most the graph, beside what
-    :func:`fate_solver_bytes` states. The two steps never hold their work
-    together.
+    components and groups. The solve holds the mapped cells' graph, at most the
+    graph, beside what :func:`fate_solver_bytes` states. That is more than taking the
+    mapped cells' graph holds before it: the graph, at most a copy of it, the
+    renumbered columns and 24 bytes a cell.
     """
-    n_cells, n_entries = int(n_cells), int(n_entries)
-    graph_bytes = int(graph_bytes)
-    index_bytes = _sparse_index_bytes(n_cells, n_entries)
-    taking = graph_bytes + index_bytes * n_entries + (8 + 4 * index_bytes) * n_cells
     solving = fate_solver_bytes(n_cells, n_entries, n_sinks)
-    return graph_bytes + 64 * n_cells + max(taking, solving)
+    return int(graph_bytes) + 64 * int(n_cells) + solving
 
 
 def solve_fates(

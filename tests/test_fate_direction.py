@@ -954,12 +954,11 @@ def test_fate_names_what_mapping_its_fates_holds_when_that_outweighs_the_load(
     # its 5 nearest cells, 1,325 stored edges of uint32 pairs and float32
     # weights, whose union holds at most 2,650 entries of an int32 index and
     # a float32 weight beside 266 int32 row pointers, 22,264 bytes. Mapping
-    # the fates of 2 sinks holds it, 64 bytes for each cell and what building
-    # the solver takes, 2,650 * 32 + 265 * 100 and twice the chances of a step
-    # between all cells, 2 * 8 * 265**2, together 1,234,900, more than taking
-    # the mapped cells' graph would, two more copies and 24 bytes a cell. Loading
-    # the graph holds its stored pairs and weights and their COO coordinates, 20
-    # bytes an edge, beside the directed matrix and the allowance of a read,
+    # the fates of 2 sinks holds it, 64 bytes for each cell and the solver's
+    # 2,650 * 32 + 265 * 364 and twice the chances of a step between all cells,
+    # 2 * 8 * 265**2, together 1,304,860. Loading the graph holds its stored
+    # pairs and weights and their COO coordinates, 20 bytes an edge, beside the
+    # directed matrix and the allowance of a read,
     # 1,325 * 20 + 11,664 + 131,072 = 169,236 bytes, and forming the union 7 *
     # 1,325 * 8 + 5 * 1,064 = 79,520, each beside the cells' positions and
     # their labels' codes or scores, 13 or 17 bytes a cell, less than
@@ -988,7 +987,7 @@ def test_fate_names_what_mapping_its_fates_holds_when_that_outweighs_the_load(
 
     maps = _fate_maps(store)
     reads = _count_calls(monkeypatch, store, "_store_to_sparse")
-    needed = 22_264 + 64 * 265 + 1_234_900
+    needed = 22_264 + 64 * 265 + 1_304_860
     _set_budget(store, needed // 2)
     with pytest.raises(MemoryBudgetError) as refused:
         call()
