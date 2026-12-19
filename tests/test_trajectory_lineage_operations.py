@@ -1003,7 +1003,7 @@ def test_lineage_aggregation_records_the_distance_and_leaves_out_search_settings
     assert len(ignored) == 1
     assert ignored[0].category is FutureWarning
     assert str(ignored[0].message).endswith(
-        "CyteArc 1.6.0 stops accepting them; remove them: 'M', 'ef'"
+        "CyteArc 1.7.0 stops accepting them; remove them: 'M', 'ef'"
     )
     before = set(datastore.artifacts.list(kind="lineage_aggregation", from_assay="RNA"))
     with pytest.raises(
