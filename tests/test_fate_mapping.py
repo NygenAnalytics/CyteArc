@@ -926,22 +926,23 @@ def test_fate_mapping_checks_solver_memory_before_solving(
         raise AssertionError("the solve must not start")
 
     # Two sinks on the five-cell Y graph, with eight directed edges, need
-    # 8 * 8 bytes for the walk's weights, and per cell two float32
-    # probabilities and 43 float64 vectors, those of a solve: 64 + 5 * 352 =
-    # 1824 bytes. The pieces' equations would hold 2 * 8 * 12 bytes and 92 a
-    # cell, 652, less than the solve. Beside it the call holds the graph of its
-    # mapped cells, eight float64 weights with int32 indices and six int32 row
-    # pointers, 120 bytes, and 64 bytes for each of the 5 cells: 120 + 320 +
-    # 1824 = 2264. Taking the mapped cells' graph would hold another copy, its
-    # 8 columns once more and 24 bytes a cell, 272 bytes, less than the solve.
-    monkeypatch.setattr(store, "memoryBytes", 2263)
+    # 8 * 8 bytes for the walk's weights, two float32 probabilities a cell, 5 * 8,
+    # and 5 * 5 * 8 for the chances between all cells. The solve takes 12 bytes an
+    # edge, and a cell 52 bytes and 38 float64 vectors, 96 + 5 * 356 = 1876, more
+    # than building would with 2 * 8 * 12, 92 a cell and the chances once more,
+    # 852. Beside these 2180 bytes the call holds the graph of its mapped cells,
+    # eight float64 weights with int32 indices and six int32 row pointers, 120
+    # bytes, and 64 bytes for each of the 5 cells: 120 + 320 + 2180 = 2620.
+    # Taking the mapped cells' graph would hold another copy, its 8 columns once
+    # more and 24 bytes a cell, 272 bytes, less than the solve.
+    monkeypatch.setattr(store, "memoryBytes", 2619)
     monkeypatch.setattr(trajectory_operations, "_solve_fates_impl", forbidden)
-    with pytest.raises(MemoryError, match="Fate mapping needs about 2264 bytes"):
+    with pytest.raises(MemoryError, match="Fate mapping needs about 2620 bytes"):
         store.trajectory.fate(*arguments, sinks=["A", "B"])
     assert _fate_maps(store) == []
 
     monkeypatch.undo()
-    monkeypatch.setattr(store, "memoryBytes", 2264)
+    monkeypatch.setattr(store, "memoryBytes", 2620)
     ref = store.trajectory.fate(*arguments, sinks=["A", "B"])
     assert store.trajectory.load_fate(ref).valid.all()
 
@@ -949,25 +950,30 @@ def test_fate_mapping_checks_solver_memory_before_solving(
 def test_fate_mapping_bytes_count_the_larger_of_taking_the_mapped_graph_and_the_solve() -> (
     None
 ):
-    # 145 cells with a graph of 1,450 entries, 12,184 bytes, and 2 sinks: the
-    # solve holds 8 * 1,450 + 145 * (8 + 43 * 8) = 62,640 bytes, more than
-    # taking the mapped cells' graph, another copy of it, its columns and 24
-    # bytes a cell, 21,464.
-    assert fate_mapping_bytes(145, 12_184, 1_450, 2) == 12_184 + 64 * 145 + 62_640
-    # With 40 entries a cell, the pieces' equations outweigh the vectors:
-    # 8 * 5,800 + 2 * 12 * 5,800 + 145 * (8 + 92) = 200,100 bytes.
+    # 20,000 cells with a graph of 100,000 entries, 880,004 bytes, and 2 sinks: the
+    # solve holds 8 + 12 bytes an entry, 8 + 52 + 38 * 8 a cell and the chances
+    # between 500 cells, 2,000,000, more than taking the mapped cells' graph,
+    # another copy of it, its columns and 24 bytes a cell, 1,760,004.
+    solving = 20 * 100_000 + 364 * 20_000 + 2_000_000
+    assert fate_mapping_bytes(20_000, 880_004, 100_000, 2) == (
+        880_004 + 64 * 20_000 + solving
+    )
+    # With 40 entries a cell, building outweighs the vectors: 8 + 24 bytes an entry,
+    # 8 + 92 a cell and the chances between all 145 cells twice.
     graph_bytes = 8 * 5_800 + 4 * 146
+    building = 32 * 5_800 + 100 * 145 + 2 * 8 * 145**2
     assert fate_mapping_bytes(145, graph_bytes, 5_800, 2) == (
-        graph_bytes + 64 * 145 + 200_100
+        graph_bytes + 64 * 145 + building
     )
     # 1,000 cells with a graph of 2**31 entries take int64 indices beside
-    # float64 weights, 16 bytes an entry and 8 a row pointer. With 3 sinks, the
-    # solve, 8 * 2**31 + 2 * 16 * 2**31 + 1,000 * (12 + 92) bytes, outweighs
-    # taking the mapped cells' graph, 24 bytes an entry and 48 a cell.
+    # float64 weights, 16 bytes an entry and 8 a row pointer. With 3 sinks,
+    # building, 8 + 32 bytes an entry, 12 + 92 a cell and the chances between 500
+    # cells twice, outweighs taking the mapped cells' graph, 24 bytes an entry and
+    # 48 a cell.
     entries = 2**31
     graph_bytes = 16 * entries + 8 * 1_001
     assert fate_mapping_bytes(1_000, graph_bytes, entries, 3) == (
-        graph_bytes + 64 * 1_000 + 40 * entries + 104 * 1_000
+        graph_bytes + 64 * 1_000 + 40 * entries + 104 * 1_000 + 4_000_000
     )
 
 
@@ -1039,15 +1045,25 @@ def test_the_graph_of_components_in_a_new_order_holds_one_copy(dtype: type) -> N
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize("linked", ["near", "anywhere"])
-def test_solving_fates_holds_what_its_estimate_states(linked: str, dtype: type) -> None:
-    # With few links to nearby cells, the vectors of a solve hold the most. Each of
-    # many links to any cell leads to another piece, so there the equations of the
-    # pieces do.
+@pytest.mark.parametrize(
+    ("n_cells", "neighbors", "reach"),
+    [
+        # With few links to nearby cells, the vectors of a solve hold the most.
+        (4_000, 4, 40),
+        # Links to any cell lead to other pieces, so the walks between the pieces hold
+        # nearly as many entries as the graph. With few links, they count in a solve,
+        (20_000, 5, 20_000),
+        # and with many, building the first of them holds the most.
+        (4_000, 12, 4_000),
+    ],
+    ids=["vectors", "levels", "building"],
+)
+def test_solving_fates_holds_what_its_estimate_states(
+    n_cells: int, neighbors: int, reach: int, dtype: type
+) -> None:
     rng = np.random.default_rng(6)
-    n_cells, neighbors = 4_000, 4 if linked == "near" else 12
     rows = np.repeat(np.arange(n_cells), neighbors)
-    steps = rng.integers(1, 40 if linked == "near" else n_cells, len(rows))
+    steps = rng.integers(1, reach, len(rows))
     weights = rng.uniform(0.5, 1.0, len(rows))
     shape = (n_cells, n_cells)
     directed = csr_matrix((weights, (rows, (rows + steps) % n_cells)), shape=shape)
@@ -1079,4 +1095,38 @@ def test_solving_fates_holds_what_its_estimate_states(linked: str, dtype: type) 
     assert held_within_charge(held, charged)
     # The charge is close to what is held. It counts the walk's weights beside the
     # graph's, whose float32 weights they replace, and whose float64 ones they are.
-    assert held > (0.85 if dtype is np.float32 else 0.75) * charged
+    assert held > (0.8 if dtype is np.float32 else 0.75) * charged
+
+
+@pytest.mark.parametrize("dims", [2, 10, 50])
+def test_the_walks_between_pieces_of_neighbors_hold_fewer_entries_than_the_graph(
+    monkeypatch, dims: int
+) -> None:
+    # The estimate rests on it. In more dimensions, fewer neighbors of a cell are
+    # neighbors of each other, and their links lead to more pieces.
+    from scipy.spatial import cKDTree
+
+    from cytearc.trajectory import fate as fate_module
+
+    n_cells, neighbors = 3_000, 15
+    points = np.random.default_rng(2).normal(size=(n_cells, dims))
+    distances, nearest = cKDTree(points).query(points, k=neighbors + 1)
+    weights = np.exp(-distances[:, 1:] / distances[:, 1:].mean())
+    rows = np.repeat(np.arange(n_cells), neighbors)
+    directed = csr_matrix(
+        (weights.ravel(), (rows, nearest[:, 1:].ravel())), shape=(n_cells, n_cells)
+    )
+    graph = csr_matrix(directed.maximum(directed.T))
+    ends = np.arange(n_cells) % 50 == 0
+    monkeypatch.setattr(fate_module, "_MOST_ELIMINATED", 1)
+
+    walk = fate_module._AbsorbedWalk(
+        fate_module._make_transition(graph.copy(), points[:, 0], ends, 1.0), ends
+    )
+
+    entries, cells = [], []
+    while (walk := walk._between) is not None:
+        entries.append(walk._steps[0].size)
+        cells.append(int(walk._transient.sum()))
+    assert len(entries) >= 3 and cells[0] > n_cells / 10
+    assert sum(entries) < graph.nnz

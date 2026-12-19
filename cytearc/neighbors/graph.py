@@ -728,7 +728,8 @@ def canonical_graph_copy(graph: csr_matrix) -> csr_matrix:
     if csr_symmetry_error(graph.indptr, graph.indices, graph.data, True):
         raise ValueError(
             "graph must be symmetric, with the same weight on each edge in both "
-            "directions; (graph + graph.T) / 2 removes differences due to rounding"
+            "directions. Load a stored graph with symmetric=True in ds.graph.load. "
+            "Take (graph + graph.T) / 2 only where the directions differ by rounding"
         )
     return graph
 

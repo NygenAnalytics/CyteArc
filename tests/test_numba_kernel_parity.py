@@ -389,8 +389,7 @@ def test_fate_support_check_accepts_self_loops_and_rejects_directed() -> None:
         assert check(directed.indptr, directed.indices, None, True) == 2
 
 
-@pytest.mark.parametrize("descending", [False, True])
-def test_fate_ordered_sweeps_match_triangular_solve(descending):
+def test_fate_sweep_matches_triangular_solve() -> None:
     transition = np.array(
         [
             [0, 0.2, 0.3, 0.1, 0.4, 0],
@@ -405,55 +404,86 @@ def test_fate_ordered_sweeps_match_triangular_solve(descending):
     graph = csr_matrix(transition)
     absorbing = np.array([False, False, True, False, False, True])
     residual = np.array([2.0, -1.0, 0.5, 3.0, -2.0, 1.5])
-    permutation = np.array([2, 5, 4, 3, 1, 0] if descending else [2, 5, 0, 1, 3, 4])
-    system = np.eye(6) - transition
-    expected = np.empty(6)
-    expected[permutation] = solve_triangular(
-        system[np.ix_(permutation, permutation)],
-        residual[permutation],
-        lower=True,
-    )
+    start = np.array([0.5, 4.0, -1.0, 2.0, 1.0, 3.0])
+    inner = np.flatnonzero(~absorbing)
+    system = (np.eye(6) - transition)[inner]
+    # Each cell takes the new values of the cells before it, and the old ones of the
+    # cells after it and of those that end the walk, which stay.
+    old = residual[inner] - system[:, absorbing] @ start[absorbing]
+    old -= np.triu(system[:, inner], 1) @ start[inner]
+    expected = start.copy()
+    expected[inner] = solve_triangular(np.tril(system[:, inner]), old, lower=True)
 
-    for kernel in (fate._ordered_sweep, fate._ordered_sweep.py_func):
-        actual = np.full(6, np.nan)
-        kernel(
-            graph.data,
-            graph.indices,
-            graph.indptr,
-            absorbing,
-            residual,
-            actual,
-            descending,
-        )
+    for kernel in (fate._sweep, fate._sweep.py_func):
+        actual = start.copy()
+        kernel(graph.data, graph.indices, graph.indptr, absorbing, residual, actual)
         np.testing.assert_allclose(actual, expected, rtol=1e-14, atol=1e-14)
-        np.testing.assert_array_equal(actual[[2, 5]], residual[[2, 5]])
 
 
-@pytest.mark.parametrize("strong", [0.0, 0.25, 0.6])
+@pytest.mark.parametrize("strong", [0.1, 0.25, 0.6])
 def test_fate_pieces_match_connected_components_over_strong_links(strong):
     rng = np.random.default_rng(7)
     links = np.triu(rng.uniform(0.05, 1.0, (60, 60)) * (rng.random((60, 60)) < 0.05), 1)
     links += links.T
     absorbing = np.arange(60) % 10 == 3
     largest = links.max(axis=1)
-    kept = (links > 0) & (links >= strong * np.maximum.outer(largest, largest))
+    kept = (links > 0) & (links > strong * np.maximum.outer(largest, largest))
     kept[absorbing] = kept[:, absorbing] = False
-    count, expected = connected_components(
-        csr_matrix(kept)[~absorbing][:, ~absorbing], directed=False
-    )
+    count, expected = connected_components(csr_matrix(kept), directed=False)
+    sizes = np.bincount(expected)
     weights = links.sum(axis=1)
     walk = csr_matrix(links / np.where(weights > 0, weights, 1.0)[:, None])
 
-    # Pieces may hold every cell here, so each takes its whole component.
+    # Pieces may hold every cell here, so each takes its whole component. Cells alone
+    # in theirs join another piece or none.
     for kernel in (fate._grow_pieces, fate._grow_pieces.py_func):
-        actual = kernel(
-            walk.data, walk.indices, walk.indptr, absorbing, weights, 60, strong
+        pieces, _, found = kernel(
+            walk.data, walk.indices, walk.indptr, absorbing, 60, strong
         )
-        np.testing.assert_array_equal(actual < 0, absorbing)
-        inner = actual[~absorbing]
-        assert len(np.unique(inner)) == count
+        assert (pieces[absorbing] == -1).all()
+        grown = sizes[expected] > 1
+        assert grown.sum() > 20 and (pieces[grown] >= 0).all()
         np.testing.assert_array_equal(
-            inner[:, None] == inner[None, :], expected[:, None] == expected[None, :]
+            pieces[grown][:, None] == pieces[grown],
+            expected[grown][:, None] == expected[grown],
+        )
+        assert found == pieces.max() + 1 >= np.count_nonzero(sizes > 1)
+
+
+@pytest.mark.parametrize("n_cells", [0, 1, 5])
+def test_fate_elimination_matches_a_dense_solve(n_cells):
+    rng = np.random.default_rng(3)
+    chances = rng.dirichlet(np.ones(n_cells + 1), n_cells).reshape(n_cells, n_cells + 1)
+    residual = rng.normal(size=n_cells)
+    expected = np.linalg.solve(np.eye(n_cells) - chances[:, :-1], residual)
+
+    for eliminate, substitute in (
+        (fate._eliminate, fate._substitute),
+        (fate._eliminate.py_func, fate._substitute.py_func),
+    ):
+        taken, values = chances.copy(), residual.copy()
+        eliminate(taken)
+        substitute(taken, values)
+        np.testing.assert_allclose(values, expected, rtol=1e-13)
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_fate_step_differences_match_a_matrix_product(seed):
+    rng = np.random.default_rng(seed)
+    chances = rng.dirichlet(np.ones(9), 9) * (rng.random((9, 9)) < 0.5)
+    walk, absorbing = csr_matrix(chances), rng.random(9) < 0.3
+    values, remainders = rng.normal(size=9), 1e-18 * rng.normal(size=9)
+    expected = chances.sum(axis=1) * values - chances @ values
+    expected[absorbing] = 0.0
+    arguments = (walk.data, walk.indices, walk.indptr, absorbing, values)
+
+    for plain, exact in (
+        (fate._step_differences, fate._exact_step_differences),
+        (fate._step_differences.py_func, fate._exact_step_differences.py_func),
+    ):
+        np.testing.assert_allclose(plain(*arguments), expected, rtol=0, atol=1e-15)
+        np.testing.assert_allclose(
+            exact(*arguments, remainders), expected, rtol=0, atol=1e-15
         )
 
 

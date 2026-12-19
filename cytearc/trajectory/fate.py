@@ -5,7 +5,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from scipy.sparse import csr_matrix, diags
-from scipy.sparse.linalg import LinearOperator, gmres, splu
+from scipy.sparse.linalg import LinearOperator, gmres
 
 from ..neighbors.graph import _sparse_index_bytes, canonical_graph_copy
 from ..utils.arguments import label_array, require_labels_match_their_text
@@ -17,11 +17,12 @@ from .parameters import validate_fate_parameters
 from .pseudotime import pseudotime_components
 
 _GMRES_RESTART = 20
-# The most pieces of cells that the coarse system of a walk holds, so that its
-# factorization stays small.
-_MOST_PIECES = 4096
-# A link joins two cells into one piece when it carries at least this share of the
-# largest link of each of them.
+# A walk of at most this many transient cells is solved by elimination.
+_MOST_ELIMINATED = 500
+# The most cells that grow into one piece, which is a cell of the next smaller walk.
+_PIECE_CELLS = 8
+# A link joins two cells into one piece when each of them takes it more often than this
+# share of its likeliest step.
 _STRONG_LINK = 0.25
 # A solve gives up once this many restarts of GMRES together do not halve its residual.
 _STALLED_RESTARTS = 5
@@ -289,9 +290,9 @@ def choose_mapped_cells(
 def cells_by_score(scores: np.ndarray, mapped: np.ndarray) -> np.ndarray:
     """Return the ``mapped`` cells by rising score, the order that a fate map solves in.
 
-    The sweeps of the solve follow the pseudotime. In this order they run straight
-    through memory, where neighbors of similar pseudotime lie close together, which
-    takes half the time of an arbitrary order.
+    The sweeps of a solve run through the cells in their order. In this one, neighbors
+    of similar pseudotime lie close together in memory, which saves about a quarter of
+    the time that an arbitrary order takes.
     """
     cells = np.flatnonzero(mapped)
     return np.asarray(cells[np.argsort(scores[cells], kind="stable")])
@@ -354,44 +355,27 @@ def _make_transition(
 
 
 @njit(cache=True)
-def _link_weights(
-    data: np.ndarray,
-    indices: np.ndarray,
-    indptr: np.ndarray,
-) -> np.ndarray:
-    """Return the weight of each cell's links to other cells, over the graph's largest."""
-    largest = 0.0
-    for value in data:
-        largest = max(largest, float(value))
-    weights = np.zeros(indptr.shape[0] - 1)
-    for row in range(weights.shape[0]):
-        for offset in range(indptr[row], indptr[row + 1]):
-            if indices[offset] != row:
-                weights[row] += data[offset] / largest
-    return weights
-
-
-@njit(cache=True)
 def _step_differences(
     data: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     absorbing: np.ndarray,
     values: np.ndarray,
-    out: np.ndarray,
-) -> None:
-    """Write how far each transient cell's value lies above the mean after one step.
+) -> np.ndarray:
+    """Return how far each transient cell's value lies above the mean after one step.
 
     The mean is taken over differences between cells. A group of cells that the
     walk rarely leaves holds nearly one value, whose small differences one minus
     the sum of a row would lose to rounding. Absorbing cells get 0.
     """
+    differences = np.zeros(absorbing.shape[0])
     for row in range(absorbing.shape[0]):
-        total = 0.0
         if not absorbing[row]:
+            total = 0.0
             for offset in range(indptr[row], indptr[row + 1]):
                 total += data[offset] * (values[row] - values[indices[offset]])
-        out[row] = total
+            differences[row] = total
+    return differences
 
 
 @njit(cache=True, inline="always")
@@ -427,17 +411,17 @@ def _exact_step_differences(
     absorbing: np.ndarray,
     values: np.ndarray,
     remainders: np.ndarray,
-    out: np.ndarray,
-) -> None:
-    """Write what :func:`_step_differences` does, in twice the precision of a float.
+) -> np.ndarray:
+    """Return what :func:`_step_differences` does, in twice the precision of a float.
 
     Each value has a remainder, what it lost to rounding. On a walk of 1e12 steps,
     an error of 1e-6 in the values shows as one of 1e-18 in these differences, which
     is less than the rounding of a single term.
     """
+    differences = np.zeros(absorbing.shape[0])
     for row in range(absorbing.shape[0]):
-        total = lost = 0.0
         if not absorbing[row]:
+            total = lost = 0.0
             for offset in range(indptr[row], indptr[row + 1]):
                 col = indices[offset]
                 difference, rest = _exact_sum(values[row], -values[col])
@@ -445,12 +429,13 @@ def _exact_step_differences(
                 term, rounded = _exact_product(data[offset], difference)
                 total, carried = _exact_sum(total, term)
                 lost += carried + rounded + data[offset] * rest
-        out[row] = total + lost
+            differences[row] = total + lost
+    return differences
 
 
 @njit(cache=True)
 def _add_correction(
-    absorbing: np.ndarray,
+    transient: np.ndarray,
     values: np.ndarray,
     remainders: np.ndarray,
     correction: np.ndarray,
@@ -461,42 +446,75 @@ def _add_correction(
     that are far too large and then taken back would otherwise leave large values
     and remainders that cancel, with the differences between cells lost to rounding.
     """
-    for cell in range(absorbing.shape[0]):
-        if not absorbing[cell]:
+    for cell in range(transient.shape[0]):
+        if transient[cell]:
             total, lost = _exact_sum(values[cell], correction[cell])
             values[cell], remainders[cell] = _exact_sum(total, remainders[cell] + lost)
 
 
 @njit(cache=True)
-def _ordered_sweep(
+def _sweep(
     data: np.ndarray,
     indices: np.ndarray,
     indptr: np.ndarray,
     absorbing: np.ndarray,
     residual: np.ndarray,
-    out: np.ndarray,
-    descending: bool,
+    values: np.ndarray,
 ) -> None:
-    """Apply one Gauss-Seidel sweep to the equations of a walk.
+    """Give one transient cell after the other the value that its equation asks for.
 
-    Transient cells are visited from the last to the first, or from the first,
-    and use values already updated earlier in the sweep. Absorbing cells keep
-    their residual.
+    This is a Gauss-Seidel sweep: a cell takes its ``residual`` and the mean of the
+    newest values that its steps lead to.
     """
-    n_cells = absorbing.shape[0]
-    for row in range(n_cells):
-        if absorbing[row]:
-            out[row] = residual[row]
-    for step in range(n_cells):
-        row = n_cells - 1 - step if descending else step
-        if absorbing[row]:
-            continue
-        value = residual[row]
-        for offset in range(indptr[row], indptr[row + 1]):
-            col = indices[offset]
-            if absorbing[col] or (col > row if descending else col < row):
-                value += data[offset] * out[col]
-        out[row] = value
+    for row in range(absorbing.shape[0]):
+        if not absorbing[row]:
+            value = residual[row]
+            for offset in range(indptr[row], indptr[row + 1]):
+                value += data[offset] * values[indices[offset]]
+            values[row] = value
+
+
+@njit(cache=True)
+def _eliminate(chances: np.ndarray) -> None:
+    """Take the cells out of a small walk one after the other, in place.
+
+    ``chances`` holds a row per transient cell, and a column for each of them and for
+    the end of the walk. What led to a cell that is taken out leads on to where the walk
+    goes from there. The chance to leave a cell is the sum of the chances that lead away
+    from it, not one minus the chance to stay. Nothing is subtracted, so the walk may
+    take any number of steps. A cell that it cannot leave gets its residual alone.
+    """
+    for cell in range(chances.shape[0]):
+        leaving = chances[cell, cell + 1 :].sum()
+        chances[cell, cell] = 1.0 / leaving if leaving > 0.0 else 1.0
+        chances[cell, cell + 1 :] *= chances[cell, cell]
+        for row in range(cell + 1, chances.shape[0]):
+            chances[row, cell + 1 :] += chances[row, cell] * chances[cell, cell + 1 :]
+
+
+@njit(cache=True)
+def _substitute(chances: np.ndarray, values: np.ndarray) -> None:
+    """Turn the residuals of a walk into its values, in place, after :func:`_eliminate`."""
+    n_cells = values.shape[0]
+    for cell in range(n_cells):
+        values[cell] += chances[cell, :cell] @ values[:cell]
+        values[cell] *= chances[cell, cell]
+    for cell in range(n_cells - 1, -1, -1):
+        values[cell] += chances[cell, cell + 1 : n_cells] @ values[cell + 1 :]
+
+
+@njit(cache=True, inline="always")
+def _chance(
+    data: np.ndarray,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    row: int,
+    col: int,
+) -> float:
+    """Return the chance of a step from one cell to another, 0 where no link leads there."""
+    first, end = indptr[row], indptr[row + 1]
+    offset = first + np.searchsorted(indices[first:end], col)
+    return data[offset] if offset < end and indices[offset] == col else 0.0
 
 
 @njit(cache=True)
@@ -505,33 +523,40 @@ def _grow_pieces(
     indices: np.ndarray,
     indptr: np.ndarray,
     absorbing: np.ndarray,
-    weights: np.ndarray,
     most_cells: int,
     strong: float,
-) -> np.ndarray:
-    """Return the number of the piece that each transient cell falls into.
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Return each cell's piece and its visits there, and the number of pieces.
 
-    Each piece grows from the last free cell, over links that carry at least
-    ``strong`` of the largest link of both cells, the last of them first, up to
-    ``most_cells``. A group of cells that hangs on the others by weak links thus
-    keeps pieces of its own. The cells left over between full pieces, in pieces of
-    up to an eighth of that size, go to the full piece on their strongest such link.
-    Without this, large graphs leave so many that the pieces have to grow far larger,
-    and a map of 3 million cells took three times as long. Absorbing cells get -1.
+    A piece grows from the last free cell, up to ``most_cells``, over links that both
+    cells take more often than ``strong`` of their likeliest step. A group of cells
+    that hangs on the others by weak links thus keeps pieces of its own. A cell that
+    stays alone joins the cell that its likeliest step leads to, so that each piece has
+    two cells or more. Absorbing cells stay outside, in piece -1, as do the lone cells
+    whose likeliest step ends the walk.
+
+    The visits tell how often a walk that stays in the piece for long comes to each of
+    its cells. It takes a link about as often in either direction, so where a step to a
+    neighbor is twice as likely as the step back, it visits the neighbor twice as often.
     """
     n_cells = absorbing.shape[0]
-    largest = np.zeros(n_cells)
+    # An absorbing cell takes no link often enough for a piece.
+    likeliest = np.where(absorbing, np.inf, 0.0)
+    nearest = np.full(n_cells, -1, dtype=np.int64)
     for row in range(n_cells):
         for offset in range(indptr[row], indptr[row + 1]):
-            largest[row] = max(largest[row], weights[row] * data[offset])
+            if data[offset] > likeliest[row]:
+                col = indices[offset]
+                likeliest[row] = data[offset]
+                nearest[row] = -1 if absorbing[col] else col
     pieces = np.full(n_cells, -1, dtype=np.int64)
-    sizes = np.zeros(n_cells, dtype=np.int64)
+    visits = np.zeros(n_cells)
     queue = np.empty(most_cells, dtype=np.int64)
     count = 0
     for start in range(n_cells - 1, -1, -1):
-        if absorbing[start] or pieces[start] >= 0:
+        if pieces[start] >= 0:
             continue
-        pieces[start] = count
+        pieces[start], visits[start] = count, 1.0
         queue[0] = start
         head, tail = 0, 1
         while head < tail and tail < most_cells:
@@ -541,32 +566,29 @@ def _grow_pieces(
                 col = indices[offset]
                 if (
                     tail < most_cells
-                    and not absorbing[col]
                     and pieces[col] < 0
-                    and weights[row] * data[offset]
-                    >= strong * max(largest[row], largest[col])
+                    and data[offset] > strong * likeliest[row]
                 ):
-                    pieces[col] = count
-                    queue[tail] = col
-                    tail += 1
-        sizes[count] = tail
-        count += 1
-
+                    back = _chance(data, indices, indptr, col, row)
+                    if back > strong * likeliest[col]:
+                        pieces[col] = count
+                        visits[col] = visits[row] * data[offset] / back
+                        queue[tail] = col
+                        tail += 1
+        if tail > 1:
+            count += 1
+        else:
+            pieces[start], visits[start] = -1, 0.0
     for row in range(n_cells - 1, -1, -1):
-        if absorbing[row] or sizes[pieces[row]] > most_cells // 8:
-            continue
-        strongest = 0.0
-        for offset in range(indptr[row], indptr[row + 1]):
-            col = indices[offset]
-            link = weights[row] * data[offset]
-            if (
-                not absorbing[col]
-                and sizes[pieces[col]] > most_cells // 8
-                and link > strongest
-                and link >= strong * max(largest[row], largest[col])
-            ):
-                strongest, pieces[row] = link, pieces[col]
-    return pieces
+        near = nearest[row]
+        if pieces[row] < 0 and near >= 0:
+            if pieces[near] < 0:
+                pieces[near], visits[near] = count, 1.0
+                count += 1
+            pieces[row] = pieces[near]
+            there = _chance(data, indices, indptr, near, row)
+            visits[row] = visits[near] * there / likeliest[row]
+    return pieces, visits, count
 
 
 class _AbsorbedWalk:
@@ -575,130 +597,69 @@ class _AbsorbedWalk:
     The equation of a transient cell states how far its value lies above the mean
     value after one step of the walk: by 0 for the chance to end at one of the
     absorbing cells, and by 1 for the expected number of steps. GMRES solves the
-    equations with two levels of preconditioning. Two Gauss-Seidel sweeps, from the
-    last cell to the first and back, settle neighbors. A coarse system of pieces of
-    cells settles what varies slowly, along a trajectory or between groups that few
-    links join. Each cell counts in its piece by the weight of its links, in
-    proportion to which a walk visits the cells of a group.
+    equations with a preconditioner of several levels. What varies slowly, along a
+    trajectory or between groups that few links join, has nearly one value within a
+    small piece of cells. The flows between the pieces make up a smaller walk, which is
+    solved in the same way, piece by piece, until few cells are left, which are taken
+    out of the walk one by one. A sweep over the cells then settles neighbors.
     """
 
-    def __init__(
-        self,
-        transition: csr_matrix,
-        weights: np.ndarray,
-        absorbing: np.ndarray,
-    ) -> None:
-        self._transition = transition
-        self._absorbing = absorbing
-        self._transient = np.flatnonzero(~absorbing)
-        self._piece, self._n_pieces = self._pieces(weights)
-        self._weights = weights[self._transient]
-        self._coarse = self._coarse_factor()
-
-    def _pieces(self, weights: np.ndarray) -> tuple[np.ndarray, int]:
-        """Return each transient cell's piece, and their number.
-
-        There are at most ``_MOST_PIECES`` of them where the links allow it.
-        """
-        walk = self._transition
-        n_transient = self._transient.size
-        for strong in (_STRONG_LINK, 0.0):
-            most_cells = max(2, math.ceil(n_transient / _MOST_PIECES))
-            while True:
-                grown = _grow_pieces(
-                    walk.data,
-                    walk.indices,
-                    walk.indptr,
-                    self._absorbing,
-                    weights,
-                    most_cells,
-                    strong,
-                )
-                kept, pieces = np.unique(grown[self._transient], return_inverse=True)
-                if kept.size <= _MOST_PIECES:
-                    return pieces, kept.size
-                if most_cells >= n_transient:
-                    break
-                most_cells *= 2
-        return pieces, kept.size
-
-    def _coarse_factor(self) -> Any:
-        """Factor the equations of the pieces, or return None where they are singular.
-
-        Each diagonal entry is the sum of what leaves the piece, not one minus
-        what stays, which would round a small chance to leave away.
-        """
-        n_cells = self._absorbing.size
-        members = csr_matrix(
-            (np.ones(self._transient.size), (self._transient, self._piece)),
-            shape=(n_cells, self._n_pieces),
+    def __init__(self, transition: csr_matrix, absorbing: np.ndarray) -> None:
+        self._steps = (
+            transition.data,
+            transition.indices,
+            transition.indptr,
+            absorbing,
         )
-        gathered = csr_matrix(
-            (self._weights, (self._piece, self._transient)),
-            shape=(self._n_pieces, n_cells),
-        )
-        equations = gathered @ (self._transition @ members)
-        equations = equations - diags(equations.diagonal())
-        absorbed = self._transition @ self._absorbing.astype(np.float64)
-        leaving = np.ravel(equations.sum(axis=1)) + self._totals(absorbed)
-        equations = diags(leaving) - equations
-        try:
-            # Links between pieces go both ways, so an ordering for symmetric
-            # matrices fills the factor the least.
-            return splu(
-                equations.tocsc(),
-                permc_spec="MMD_AT_PLUS_A",
-                options={"SymmetricMode": True},
+        self._transient = ~absorbing
+        self._between: _AbsorbedWalk | None = None
+        if np.count_nonzero(self._transient) <= _MOST_ELIMINATED:
+            steps = transition[self._transient]
+            self._chances = np.column_stack(
+                [steps[:, self._transient].toarray(), steps @ absorbing]
             )
-        except RuntimeError:
-            # A numerically singular coarse system only weakens the
-            # preconditioner, so the smoothing sweeps are used alone.
-            return None
-
-    def _totals(self, values: np.ndarray) -> np.ndarray:
-        """Add up the values of the cells of each piece, by the cells' weights."""
-        return np.bincount(
-            self._piece,
-            weights=self._weights * values[self._transient],
-            minlength=self._n_pieces,
-        )
+            _eliminate(self._chances)
+            return
+        grown, visits, count = _grow_pieces(*self._steps, _PIECE_CELLS, _STRONG_LINK)
+        # The pieces take the order of their last cells. The cells outside of them make
+        # up the last cell of the next walk, which is its absorbing one.
+        self._piece: np.ndarray = count - 1 - grown
+        cells, shape = np.arange(absorbing.size), (count + 1, absorbing.size)
+        self._gathered = csr_matrix((visits, (self._piece, cells)), shape)
+        pieces = csr_matrix((np.ones(cells.size), (cells, self._piece)), shape[::-1])
+        flows = self._gathered @ (transition @ pieces)
+        flows = csr_matrix(flows - diags(flows.diagonal()))
+        flows.sort_indices()
+        leaving = np.ravel(flows.sum(axis=1))
+        # A piece that the walk cannot leave gets its residual alone.
+        leaving[leaving == 0.0] = 1.0
+        for matrix in (flows, self._gathered):
+            matrix.data /= np.repeat(leaving, np.diff(matrix.indptr))
+        self._between = _AbsorbedWalk(flows, np.arange(count + 1) == count)
 
     def _apply(self, values: np.ndarray) -> np.ndarray:
-        """Return the left-hand sides of the equations, and absorbing cells as they are."""
-        values = np.asarray(values, dtype=np.float64).ravel()
-        walk = self._transition
-        out = np.empty_like(values)
-        _step_differences(
-            walk.data, walk.indices, walk.indptr, self._absorbing, values, out
-        )
-        out[self._absorbing] = values[self._absorbing]
-        return out
-
-    def _sweep(self, residual: np.ndarray, *, descending: bool) -> np.ndarray:
-        walk = self._transition
-        out = np.empty_like(residual)
-        _ordered_sweep(
-            walk.data,
-            walk.indices,
-            walk.indptr,
-            self._absorbing,
-            residual,
-            out,
-            descending,
-        )
-        return out
+        """Return the left-hand sides of the equations, 0 for absorbing cells."""
+        return np.asarray(_step_differences(*self._steps, values))
 
     def _precondition(self, residual: np.ndarray) -> np.ndarray:
-        residual = np.asarray(residual, dtype=np.float64).ravel()
-        correction = self._sweep(residual, descending=True)
-        if self._coarse is not None:
-            remainder = residual - self._apply(correction)
-            coarse = self._coarse.solve(self._totals(remainder))
-            if np.isfinite(coarse).all():
-                correction[self._transient] += coarse[self._piece]
-        remainder = residual - self._apply(correction)
-        correction += self._sweep(remainder, descending=False)
-        return correction
+        """Return about the values whose equations have this ``residual``.
+
+        Absorbing cells have neither a residual nor a value here. The walk between the
+        pieces takes two rounds of its own preconditioner. With one, the errors of all
+        levels add up, and GMRES takes about twice as many iterations.
+        """
+        if self._between is None:
+            values = np.zeros_like(residual)
+            found = residual[self._transient]
+            _substitute(self._chances, found)
+            values[self._transient] = found
+            return values
+        between, totals = self._between, self._gathered @ residual
+        values = between._precondition(totals)
+        values += between._precondition(totals - between._apply(values))
+        values = np.asarray(values[self._piece])
+        _sweep(*self._steps, residual, values)
+        return values
 
     def solve(
         self,
@@ -720,14 +681,14 @@ class _AbsorbedWalk:
             The values, the largest residual over its limit, at most 1 for a
             solve that succeeded, and the iterations that it took.
         """
-        walk = self._transition
+        shape = (values.size, values.size)
         # Kept on the walk, these would form a reference cycle with it, which holds
         # its arrays until Python's cyclic collector runs.
-        operator = LinearOperator(walk.shape, matvec=self._apply, dtype=np.float64)
+        operator = LinearOperator(shape, matvec=self._apply, dtype=np.float64)
         preconditioner = LinearOperator(
-            walk.shape, matvec=self._precondition, dtype=np.float64
+            shape, matvec=self._precondition, dtype=np.float64
         )
-        remainders, residual = np.zeros_like(values), np.empty_like(values)
+        remainders = np.zeros_like(values)
         iterations = 0
         excesses: list[float] = []
 
@@ -736,16 +697,8 @@ class _AbsorbedWalk:
             iterations += 1
 
         while True:
-            _exact_step_differences(
-                walk.data,
-                walk.indices,
-                walk.indptr,
-                self._absorbing,
-                values,
-                remainders,
-                residual,
-            )
-            residual[self._transient] = above - residual[self._transient]
+            differences = _exact_step_differences(*self._steps, values, remainders)
+            residual = np.where(self._transient, above - differences, 0.0)
             excess = float(np.max(np.abs(residual) / limit))
             if excess <= 1.0 or iterations >= max_iterations:
                 return values, excess, iterations
@@ -769,26 +722,35 @@ class _AbsorbedWalk:
                 # This mode makes maxiter count inner iterations, not restart cycles.
                 callback_type="legacy",
             )
-            _add_correction(self._absorbing, values, remainders, correction)
+            _add_correction(self._transient, values, remainders, correction)
 
 
 def fate_solver_bytes(n_cells: int, n_entries: int, n_sinks: int) -> int:
     """Return the most bytes that :func:`solve_fates` holds beside its graph.
 
-    The call holds the walk's weights as float64 and the probabilities throughout,
-    and the larger of its two steps. Building the equations of the pieces holds the
-    walk's chances to step into each piece and those equations, each of at most one
-    entry per entry of the graph, beside 92 bytes a cell: the pseudotime, pieces
-    and weights of the cells, and the cells' places in the pieces as sparse
-    matrices. A solve holds the basis of GMRES and 22 more vectors of 8 bytes a
-    cell. The factor of the equations is left out, since the pieces stay at most
-    ``_MOST_PIECES`` for any number of cells.
+    The call holds the walk's weights as float64, the probabilities and, for the last
+    walk, the chance of a step from each cell to each in full. Beside them, it holds the
+    larger of its two steps.
+
+    Building the walk between the pieces holds the chances to step into each piece and
+    the flows between the pieces, each of at most one entry per entry of the graph, and
+    92 bytes a cell: the pseudotime, pieces and visits of the cells, and the cells'
+    places in the pieces as sparse matrices. The chances of the last walk are held a
+    second time while they are gathered.
+
+    A solve holds the walks between pieces, which on a graph of neighbors take fewer
+    entries together than the graph. The pieces of a walk take 26 bytes a cell, and each
+    walk has at most half the cells of the one before, so all pieces take at most 52
+    bytes a cell of the graph. Beside them are the basis of GMRES and 17 more vectors of
+    8 bytes a cell.
     """
     n_cells, n_entries = int(n_cells), int(n_entries)
-    index_bytes = _sparse_index_bytes(n_cells, n_entries)
-    building = 2 * (8 + index_bytes) * n_entries + 92 * n_cells
-    solving = (_GMRES_RESTART + 1 + 22) * 8 * n_cells
-    return 8 * n_entries + 4 * int(n_sinks) * n_cells + max(building, solving)
+    entry_bytes = 8 + _sparse_index_bytes(n_cells, n_entries)
+    last = 8 * min(n_cells, _MOST_ELIMINATED) ** 2
+    building = 2 * entry_bytes * n_entries + 92 * n_cells + last
+    solving = entry_bytes * n_entries + (52 + 8 * (_GMRES_RESTART + 1 + 17)) * n_cells
+    held = 8 * n_entries + 4 * int(n_sinks) * n_cells + last
+    return held + max(building, solving)
 
 
 def fate_mapping_bytes(
@@ -856,17 +818,13 @@ def solve_fates(
     if absorbing.all():
         return np.asarray(np.eye(n_solved + 1, dtype=np.float32)[groups])
     pseudotime = _normalize_pseudotime(scores)
-    weights = _link_weights(graph.data, graph.indices, graph.indptr)
     transition = _make_transition(graph, pseudotime, absorbing, beta)
     probabilities = np.zeros((n_cells, n_solved + 1), dtype=np.float32)
     last = np.ones(n_cells, dtype=np.float64)
     # The norms of GMRES can overflow on a walk that is too long. The excess of each
     # solve judges what comes out.
-    with (
-        process_thread_limit(1, user_api="blas"),
-        np.errstate(over="ignore", invalid="ignore"),
-    ):
-        walk = _AbsorbedWalk(transition, weights, absorbing)
+    with process_thread_limit(1, user_api="blas"), np.errstate(all="ignore"):
+        walk = _AbsorbedWalk(transition, absorbing)
         # The equations hold to within 1/2, so twice these steps is no fewer than the
         # walk takes.
         steps, excess, iterations = walk.solve(

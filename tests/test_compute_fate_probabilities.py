@@ -154,6 +154,14 @@ def _with_duplicates(
     return csr_matrix(graph), pseudotime[cells], labels[cells]
 
 
+@pytest.fixture(params=["eliminated", "in-levels"])
+def each_way(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Solve walks of few cells by elimination, as they are, and piece by piece."""
+    if request.param == "in-levels":
+        monkeypatch.setattr(fate_module, "_MOST_ELIMINATED", 1)
+    return str(request.param)
+
+
 # Values derived by hand
 
 # What a link keeps of its weight when the pseudotime drops along it by a
@@ -223,6 +231,7 @@ _DERIVED: dict[str, tuple[csr_matrix, Any, str, float, Any]] = {
 }
 
 
+@pytest.mark.usefixtures("each_way")
 @pytest.mark.parametrize("case", _DERIVED)
 def test_the_chances_derived_by_hand(case):
     graph, pseudotime, text, beta, expected = _DERIVED[case]
@@ -242,6 +251,7 @@ def test_the_chances_derived_by_hand(case):
     np.testing.assert_allclose(exact, expected, rtol=0.0, atol=1e-14)
 
 
+@pytest.mark.usefixtures("each_way")
 @pytest.mark.parametrize("link", [1.0, 0.1, 1e-2, 1e-4, 1e-8, 1e-12])
 @pytest.mark.parametrize("later", [False, True], ids=["same-time", "later"])
 def test_groups_that_hang_on_a_weak_link_are_right(link, later):
@@ -257,6 +267,7 @@ def test_groups_that_hang_on_a_weak_link_are_right(link, later):
     np.testing.assert_allclose(computed, expected, rtol=0.0, atol=1e-6 + _ROUNDING)
 
 
+@pytest.mark.usefixtures("each_way")
 @pytest.mark.parametrize("weight", [1.0, 1e4, 1e8, 1e12, 1e16])
 def test_cells_that_a_heavy_link_pairs_are_right(weight):
     graph, pseudotime, labels = _with_duplicates(weight)
@@ -292,7 +303,7 @@ def _random_walk_problem(seed: int) -> tuple[csr_matrix, np.ndarray, np.ndarray,
 
 
 @pytest.mark.parametrize("solver_tol", [0.3, 1e-2, 1e-4, 1e-6])
-def test_no_probability_is_off_by_more_than_the_tolerance(solver_tol):
+def test_no_probability_is_off_by_more_than_the_tolerance(each_way, solver_tol):
     worst = 0.0
     for seed in range(60):
         graph, pseudotime, labels, beta = _random_walk_problem(seed)
@@ -308,9 +319,113 @@ def test_no_probability_is_off_by_more_than_the_tolerance(solver_tol):
         worst = max(worst, float(np.abs(computed - exact).max()))
 
     assert worst <= solver_tol + _ROUNDING
-    # The solves do stop at the tolerance, and do not all end at the rounding.
-    if solver_tol > 1e-6:
+    # Solves in levels stop at the tolerance, and do not all end at the rounding.
+    if each_way == "in-levels" and solver_tol > 1e-6:
         assert worst > 1e-3 * solver_tol
+
+
+# Walks that stay in many groups of cells for long
+
+
+def _thin_branches() -> tuple[csr_matrix, np.ndarray, np.ndarray]:
+    """Return cells along thin branches, linked by the distance over one width.
+
+    Cells in sparse stretches hang on the others by links many orders lighter.
+    """
+    rng = np.random.default_rng(5)
+    n_cells = 1000
+    branch, along = rng.integers(0, 4, n_cells), rng.random(n_cells)
+    ways = rng.normal(size=(4, 3))
+    ways /= np.linalg.norm(ways, axis=1, keepdims=True)
+    cells = along[:, None] * ways[branch] + np.where(branch[:, None] > 0, ways[0], 0)
+    cells += rng.normal(0.0, 0.02, cells.shape)
+    apart = np.linalg.norm(cells[:, None] - cells, axis=2)
+    tenth = np.sort(apart, axis=1)[:, [10]]
+    weights = np.exp(-((apart / np.median(tenth)) ** 2) / (2 * 0.3**2))
+    weights[(apart > tenth) & (apart > tenth.T)] = 0.0
+    np.fill_diagonal(weights, 0.0)
+    labels = np.where((branch > 0) & (along > 0.9), np.array(list("xABC"))[branch], "x")
+    return csr_matrix(weights), along + (branch > 0), labels
+
+
+def _with_small_parts() -> tuple[csr_matrix, np.ndarray, np.ndarray]:
+    """Return the tissue beside 40 components of 12 cells with a sink cell each."""
+    tissue, pseudotime, labels = _tissue(300)
+    rng = np.random.default_rng(1)
+    part, n_parts = np.ones((12, 12)) - np.eye(12), 40
+    ends = np.full((n_parts, 12), "x", dtype=object)
+    ends[:, 0] = rng.choice(["A", "B"], n_parts)
+    return (
+        block_diag([tissue, *[part] * n_parts], format="csr"),
+        np.append(pseudotime, rng.uniform(0.2, 1.8, 12 * n_parts)),
+        np.append(labels, ends),
+    )
+
+
+def _with_one_way_out() -> tuple[csr_matrix, np.ndarray, np.ndarray]:
+    """Return 60 groups of 8 cells that leave over a cell beside the sinks alone.
+
+    That cell hardly ever steps back to its group, whose link to it weighs 1e-6.
+    """
+    rng = np.random.default_rng(2)
+    n_groups = 60
+    firsts = 9 * np.arange(n_groups)
+    inside = [(a, b) for a in range(8) for b in range(a)]
+    edges = [firsts[:, None] + pair for pair in inside] + [firsts[:, None] + (0, 8)]
+    edges += [np.column_stack((firsts[1:] + 3, firsts[:-1] + 5))]
+    weights = [np.ones(n_groups * len(inside)), np.full(2 * n_groups - 1, 1e-6)]
+    for side in (0, 2):
+        sinks = 9 * n_groups + side + rng.integers(0, 2, n_groups)
+        edges.append(np.column_stack((firsts + 8, sinks)))
+        weights.append(rng.uniform(0.5, 1.5, n_groups))
+    n_cells = 9 * n_groups + 4
+    labels = np.append(np.full(9 * n_groups, "x"), list("AABB"))
+    graph = _symmetric(np.concatenate(edges), n_cells, np.concatenate(weights))
+    return graph, rng.random(n_cells), labels
+
+
+def _rising_weights() -> tuple[csr_matrix, np.ndarray, np.ndarray]:
+    """Return the tissue with weights that rise by a factor of 5 from cell to cell.
+
+    They rise along the pseudotime and start again after eight cells, so that hardly
+    any link is strong for both of its cells.
+    """
+    graph, pseudotime, labels = _tissue(700)
+    factors = csr_matrix(np.diag(5.0 ** (np.argsort(np.argsort(pseudotime)) % 8)))
+    scaled = factors @ graph @ factors
+    return csr_matrix(scaled + scaled.T), pseudotime, labels
+
+
+_LINGERING = {
+    "thin-branches": _thin_branches,
+    "more-pairs-than-single-cells": lambda: _with_duplicates(1e6, 380),
+    "small-parts": _with_small_parts,
+    "one-way-out": _with_one_way_out,
+    "rising-weights": _rising_weights,
+}
+
+
+@pytest.mark.parametrize("case", _LINGERING)
+def test_walks_that_linger_in_many_groups_are_solved_in_few_iterations(
+    monkeypatch, case
+):
+    graph, pseudotime, labels = _LINGERING[case]()
+    sinks = [sink for sink in "ABC" if sink in labels]
+    monkeypatch.setattr(fate_module, "_MOST_ELIMINATED", 20)
+    solves, levels = _Solves(monkeypatch), []
+    start = fate_module._AbsorbedWalk.__init__
+
+    def counted(walk: Any, *arguments: Any) -> None:
+        levels.append(0)
+        start(walk, *arguments)
+
+    monkeypatch.setattr(fate_module._AbsorbedWalk, "__init__", counted)
+    computed = _probabilities(graph, pseudotime, labels, sinks)
+
+    assert len(levels) >= 3
+    expected = _exact(graph, pseudotime, labels, sinks)
+    np.testing.assert_allclose(computed, expected, rtol=0.0, atol=1e-6 + _ROUNDING)
+    assert max(iterations for _, _, iterations in solves.seen) <= 60
 
 
 # Relations between maps
@@ -328,6 +443,7 @@ def _probabilities(
     )
 
 
+@pytest.mark.usefixtures("each_way")
 @pytest.mark.parametrize("solver_tol", [1e-6, 0.5])
 def test_the_probabilities_of_a_cell_are_shares_of_one(solver_tol):
     # What a solve leaves of 1 is slightly below 0 in about one of 20 problems.
@@ -661,6 +777,21 @@ def test_a_graph_may_hold_any_real_type(dtype):
     )
 
 
+@pytest.mark.parametrize(("dtype", "weight"), [(bool, 1), (np.uint8, 200)])
+def test_entries_of_a_link_add_up_beyond_what_their_type_holds(dtype, weight):
+    # The second link of the path has two entries each way, which weigh twice as much.
+    columns = [1, 0, 2, 2, 1, 1, 3, 2, 4, 3]
+    weights = np.full(len(columns), weight, dtype=dtype)
+    graph = csr_matrix((weights, columns, [0, 1, 4, 7, 9, 10]), shape=(5, 5))
+
+    computed = _probabilities(graph, range(5), list("AxxxB"))
+
+    summed = _path(range(5), 5, [1.0, 2.0, 1.0, 1.0])
+    np.testing.assert_array_equal(
+        computed, _probabilities(summed, range(5), list("AxxxB"))
+    )
+
+
 @pytest.mark.parametrize(
     "holds",
     [pd.Categorical, pd.Index, zarr.array, lambda labels: labels.tolist()],
@@ -880,18 +1011,18 @@ def _refusal(*arguments: Any, **settings: Any) -> str:
 
 def test_a_walk_too_long_to_follow_is_refused_with_what_to_change():
     # The pseudotime rises to the middle of the path from both sinks, and a walk
-    # climbs back out of there about once in 1e12 steps.
+    # climbs back out of there about once in 1e27 steps.
     path = _path(range(41), 41)
     pseudotime = 1.0 - np.abs(np.linspace(-1.0, 1.0, 41))
     labels = ["A"] + ["x"] * 39 + ["B"]
 
-    refusal = _refusal(path, pseudotime, labels, beta=40.0)
+    refusal = _refusal(path, pseudotime, labels, beta=80.0)
 
     pattern = (
         r"Fate mapping cannot confirm its probabilities to solver_tol=1e-06: those of "
         r"sink 'A' can still be off by (\S+) after (\d+) iterations\. From some cells, "
         r"the walk takes about (\S+) steps to a sink\. A strong bias against earlier "
-        r"cells \(beta=40\) makes a walk long, and so do links far weaker than the "
+        r"cells \(beta=80\) makes a walk long, and so do links far weaker than the "
         r"others where they alone join parts of the graph\. To confirm them, lower "
         r"beta, leave out such links or raise solver_tol"
     )
@@ -899,31 +1030,31 @@ def test_a_walk_too_long_to_follow_is_refused_with_what_to_change():
     assert found is not None, refusal
     bound, iterations, steps = map(float, found.groups())
     assert 1e-6 < bound <= 1.0
-    exact_steps = _ends_of_walk(_walk(path, pseudotime, 40.0), labels, ["A", "B"])[1]
+    exact_steps = _ends_of_walk(_walk(path, pseudotime, 80.0), labels, ["A", "B"])[1]
     assert exact_steps.max() / 2 < steps < 4 * exact_steps.max()
     # It gives up long before the 1,000 iterations that it may take.
-    assert iterations < 200
-    # Of a walk of 1e19 steps, float64 cannot even tell the number, which no tolerance
-    # of the probabilities changes.
-    refusal = _refusal(path, pseudotime, labels, beta=60.0)
+    assert iterations < 400
+    # Of a walk of 1e77 steps, two floats cannot even tell the number, which no
+    # tolerance of the probabilities changes.
+    refusal = _refusal(path, pseudotime, labels, beta=200.0)
     assert "the expected number of steps of the walk was not solved after" in refusal
     assert refusal.endswith("To confirm them, lower beta or leave out such links")
     # What it names helps.
-    computed = _probabilities(path, pseudotime, labels, beta=20.0)
+    computed = _probabilities(path, pseudotime, labels, beta=40.0)
     np.testing.assert_allclose(
         computed,
-        _exact(path, pseudotime, labels, ["A", "B"], 20.0),
+        _exact(path, pseudotime, labels, ["A", "B"], 40.0),
         rtol=0.0,
         atol=1e-6 + _ROUNDING,
     )
 
 
 def test_groups_that_hang_on_far_too_weak_a_link_are_refused():
-    graph, pseudotime, labels = _with_groups(1e-20, later=False)
+    graph, pseudotime, labels = _with_groups(1e-40, later=False)
 
     assert "leave out such links" in _refusal(graph, pseudotime, labels)
     # Without those links, the groups are components that reach no sink.
-    graph.data[graph.data < 1e-19] = 0.0
+    graph.data[graph.data < 1e-39] = 0.0
     computed = _probabilities(graph, pseudotime, labels)
     np.testing.assert_array_equal(np.isnan(computed[:, 0]), labels == "group")
 
@@ -986,6 +1117,7 @@ class _Solves:
 def test_the_bound_holds_for_a_solve_that_is_cut_short(monkeypatch, seed):
     # The steps are solved in full, and then the chances of A for 1 to 25
     # iterations. Their bound is the excess over the limit times the tolerance.
+    monkeypatch.setattr(fate_module, "_MOST_ELIMINATED", 1)
     graph, pseudotime, labels, beta = _random_walk_problem(seed)
     labels = np.where(labels == "C", "A", np.where(labels == "D", "B", labels))
     # The solver takes the cells by their pseudotime, so its values are in that order.
@@ -1176,18 +1308,20 @@ def test_a_call_frees_its_walk_without_the_cyclic_collector(monkeypatch, setting
         walks.append(weakref.ref(walk))
 
     monkeypatch.setattr(fate_module._AbsorbedWalk, "__init__", watched)
-    cells = _tissue()
+    cells, refused = _with_groups(1.0, later=False), False
     gc.disable()
     try:
         try:
             _probabilities(*cells, **settings)
         except RuntimeError:
-            assert settings
+            refused = True
         alive = [walk() is not None for walk in walks]
     finally:
         gc.enable()
 
-    assert alive == [False]
+    assert refused == bool(settings)
+    # The walk of the cells and the one between its pieces.
+    assert alive == [False, False]
 
 
 # BLAS threads
@@ -1201,10 +1335,11 @@ def test_a_solve_runs_on_one_blas_thread_whatever_its_caller_has_set(monkeypatch
         return gmres(*arguments, **settings)
 
     monkeypatch.setattr(fate_module, "gmres", watched)
+    cells = _with_groups(1.0, later=False)
     with raised_threads(blas=3):
-        _probabilities(*_tissue())
+        _probabilities(*cells)
         after_a_result = blas_threads()
-        _refusal(*_tissue(), max_iterations=1)
+        _refusal(*cells, max_iterations=1)
         after_an_error = blas_threads()
 
     assert len(during) >= 3 and all(threads == {1} for threads in during)

@@ -1102,13 +1102,15 @@ _REFUSED: dict[str, tuple[Any, dict[str, Any], type[Exception], str]] = {
         _changed(1, 3, 1.0),
         _LABELED,
         ValueError,
-        "graph must be symmetric",
+        "^graph must be symmetric, with the same weight on each edge in both "
+        r"directions\. Load a stored graph with symmetric=True in ds\.graph\.load\. "
+        r"Take \(graph \+ graph\.T\) / 2 only where the directions differ by rounding$",
     ),
     "edge-of-two-weights": (
         _changed(1, 2, 1.0 + 1e-15),
         _LABELED,
         ValueError,
-        r"graph must be symmetric, .*; \(graph \+ graph\.T\) / 2 removes differences",
+        "graph must be symmetric",
     ),
     "missing-weight": (
         _both_ways(np.nan),
