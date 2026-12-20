@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING
 from .._facade import lazy_facade as _lazy_facade
 
 if TYPE_CHECKING:
+    from ..features.enrichment.aucell import compute_aucell as compute_aucell
     from ..features.genomic.annotation import (
         link_regions_to_genes as link_regions_to_genes,
         read_gene_annotation as read_gene_annotation,
@@ -63,6 +64,7 @@ __all__ = [
     "RankingDatabase",
     "binding_cistromes",
     "cistromes_from_motifs",
+    "compute_aucell",
     "connection_specificity",
     "gc_content",
     "gene_programs",
@@ -99,6 +101,7 @@ __getattr__, __dir__ = _lazy_facade(
         "RankingDatabase": ".databases",
         "binding_cistromes": ".cistromes",
         "cistromes_from_motifs": ".cistromes",
+        "compute_aucell": "..features.enrichment.aucell",
         "connection_specificity": ".specificity",
         "gc_content": "..features.genomic.sequence",
         "gene_programs": ".programs",

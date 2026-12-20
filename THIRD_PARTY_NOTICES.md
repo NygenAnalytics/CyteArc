@@ -328,6 +328,7 @@ CyteArc is copyright Nygen Analytics AB and is licensed under the BSD 3-Clause L
   Supplemental Table S1 and the artifact-prone positions of Laricchia et al. (2022), Genome Research
   32:569-582, doi:10.1101/gr.276013.121, and the RNA-DNA differences of Bar-Yaacov et al. (2013),
   Genome Research 23:1789-1796, doi:10.1101/gr.161265.113, as lists of positions and alleles.
+- **AUCell** (<https://bioconductor.org/packages/AUCell>), GPL-3: `tests/data/aucell/bioconductor_1_32_0_scores.csv` holds the scores that AUCell 1.32.0, on R 4.5.3, computed for the made-up cells and gene sets that `tests/test_compute_aucell.py` defines. CyteArc holds none of AUCell's code and was written without reading it.
 - **pacmap** (<https://github.com/YingfanWang/PaCMAP>), Apache-2.0: `tests/data/localmap/pacmap_0_9_1_reference.npz` holds 400 cells in four Gaussian clusters of 12 dimensions, which `scripts/export_localmap_golden.py` draws with NumPy, with the neighbor pairs, gradients and layouts that pacmap 0.9.1's own functions compute from them; `pacmap_0_9_1_reference.json` records the versions that produced them.
 - **cellsnp-lite** (<https://github.com/single-cell-genetics/cellsnp-lite>), Apache-2.0:
   `tests/data/variants/cellsnp_lite/` holds the first 60 records and the first 40 cells of

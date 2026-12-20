@@ -1562,10 +1562,11 @@ class _FeatureOperationsMixin(_FeatureOperationsBase):
     ) -> ArtifactRef:
         """Score weighted gene sets from streamed normalized RNA counts.
 
-        Targets are matched to active feature names without case sensitivity. Sources
-        with fewer than ``tmin`` matched non-zero edges are removed. Results are
-        written to the assay's enrichment group and returned lazily. On a store
-        merged from sources that measured different genes, as its feature columns
+        A target matches the active feature of the same name or, when there is
+        none, the one whose name differs only in case. Sources with fewer than
+        ``tmin`` matched non-zero edges are removed. Results are written to the
+        assay's enrichment group and returned lazily. On a store merged from
+        sources that measured different genes, as its feature columns
         ``measured_in_<source>`` record, the genes of ``features`` that some source
         of the selected cells did not measure are left out, through a feature
         selection of the others, with a warning that names them, and each cell's
@@ -1604,6 +1605,7 @@ class _FeatureOperationsMixin(_FeatureOperationsBase):
             the prepared network, whose digest hashes only the retained edges. It
             assumes the stored count matrix is immutable.
         """
+        tmin = integer_argument(tmin, "tmin", minimum=1)
         log_transform = bool_argument(log_transform, "log_transform")
         invalidate_cache = bool_argument(invalidate_cache, "invalidate_cache")
         from ...features.enrichment.net import prepare_network
@@ -1730,9 +1732,10 @@ class _FeatureOperationsMixin(_FeatureOperationsBase):
         """Score gene sets by recovery among each cell's top-ranked RNA features.
 
         AUCell ranks every feature selected by ``features`` from raw counts. Network
-        weights are ignored. Targets are matched without case sensitivity, then
-        sources with fewer than ``tmin`` matched targets are removed. On a store
-        merged from sources that measured different genes, as its feature columns
+        weights are ignored. A target matches the feature of the same name or, when
+        there is none, the one whose name differs only in case. Sources with fewer
+        than ``tmin`` matched targets are then removed. On a store merged from
+        sources that measured different genes, as its feature columns
         ``measured_in_<source>`` record, the genes of ``features`` that some source
         of the selected cells did not measure are left out, through a feature
         selection of the others, with a warning that names them.
@@ -1766,6 +1769,8 @@ class _FeatureOperationsMixin(_FeatureOperationsBase):
             network, whose digest hashes only the retained edges. It assumes the
             stored count matrix is immutable.
         """
+        tmin = integer_argument(tmin, "tmin", minimum=1)
+        tie_seed = integer_argument(tie_seed, "tie_seed", minimum=0)
         invalidate_cache = bool_argument(invalidate_cache, "invalidate_cache")
         from ...features.enrichment.aucell import (
             build_gene_set_index,
@@ -1928,6 +1933,7 @@ class _FeatureOperationsMixin(_FeatureOperationsBase):
             ValueError: If no selected peak was measured by every source of
                 the selected cells.
         """
+        tmin = integer_argument(tmin, "tmin", minimum=1)
         invalidate_cache = bool_argument(invalidate_cache, "invalidate_cache")
         from scipy.sparse import csc_matrix
 

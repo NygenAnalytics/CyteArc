@@ -142,7 +142,7 @@ def test_prepare_network_detects_duplicate_and_ambiguous_matches():
 
 def test_prepare_network_drops_ambiguous_targets_by_default():
     # 10x GRCh38 feature tables repeat symbols such as GGT1 under two ids.
-    names = np.array(["GGT1", "CD3D", "ggt1", "CD3E", "MATR3", "MATR3"])
+    names = np.array(["GGT1", "CD3D", "GGT1", "CD3E", "MATR3", "MATR3"])
     indices = np.array([10, 11, 12, 13, 14, 15])
     net = pd.DataFrame(
         {
@@ -288,7 +288,7 @@ def _legacy_prepare(
     weighted: bool,
     ambiguous_targets: str = "drop",
 ) -> tuple:
-    """Prepare a network one edge at a time, as prepare_network did before.
+    """Prepare a network one edge at a time, the reference of prepare_network.
 
     Argument checks are left out: the generated networks pass them.
     """
@@ -324,12 +324,14 @@ def _legacy_prepare(
             raise ValueError("Weighted network contains no non-zero edges")
     else:
         frame["weight"] = 1.0
-    positions: dict[str, list[int]] = {}
+    same: dict[str, list[int]] = {}
+    in_any_case: dict[str, list[int]] = {}
     for position, name in enumerate(np.asarray(active_feature_names)):
-        positions.setdefault(str(name).upper(), []).append(position)
+        same.setdefault(str(name), []).append(position)
+        in_any_case.setdefault(str(name).upper(), []).append(position)
     matched_rows, matched_indices, ambiguous = [], [], set()
     for row_index, target in zip(frame.index, frame["target"], strict=True):
-        matches = positions.get(str(target).upper(), [])
+        matches = same.get(str(target)) or in_any_case.get(str(target).upper(), [])
         if not matches:
             continue
         if len(matches) > 1:
@@ -435,7 +437,18 @@ _TEXTS = [
     "1.0",
     "Set",
 ]
-_FEATURES = ["GeneA", "geneb", "STRASSE", "Straße", "FISH", "ix", "ǅ", "x y", "1"]
+_FEATURES = [
+    "GeneA",
+    "genea",
+    "geneb",
+    "STRASSE",
+    "Straße",
+    "FISH",
+    "ix",
+    "ǅ",
+    "x y",
+    "1",
+]
 
 
 def _generated_networks(seed: int) -> list[pd.DataFrame]:
@@ -480,7 +493,8 @@ def _generated_networks(seed: int) -> list[pd.DataFrame]:
 @pytest.mark.parametrize("seed", range(6))
 def test_prepare_network_matches_the_per_edge_preparation(seed):
     rng = np.random.default_rng(100 + seed)
-    names = rng.choice(_FEATURES, size=int(rng.integers(1, 9)), replace=False)
+    # Half of the seeds may give several features one name.
+    names = rng.choice(_FEATURES, size=int(rng.integers(1, 9)), replace=seed > 2)
     if seed % 2:
         names = names.astype(object)
     indices = rng.permutation(50)[: len(names)]
@@ -501,9 +515,29 @@ def test_prepare_network_matches_the_per_edge_preparation(seed):
                     ) == _prepared_outcome(_legacy_prepare, net, **options)
 
 
+def test_a_target_matches_its_own_name_before_names_in_another_case():
+    net = pd.DataFrame(
+        {"source": ["A", "B", "C", "D", "E"], "target": ["dl", "Dl", "DL", "g", "Tup"]}
+    )
+    prepared = prepare_network(
+        net,
+        active_feature_names=np.array(["Dl", "dl", "G", "tup", "tup"]),
+        active_feature_index=np.array([7, 3, 5, 8, 9]),
+        tmin=1,
+        weighted=False,
+    )
+
+    # dl and Dl each have a feature of their name, DL has two in other cases, g
+    # has one, and Tup has two features of one name in another case.
+    np.testing.assert_array_equal(prepared.source_names, ["A", "B", "D"])
+    np.testing.assert_array_equal(prepared.edge_feature_index, [3, 7, 5])
+    assert prepared.dropped_ambiguous_targets == ("DL", "Tup")
+
+
 def test_prepare_network_matches_targets_as_the_case_insensitive_index(monkeypatch):
     from cytearc.metadata.table import CaseInsensitiveIndex
 
+    # Every target differs from every name, at least in case.
     names = np.array(["Straße", "ǅ", "ﬁsh", "İx", "GeneA", "genea"])
     targets = ["STRASSE", "ǆ", "Ǆ", "FISH", "İX", "i̇x", "GENEA", "straße"]
     index = CaseInsensitiveIndex(names)

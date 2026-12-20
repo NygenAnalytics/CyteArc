@@ -42,6 +42,8 @@ enriched, annotated motif of each module's factor recovers, and the leading edge
 .. autoclass:: cytearc.regulons.PruningParameters
 
 .. autofunction:: cytearc.regulons.regulons_from_motifs
+
+.. autofunction:: cytearc.regulons.compute_aucell
 ```
 
 ## Motifs, genomes, and cistromes
