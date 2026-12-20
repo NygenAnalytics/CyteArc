@@ -857,17 +857,10 @@ def test_aggregation_provenance_records_resolved_ann_defaults(
     ) == (default)
 
 
-def _ignored_settings_warnings(caught: list) -> list[str]:
-    ignored = [item for item in caught if "have no effect" in str(item.message)]
-    assert all(item.category is FutureWarning for item in ignored)
-    return [str(item.message) for item in ignored]
-
-
 @pytest.mark.parametrize(
     "ann_params",
     [
         {"ef": 40},
-        # A setting that has no effect is left out before any check of its value.
         {"ef": 1.5},
         {"M": 16, "space": "l2"},
         {"random_seed": 445, "ef_construction": 100},
@@ -875,39 +868,33 @@ def _ignored_settings_warnings(caught: list) -> list[str]:
         {"max_elements": 10_000},
     ],
 )
-def test_aggregation_leaves_out_the_settings_of_an_approximate_search(
+def test_aggregation_refuses_the_settings_of_an_approximate_search(
     datastore,
     pseudotime_scoring,
     few_features,
     ann_params,
 ):
-    arguments = {
-        "features": few_features,
-        "n_clusters": 3,
-        "window_size": 50,
-        "chunk_size": 10,
-    }
-    default = datastore.trajectory.aggregation(pseudotime_scoring, **arguments)
+    before = _aggregation_artifacts(datastore)
     names = ", ".join(repr(name) for name in sorted(ann_params) if name != "space")
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        ref = datastore.trajectory.aggregation(
-            pseudotime_scoring, **arguments, ann_params=ann_params
+    with pytest.raises(ValueError) as refused:
+        datastore.trajectory.aggregation(
+            pseudotime_scoring,
+            features=few_features,
+            n_clusters=3,
+            window_size=50,
+            chunk_size=10,
+            ann_params=ann_params,
         )
 
-    # One warning names the settings that were left out.
-    assert _ignored_settings_warnings(caught) == [
-        "Feature modules find each feature's nearest features exactly, so these "
-        "settings of an approximate search in ann_params have no effect, and "
-        f"CyteArc 1.7.0 stops accepting them; remove them: {names}"
-    ]
-    # The call asks for the modules of the distance alone, which the store holds.
-    assert ref == default
-    assert (datastore.artifacts.inspect(ref).parameters or {})["ann_params"] == {
-        "space": "l2",
-        "dim": 10,
-    }
+    # CyteArc 1.6.0 left the settings out with a warning that 1.7.0 refuses them.
+    assert str(refused.value) == (
+        f"ann_params contains unsupported parameters: {names}; it takes 'space', "
+        "the distance between profiles: 'l2', 'ip' or 'cosine'. Feature modules "
+        "find each feature's nearest features exactly, so they take no settings "
+        "of an approximate search"
+    )
+    assert _aggregation_artifacts(datastore) == before
 
 
 def test_aggregation_charges_the_neighbor_search_to_its_memory_budget(
@@ -947,8 +934,8 @@ def test_aggregation_charges_the_neighbor_search_to_its_memory_budget(
     ("ann_params", "names"),
     [
         ({"n_trees": 10}, "'n_trees'"),
-        # A parameter that no release took is refused before any warning.
-        ({"ef": 40, "n_trees": 10, "metric": "l2"}, "'metric', 'n_trees'"),
+        # A setting of the search is named with the parameters no release took.
+        ({"ef": 40, "n_trees": 10, "metric": "l2"}, "'ef', 'metric', 'n_trees'"),
     ],
 )
 def test_aggregation_refuses_parameters_that_ann_params_never_took(
@@ -960,8 +947,8 @@ def test_aggregation_refuses_parameters_that_ann_params_never_took(
 ):
     before = _aggregation_artifacts(datastore)
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
         with pytest.raises(
             ValueError,
             match=re.escape(f"ann_params contains unsupported parameters: {names}; it"),
@@ -974,7 +961,6 @@ def test_aggregation_refuses_parameters_that_ann_params_never_took(
                 ann_params=ann_params,
             )
 
-    assert _ignored_settings_warnings(caught) == []
     assert _aggregation_artifacts(datastore) == before
 
 
