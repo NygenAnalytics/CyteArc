@@ -23,6 +23,20 @@ GRNBoost2 importances become co-expression modules, motif enrichment keeps the t
 enriched, annotated motif of each module's factor recovers, and the leading edges merge into
 `TF(+)` regulons.
 
+### Choose the motif data
+
+A module passes when a motif of its factor ranks the module's genes higher than the other motifs of the ranking file rank them, so a factor annotated with many motifs has many chances to pass. With the gene names of the ranking file shuffled, the modules of a factor with one motif passed in 1 to 2% of cases, and those of a factor with 100 motifs or more in about 80%. The annotation table therefore decides how many regulons arise by chance. These counts are the means of two halves of each of the `kang_29K_ctrl-ifnb_pbmc_rnaseq` and `tabula_sapiens_100k` example datasets. Their networks have the 2,000 most variable genes as targets and the factors of the Gene Ontology that 1% of the cells or more express as regulators. Each network combines six fits of raw counts on 1,000 cells each and keeps the links that three fits share, and a regulon is a factor with five targets or more:
+
+| Motif data | PBMC regulons | Expected by chance | Atlas regulons | Expected by chance |
+| --- | --- | --- | --- | --- |
+| cisTarget v10, every annotation | 53 | 33% | 129 | 49% |
+| cisTarget v10, `read_motif_annotations(..., categories=["direct"])` | 29 | 6% | 61 | 12% |
+| JASPAR 2026 CORE vertebrates (non-redundant), ranked by `rank_genes_by_motifs` and annotated by `motif_annotations` | 7.5 | 2% | 16 | 3% |
+
+The share expected by chance is the number of regulons that the same networks give with the ranking file's gene names shuffled, three times, over the number that the real file gives. Direct annotations leave out the motifs that a factor has only by similarity to another motif or by orthology, and with them some known factors, such as SPI1 and CEBPB in the PBMCs.
+
+None of these shows that a factor binds its targets. A stricter shuffle swaps gene names only among the genes of the networks, which keeps what those genes share, such as promoters rich in motifs. It still gave 93% of the atlas regulons of either cisTarget table: those regulons pass with any of the networks' genes as targets, so their motifs mark variable genes in general rather than the factor's own targets. Treat a regulon as co-expression near the motifs of its factor, and test binding with ChIP-seq or CUT&RUN.
+
 ```{eval-rst}
 .. autofunction:: cytearc.regulons.infer_grn
 
@@ -36,6 +50,8 @@ enriched, annotated motif of each module's factor recovers, and the leading edge
     :members: ranks, total
 
 .. autofunction:: cytearc.regulons.read_motif_annotations
+
+.. autofunction:: cytearc.regulons.rank_genes_by_motifs
 
 .. autofunction:: cytearc.regulons.prune_modules
 

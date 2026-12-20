@@ -69,6 +69,7 @@ _EXPECTED_REGULON_EXPORTS = (
     "program_regulators",
     "program_scores",
     "prune_modules",
+    "rank_genes_by_motifs",
     "read_gene_annotation",
     "read_jaspar_motifs",
     "read_meme_motifs",

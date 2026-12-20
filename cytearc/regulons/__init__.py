@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from .databases import (
         RankingDatabase as RankingDatabase,
         motif_annotations as motif_annotations,
+        rank_genes_by_motifs as rank_genes_by_motifs,
         read_motif_annotations as read_motif_annotations,
     )
     from .grn import GrnParameters as GrnParameters, infer_grn as infer_grn
@@ -76,6 +77,7 @@ __all__ = [
     "program_regulators",
     "program_scores",
     "prune_modules",
+    "rank_genes_by_motifs",
     "read_gene_annotation",
     "read_jaspar_motifs",
     "read_meme_motifs",
@@ -113,6 +115,7 @@ __getattr__, __dir__ = _lazy_facade(
         "program_regulators": ".programs",
         "program_scores": ".programs",
         "prune_modules": ".pruning",
+        "rank_genes_by_motifs": ".databases",
         "read_gene_annotation": "..features.genomic.annotation",
         "read_jaspar_motifs": "..features.genomic.motifs",
         "read_meme_motifs": "..features.genomic.motifs",
