@@ -593,8 +593,9 @@ def test_one_warning_names_the_targets_that_match_only_in_another_case():
     sink = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
 
     def prepare(targets: list[str]) -> list[int]:
+        # Set B holds the first target too, which counts once.
         return prepare_network(
-            pd.DataFrame({"source": "A", "target": targets}),
+            pd.DataFrame({"source": [*"AAAB"], "target": [*targets, targets[0]]}),
             active_feature_names=np.array(["Dl", "gata1", "g1"]),
             active_feature_index=np.array([7, 3, 5]),
             tmin=1,
@@ -603,8 +604,8 @@ def test_one_warning_names_the_targets_that_match_only_in_another_case():
 
     try:
         # The features lack dl, whose counts are not those of Dl.
-        assert prepare(["dl", "GATA1", "g1"]) == [3, 5, 7]
-        assert prepare(["Dl", "gata1", "g1"]) == [3, 5, 7]
+        assert prepare(["dl", "GATA1", "g1"]) == [3, 5, 7, 7]
+        assert prepare(["Dl", "gata1", "g1"]) == [3, 5, 7, 7]
     finally:
         logger.remove(sink)
 

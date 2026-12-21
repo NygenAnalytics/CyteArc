@@ -395,7 +395,7 @@ def test_prune_modules_refuses_a_database_that_names_genes_otherwise(tmp_path):
 
 
 def test_prune_modules_prunes_the_modules_that_a_database_ranks(tmp_path):
-    # A module and a database for each of two species, whose gene names differ.
+    # Modules and a database for each of two species, whose gene names differ.
     rng = np.random.default_rng(2)
     genes = {name: [f"{name}{index}" for index in range(600)] for name in "HM"}
     databases = []
@@ -430,7 +430,7 @@ def test_prune_modules_prunes_the_modules_that_a_database_ranks(tmp_path):
     sink = logger.add(lambda m: messages.append(m.record["message"]), level="INFO")
     try:
         both = prune_modules(
-            modules(genes["H"][:24], genes["M"][:24]),
+            modules(genes["H"][:24], genes["M"][:24], genes["M"][24:48]),
             databases,
             annotations,
             parameters=PruningParameters(rankThreshold=100),
@@ -452,9 +452,9 @@ def test_prune_modules_prunes_the_modules_that_a_database_ranks(tmp_path):
     assert few["TF"].tolist() == ["H0"]
     # Each database says how many modules it skips, once.
     assert messages == [
-        f"{name}.feather skips 1 of the 2 modules, 20% or more of whose genes it "
-        "does not rank"
-        for name in "HM"
+        f"{name}.feather skips {skipped} of the 3 modules, 20% or more of whose "
+        "genes it does not rank"
+        for name, skipped in (("H", 2), ("M", 1))
     ]
 
 
@@ -611,16 +611,18 @@ def test_prune_modules_reports_progress_after_each_module_and_database(
 def test_prune_modules_needs_an_enriched_motif_annotated_to_the_factor(
     tmp_path, annotated_tf, nes_threshold
 ):
-    result = prune_modules(
-        _MODULE,
-        [_ten_motif_database(tmp_path / "db.feather")],
-        _ANNOTATIONS.assign(TF=annotated_tf),
-        parameters=PruningParameters(
-            rankThreshold=10, aucThreshold=0.5, nesThreshold=nes_threshold
-        ),
+    database = _ten_motif_database(tmp_path / "db.feather")
+    annotations = _ANNOTATIONS.assign(TF=annotated_tf)
+    parameters = PruningParameters(
+        rankThreshold=10, aucThreshold=0.5, nesThreshold=nes_threshold
     )
 
-    assert result.empty
+    result = prune_modules(_MODULE, [database], annotations, parameters=parameters)
+    # Links that form no module leave nothing to prune either.
+    none = prune_modules(_MODULE[:0], [database], annotations, parameters=parameters)
+
+    assert result.empty and none.empty
+    assert list(none.columns) == list(result.columns)
 
 
 def test_regulons_from_motifs_requires_leading_edge_columns():

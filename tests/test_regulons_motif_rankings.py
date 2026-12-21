@@ -35,7 +35,7 @@ def _genome(tmp_path) -> tuple[str, dict[str, str]]:
         a[start:stop] = "A" * (stop - start)
     chromosomes["chrA"] = "".join(a)
     chromosomes["chrB"] = "A" * 800 + chromosomes["chrB"][800:]
-    chromosomes["chrC"] = "A" * 590 + chromosomes["chrC"][590:]
+    chromosomes["chrC"] = "A" * 600 + chromosomes["chrC"][600:]
     path = tmp_path / "genome.fa"
     path.write_text("".join(f">{n}\n{s}\n" for n, s in chromosomes.items()))
     return str(path), chromosomes
@@ -56,7 +56,7 @@ def _genes() -> pd.DataFrame:
         ("g7", "chrA", 2800, 2850, "+", 2300, 2900),
         ("g8", "chrA", 700, 900, "+", 200, 800),
         ("g9", "chrA", 1500, 1600, "+", 1000, 1600),
-        ("g10", "chrC", 650, 690, "-", 590, 700),
+        ("g10", "chrC", 650, 700, "-", 600, 700),  # starts at the last base
         ("g11", "chrA", 2800, 2810, "+", 2300, 2900),
     ]
     columns = ["gene_name", "chrom", "start", "end", "strand", "from", "to"]
@@ -198,17 +198,15 @@ def test_a_window_holds_exactly_the_bases_around_the_start(tmp_path, strand, edg
     assert rank_of_near(1) == 1
 
 
-def test_threads_change_no_rank(tmp_path):
+def test_threads_change_no_rank(tmp_path, monkeypatch):
     path, _ = _genome(tmp_path)
+    monkeypatch.chdir(tmp_path)
 
     def ranks(nthreads: int) -> tuple[np.ndarray, np.ndarray]:
         with IndexedFasta(path) as genome:
+            # A file name without a folder goes to the working folder.
             database = rank_genes_by_motifs(
-                genome,
-                _genes(),
-                _motifs(),
-                tmp_path / f"{nthreads}.feather",
-                nthreads=nthreads,
+                genome, _genes(), _motifs(), f"{nthreads}.feather", nthreads=nthreads
             )
         return database.ranks(list(database.featureNames))
 

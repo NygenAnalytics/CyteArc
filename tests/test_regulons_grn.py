@@ -393,8 +393,9 @@ def test_links_agree_with_those_of_scikit_learn(
 def test_grn_leaves_each_factor_out_of_its_own_model():
     expression, names = _expression()
 
+    # A target named twice is fitted once.
     links = infer_grn(
-        expression, names, names[:4], targets=["TF1"], seed=1, parameters=_FAST
+        expression, names, names[:4], targets=["TF1", "TF1"], seed=1, parameters=_FAST
     )
     # A lone factor has no other factor to predict it from.
     alone = infer_grn(
@@ -462,6 +463,18 @@ def test_grn_is_independent_of_thread_count_and_sorted(monkeypatch):
     assert serial["importance"].is_monotonic_decreasing
     assert (serial["importance"] > 0).all()
     assert serial["target"].nunique() == len(names)
+    # Two factors that predict only each other have the importance of all
+    # stages, 3, so the names of the targets order their links.
+    pair = infer_grn(
+        expression,
+        names,
+        names[:2],
+        targets=names[:2],
+        seed=5,
+        parameters=GrnParameters(maxStages=3, earlyStopWindow=3),
+    )
+    assert pair["importance"].tolist() == [3.0, 3.0]
+    assert pair["target"].tolist() == sorted(names[:2])
 
 
 def test_grn_reports_progress():
@@ -495,8 +508,9 @@ def test_grn_reports_progress():
         ({"expression": np.zeros(8)}, "cells-by-genes"),
         ({"expression": np.ones((3, 8), dtype=complex)}, "real-valued"),
         ({"expression": np.full((3, 8), np.nan)}, "finite"),
-        # float32 holds the factors, and would hold this value as infinity.
+        # float32 holds the factors, and would hold these values as infinity.
         ({"expression": np.full((3, 8), 1e39)}, "range of float32"),
+        ({"expression": np.full((3, 8), -1e39)}, "range of float32"),
         ({"expression": np.ones((1, 8))}, "two cells"),
     ],
 )
