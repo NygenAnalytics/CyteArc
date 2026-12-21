@@ -27,17 +27,21 @@ enriched, annotated motif of each module's factor recovers, and the leading edge
 
 ### Choose the motif data
 
-A module passes when a motif of its factor ranks the module's genes higher than the other motifs of the ranking file rank them, so a factor annotated with many motifs has many chances to pass. With the gene names of the ranking file shuffled, the modules of a factor with one motif passed in 1 to 2% of cases, and those of a factor with 100 motifs or more in about 80%. The annotation table therefore decides how many regulons arise by chance. These counts are the means of two halves of each of the `kang_29K_ctrl-ifnb_pbmc_rnaseq` and `tabula_sapiens_100k` example datasets. Their networks have the 2,000 most variable genes as targets and the factors of the Gene Ontology that 1% of the cells or more express as regulators. Each network combines six fits of raw counts on 1,000 cells each and keeps the links that three fits share, and a regulon is a factor with five targets or more:
+A module passes when a motif of its factor ranks the module's genes higher than the other motifs of the ranking file rank them, so a factor annotated with many motifs has many chances to pass. With the gene names of the ranking file shuffled, factors with one motif still gave a regulon in 2% of single networks, and those with 100 motifs or more in 84 to 89%. The motif data therefore decides how many regulons arise by chance.
 
-| Motif data | PBMC regulons | Expected by chance | Atlas regulons | Expected by chance |
-| --- | --- | --- | --- | --- |
-| cisTarget v10, every annotation | 53 | 33% | 129 | 49% |
-| cisTarget v10, `read_motif_annotations(..., categories=["direct"])` | 29 | 6% | 61 | 12% |
-| JASPAR 2026 CORE vertebrates (non-redundant), ranked by `rank_genes_by_motifs` and annotated by `motif_annotations` | 7.5 | 2% | 16 | 3% |
+The table gives means of two halves of each of the `kang_29K_ctrl-ifnb_pbmc_rnaseq` and `tabula_sapiens_100k` example datasets. Each half has six networks, each fitted to the raw counts of 1,000 cells, with the 2,000 most variable genes as targets and the factors of the Gene Ontology that 1% of the cells or more express as regulators. Each network is pruned on its own, and a regulon holds the targets that three of the six share, at least five:
 
-The share expected by chance is the number of regulons that the same networks give with the ranking file's gene names shuffled, three times, over the number that the real file gives. The table was measured with the network fit of CyteArc 1.6.0; the current fit changes regulons less than another random seed does. Direct annotations leave out the motifs that a factor has only by similarity to another motif or by orthology, and with them some known factors, such as SPI1 and CEBPB in the PBMCs of `kang_29K_ctrl-ifnb_pbmc_rnaseq`. The share depends on the data. On 3,940 cells of `tenx_5K_pbmc_rnaseq`, PBMCs of a healthy donor, with 1,230 factors and the current fit, it was 63% with every annotation and 22% with direct annotations, which keep SPI1 and CEBPB there.
+| Motif data | PBMC regulons | By chance, all genes | By chance, target genes | Atlas regulons | By chance, all genes | By chance, target genes |
+| --- | --- | --- | --- | --- | --- | --- |
+| cisTarget v10, every annotation | 52 | 32% | 58% | 130.5 | 49% | 92% |
+| cisTarget v10, `read_motif_annotations(..., categories=["direct"])` | 29.5 | 6% | 39% | 64 | 12% | 89% |
+| JASPAR 2026 CORE vertebrates (non-redundant), ranked by `rank_genes_by_motifs` and annotated by `motif_annotations` | 7.5 | 2% | 32% | 16.5 | 2% | 16% |
 
-None of these shows that a factor binds its targets. A stricter shuffle swaps gene names only among the genes of the networks, which keeps what those genes share, such as promoters rich in motifs. It still gave 93% of the atlas regulons of either cisTarget table: those regulons pass with any of the networks' genes as targets, so their motifs mark variable genes in general rather than the factor's own targets. Treat a regulon as co-expression near the motifs of its factor, and test binding with ChIP-seq or CUT&RUN.
+The shares expected by chance are the regulons that the same networks give with the ranking file's gene names shuffled, as the mean of three shuffles, over those that the real file gives. The first shuffles the names among all genes that the file ranks, the second only among the 2,000 target genes.
+
+Direct annotations leave out the motifs that a factor has only by similarity to another motif or by orthology, and with them some known factors, such as SPI1 and CEBPB in the PBMCs of `kang_29K_ctrl-ifnb_pbmc_rnaseq`. JASPAR rankings give the fewest regulons and the smallest shares by chance. The shares depend on the data: on 3,940 cells of `tenx_5K_pbmc_rnaseq`, PBMCs of a healthy donor, with 1,230 factors, shuffles among all genes gave 63% with every annotation and 22% with direct annotations, which keep SPI1 and CEBPB there.
+
+None of these shows that a factor binds its targets. Shuffling only among the target genes keeps what those genes share, such as promoters rich in motifs, and most atlas regulons of either cisTarget table still pass. Their motifs mark variable genes in general rather than the factor's own targets. Treat a regulon as co-expression near the motifs of its factor, and test binding with ChIP-seq or CUT&RUN.
 
 ```{eval-rst}
 .. autofunction:: cytearc.regulons.infer_grn
