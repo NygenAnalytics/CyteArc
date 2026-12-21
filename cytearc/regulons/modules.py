@@ -109,6 +109,10 @@ def modules_from_adjacencies(
         module name), ``TF``, ``direction`` (``activating`` or ``repressing``),
         ``context`` (the rule), ``target``, and ``weight`` (the link
         importance, 1 for the factor).
+
+    Raises:
+        ValueError: If a column is missing, a link repeats, or an importance is
+            NaN or infinite.
     """
     required = {"TF", "target", "importance", "correlation"}
     missing = required - set(adjacencies.columns)
@@ -121,6 +125,14 @@ def modules_from_adjacencies(
     links["correlation"] = links["correlation"].astype(np.float64)
     if links.duplicated(["TF", "target"]).any():
         raise ValueError("adjacencies repeats a TF-target link")
+    unusable = ~np.isfinite(links["importance"].to_numpy())
+    if unusable.any():
+        first = links.loc[unusable].iloc[0]
+        raise ValueError(
+            f"adjacencies holds {int(unusable.sum())} importances that are NaN or "
+            f"infinite, such as that of {first['TF']} for {first['target']}; the "
+            "importance quantiles of the modules need every link's importance"
+        )
     links["_row"] = np.arange(len(links), dtype=np.int64)
     rho = links["correlation"].to_numpy()
     with np.errstate(invalid="ignore"):

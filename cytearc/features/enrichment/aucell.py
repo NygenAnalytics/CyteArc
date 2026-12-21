@@ -329,10 +329,12 @@ def compute_aucell(
         order.
 
     Raises:
-        TypeError: If an argument has the wrong type.
+        TypeError: If an argument has the wrong type, such as sparse counts.
         ValueError: If no set has ``tmin`` matched genes, or another argument
             cannot be scored; the message names it.
     """
+    from scipy.sparse import issparse
+
     nthreads = integer_argument(nthreads, "nthreads", minimum=1)
     names = np.asarray(gene_names)
     if names.ndim != 1:
@@ -350,12 +352,22 @@ def compute_aucell(
     permutation = make_rank_permutation(n_genes, tie_seed)
     sets = build_gene_set_index(network, permutation)
     scores = []
+    if issparse(counts):
+        raise TypeError(
+            f"counts must be dense, not a sparse {type(counts).__name__}: pass its "
+            "cells in dense blocks, such as (counts[start:start + 1000].toarray() "
+            "for start in range(0, counts.shape[0], 1000))"
+        )
     for block in (counts,) if isinstance(counts, np.ndarray) else counts:
-        if not isinstance(block, np.ndarray) or block.shape[1:] != (n_genes,):
-            raise ValueError(
+        if not isinstance(block, np.ndarray):
+            raise TypeError(
                 "counts must be a NumPy array of cells by genes, or an iterable of "
-                f"them, with a column for each of the {n_genes} gene_names, but it "
-                f"holds a {type(block).__name__} of shape {np.shape(block)}"
+                f"them, not of a {type(block).__name__}"
+            )
+        if block.shape[1:] != (n_genes,):
+            raise ValueError(
+                f"counts must hold a column for each of the {n_genes} gene_names, "
+                f"but it holds an array of shape {block.shape}"
             )
         with numba_threads(nthreads):
             block_scores = score_aucell_block(block, permutation, sets, n_up=n_up)

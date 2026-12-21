@@ -148,6 +148,58 @@ def test_genes_rank_as_the_definition_ranks_them(tmp_path):
     assert (expected[:, names.index("g7")] == len(names) - 1).all()
 
 
+@pytest.mark.parametrize("strand", ["+", "-"])
+@pytest.mark.parametrize("edge", ["first", "last"])
+def test_a_window_holds_exactly_the_bases_around_the_start(tmp_path, strand, edge):
+    # A motif that only GGGGGG matches fully, in a genome of A. Gene "near"
+    # has it on the first or the last base of its window, or one base beyond;
+    # gene "full" has it inside its window, and gene "none" lacks it.
+    motif = Motif("MA0001.1", "G6", np.tile([0.0, 0.0, 10.0, 0.0], (6, 1)))
+    # A database ranks two motifs or more; the other matches none of these.
+    other = Motif("MA0002.1", "C6", np.tile([0.0, 10.0, 0.0, 0.0], (6, 1)))
+    upstream, downstream, site = 40, 20, 300
+    first = site - upstream if strand == "+" else site - downstream + 1
+    last = first + upstream + downstream - 1
+
+    def ranks_of_near(shift: int) -> set[int]:
+        bases = ["A"] * 700
+        start = first - shift if edge == "first" else last - 5 + shift
+        bases[start : start + 6] = "GGGGGG"
+        bases[480:486] = "GGGGGG"
+        fasta = tmp_path / f"genome_{shift}.fa"
+        fasta.write_text(">chr1\n" + "".join(bases) + "\n")
+        genes = pd.DataFrame(
+            {
+                "chrom": "chr1",
+                "start": [site if strand == "+" else site - 50, 500, 620],
+                "end": [site + 50 if strand == "+" else site + 1, 550, 660],
+                "strand": [strand, "+", "+"],
+                "gene_name": ["near", "full", "none"],
+            }
+        )
+        ranks = set()
+        with IndexedFasta(fasta) as genome:
+            for tie_seed in range(6):
+                database = rank_genes_by_motifs(
+                    genome,
+                    genes,
+                    [motif, other],
+                    tmp_path / f"r_{shift}_{tie_seed}.feather",
+                    upstream=upstream,
+                    downstream=downstream,
+                    background="even",
+                    tie_seed=tie_seed,
+                )
+                found, values = database.ranks(["near"])
+                ranks.add(int(values[0, 0]))
+        return ranks
+
+    # Inside the window, "near" ties with "full" and ranks first for some
+    # seeds; one base beyond, its match is cut and it always ranks second.
+    assert ranks_of_near(0) == {0, 1}
+    assert ranks_of_near(1) == {1}
+
+
 def test_ties_follow_the_seed_and_threads_change_no_rank(tmp_path):
     path, _ = _genome(tmp_path)
     genes, motifs = _genes(), _motifs()
@@ -268,6 +320,18 @@ def test_a_module_with_a_motif_near_its_genes_starts_is_pruned_to_them(tmp_path)
     assert len(targets) >= 25 and targets <= {f"G{index}" for index in range(30)}
 
 
+def test_best_scores_need_motif_matrices():
+    with pytest.raises(ValueError, match="At least one motif matrix is required"):
+        best_motif_scores([np.zeros(8, dtype=np.uint8)], [])
+    with pytest.raises(ValueError, match=r"non-empty \(width, 4\) matrix"):
+        best_motif_scores([np.zeros(8, dtype=np.uint8)], [np.zeros((3, 3))])
+    # A sequence shorter than the motif, or of N alone, has no window.
+    short = best_motif_scores(
+        [np.zeros(2, dtype=np.uint8), np.full(9, 4, np.uint8)], [np.zeros((3, 4))]
+    )
+    assert np.isneginf(short).all()
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [
@@ -275,8 +339,9 @@ def test_a_module_with_a_motif_near_its_genes_starts_is_pruned_to_them(tmp_path)
         ({"genes": "reserved"}, "A gene may not be named 'motifs'"),
         ({"upstream": 0, "downstream": 0}, "window of no bases"),
         ({"upstream": -1}, "upstream must be at least 0"),
-        ({"motifs": []}, "at least one motif, with unique IDs"),
-        ({"motifs": "twice"}, "at least one motif, with unique IDs"),
+        ({"motifs": []}, "at least two motifs, with unique IDs"),
+        ({"motifs": "one"}, "at least two motifs, with unique IDs"),
+        ({"motifs": "twice"}, "at least two motifs, with unique IDs"),
         ({"genes": "columns"}, r"genes lacks columns \['strand'\]"),
         ({"background": "uneven"}, "background must be 'subject', 'even'"),
     ],
@@ -296,6 +361,8 @@ def test_unusable_arguments_are_refused(tmp_path, change, message):
         genes = genes.drop(columns="strand")
     if change.get("motifs") == "twice":
         motifs = motifs[:1] * 2
+    elif change.get("motifs") == "one":
+        motifs = motifs[:1]
     elif "motifs" in change:
         motifs = change["motifs"]
     options = {

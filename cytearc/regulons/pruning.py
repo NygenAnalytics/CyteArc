@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from ..utils.arguments import float_argument, integer_argument
+from ..utils.arguments import float_argument, integer_argument, quoted_examples
 
 from .cistarget import _envelope, _rank_at_max, auc_rank_cutoff, recovery_aucs
 from .databases import RankingDatabase
@@ -71,8 +71,14 @@ class PruningParameters:
 SCENIC_PRUNING_PARAMETERS = PruningParameters()
 
 
-def _best_annotations(annotations: pd.DataFrame) -> pd.DataFrame:
-    """One annotation per (TF, motif): smallest q-value, then highest identity."""
+def _best_annotations(
+    annotations: pd.DataFrame,
+) -> dict[tuple[str, str], tuple[float, float, str]]:
+    """One annotation per (TF, motif): smallest q-value, then highest identity.
+
+    Each maps to its motif similarity q-value, orthologous identity and
+    description.
+    """
     ordered = annotations.sort_values(
         ["motif_similarity_qvalue", "orthologous_identity"],
         ascending=[True, False],
@@ -80,7 +86,17 @@ def _best_annotations(annotations: pd.DataFrame) -> pd.DataFrame:
         na_position="last",
     )
     best = ordered.drop_duplicates(["TF", "motif"], keep="first")
-    return best.set_index(["TF", "motif"])
+    return {
+        (str(tf), str(motif)): (float(qvalue), float(identity), str(description))
+        for tf, motif, qvalue, identity, description in zip(
+            best["TF"],
+            best["motif"],
+            best["motif_similarity_qvalue"],
+            best["orthologous_identity"],
+            best["description"],
+            strict=True,
+        )
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +169,11 @@ def prune_modules(
         One row per module, database, and enriched annotated motif, with the
         motif statistics, the annotation, and the leading-edge ``targets``
         with their module ``target_weights``.
+
+    Raises:
+        ValueError: If a database ranks fewer than half of the genes of the
+            modules, as one of another species or gene naming does; the
+            message names genes of both.
     """
     if not databases:
         raise ValueError("At least one ranking database is required")
@@ -187,6 +208,16 @@ def prune_modules(
                 "or lower aucThreshold"
             )
         found, ranks = database.ranks(all_genes)
+        # A database of another species or gene naming would skip every module.
+        if 2 * len(found) < len(all_genes):
+            unranked = [gene for gene in all_genes if gene not in database]
+            raise ValueError(
+                f"{database.name} ranks {len(found):,} of the {len(all_genes):,} "
+                "genes of the modules, so their modules would be skipped. It names "
+                f"genes such as {quoted_examples(database.featureNames[:3])}, and "
+                f"the modules {quoted_examples(unranked[:3])}; pass a database "
+                "that ranks the genes of the modules' species by their names"
+            )
         column = {gene: index for index, gene in enumerate(found.tolist())}
         motifs = database.rowNames
 
@@ -213,7 +244,7 @@ def prune_modules(
             if len(enriched) == 0:
                 return []
             keys = [(module.tf, str(motifs[index])) for index in enriched]
-            known = [key in best_annotations.index for key in keys]
+            known = [key in best_annotations for key in keys]
             if not any(known):
                 return []
             envelope = _envelope(module_ranks, unit, parameters.rankThreshold)
@@ -221,7 +252,7 @@ def prune_modules(
             for index, key, annotated in zip(enriched, keys, known, strict=True):
                 if not annotated:
                     continue
-                annotation = best_annotations.loc[key]
+                qvalue, identity, description = best_annotations[key]
                 motif_ranks = module_ranks[index]
                 rank_at_max = _rank_at_max(motif_ranks, unit, envelope)
                 keep = np.flatnonzero(motif_ranks <= rank_at_max)
@@ -236,13 +267,9 @@ def prune_modules(
                         "motif": key[1],
                         "AUC": float(aucs[index]),
                         "NES": float(nes[index]),
-                        "motif_similarity_qvalue": float(
-                            annotation["motif_similarity_qvalue"]
-                        ),
-                        "orthologous_identity": float(
-                            annotation["orthologous_identity"]
-                        ),
-                        "annotation": str(annotation["description"]),
+                        "motif_similarity_qvalue": qvalue,
+                        "orthologous_identity": identity,
+                        "annotation": description,
                         "rank_at_max": int(rank_at_max),
                         "targets": genes[keep].tolist(),
                         "target_weights": weights[keep].tolist(),

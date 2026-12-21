@@ -856,7 +856,7 @@ class _RegulonOperationsMixin(_RegulonOperationsBase):
                 msg=f"({result.assay}) Correlating regulon activity",
                 scratch_bytes_per_row=correlation_bytes_per_row(n_regulons),
             ),
-            n_regulons,
+            [str(name) for name in result.source_names],
         )
         ledger.release(summing)
         ledger.hold(f"the correlations of {n_regulons} regulons", correlation.nbytes)

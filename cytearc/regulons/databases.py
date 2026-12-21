@@ -192,7 +192,8 @@ def rank_genes_by_motifs(
         genome: Genome of the genes.
         genes: Genes with ``chrom``, ``start``, ``end``, ``strand`` and
             ``gene_name`` columns, such as ``read_gene_annotation`` returns.
-        motifs: Motifs to rank by, such as ``read_jaspar_motifs`` returns.
+        motifs: Two motifs or more to rank by, such as ``read_jaspar_motifs``
+            returns.
         path: Feather file to write.
         upstream: Bases before a gene's start in its window.
         downstream: Bases from a gene's start on in its window.
@@ -230,8 +231,9 @@ def rank_genes_by_motifs(
     tie_seed = integer_argument(tie_seed, "tie_seed", minimum=0)
     nthreads = integer_argument(nthreads, "nthreads", minimum=1)
     motif_ids = [motif.motifId for motif in motifs]
-    if not motif_ids or len(set(motif_ids)) != len(motif_ids):
-        raise ValueError("motifs must hold at least one motif, with unique IDs")
+    # A database scores each motif against the others, so it ranks two or more.
+    if len(set(motif_ids)) < max(2, len(motif_ids)):
+        raise ValueError("motifs must hold at least two motifs, with unique IDs")
     missing = {"chrom", "start", "end", "strand", "gene_name"} - set(genes.columns)
     if missing:
         raise ValueError(f"genes lacks columns {sorted(missing)}")
