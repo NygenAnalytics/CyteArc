@@ -15,13 +15,15 @@ modules and regulons to programs and cistromes, is a table with
 `set_overlaps` compares. Regions are named by their `chrom:start-end` ids, as ATAC peaks are.
 Reading cisTarget ranking databases needs the `regulons` extra: `pip install "cytearc[regulons]"`.
 
+Every function on this page works on arrays, tables and files without a store, so another package, such as scarf, can call them on data of its own. `infer_grn` fits on threads, with one copy of the factors' values, and needs no main guard in a script. Their import paths, their keyword arguments with their defaults, and the meaning of their results stay stable through CyteArc 1.x.
+
 The cell-level steps run on a `DataStore`: {meth}`ds.regulons.grn <cytearc.datastore.namespaces.RegulonsAccessor.grn>` infers the co-expression network, {meth}`ds.regulons.profiles <cytearc.datastore.namespaces.RegulonsAccessor.profiles>` sums groups of cells such as metacells into profiles, the scoring methods above write `enrichment_scores` artifacts, which {meth}`EnrichmentResult.to_pandas <cytearc.EnrichmentResult.to_pandas>` reads as a table, and {meth}`ds.regulons.specificity <cytearc.datastore.namespaces.RegulonsAccessor.specificity>` and {meth}`ds.regulons.connection_specificity <cytearc.datastore.namespaces.RegulonsAccessor.connection_specificity>` score those artifacts a block of cells at a time. The functions on this page work on those results and on reference files, such as cisTarget databases, JASPAR motifs, a genome FASTA, a gene annotation, and peak files.
 
 ## RNA regulons (SCENIC)
 
 GRNBoost2 importances become co-expression modules, motif enrichment keeps the targets that an
 enriched, annotated motif of each module's factor recovers, and the leading edges merge into
-`TF(+)` regulons.
+`TF(+)` regulons. `compute_aucell` scores the regulons on counts held as arrays, as `ds.scores.aucell` scores them in a store.
 
 ### Choose the motif data
 
