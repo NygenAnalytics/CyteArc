@@ -106,10 +106,12 @@ def infer_grn(
     expression column order, and importances scaled by the stages fitted. The
     regressor is compiled, and fits the trees of scikit-learn 1.9's
     ``GradientBoostingRegressor``, so the links are arboreto's with that
-    release, importances equal to rounding. Earlier releases of scikit-learn
-    choose otherwise between splits that tie, as splits on factors detected in
-    the same cells do, which changes the importances of most targets slightly.
-    A target with constant expression has no links.
+    release to the last bit, whatever release is installed: tests compare the
+    factors, stages and importances with reference fits of scikit-learn 1.9.1.
+    Earlier releases of scikit-learn choose otherwise between splits that tie,
+    as splits on factors detected in the same cells do, which changes the
+    importances of most targets slightly. A target with constant expression,
+    and a target that is the only factor, have no links.
 
     Args:
         expression: Cells-by-genes matrix. SCENIC uses raw counts.
