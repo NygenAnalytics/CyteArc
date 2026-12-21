@@ -353,10 +353,11 @@ def test_links_agree_with_those_of_scikit_learn(
     form, rule, seed, correlation, strongest, stages
 ):
     # The links differ from scikit-learn's only where splits tie. The limits
-    # lie between this fit, which reaches 0.998, 0.988 and 0.997 for the
-    # correlation, and fits broken on purpose: a wrong gain or draw reaches at
-    # most 0.94, and with a stopping window one stage short, 28% and 55% of the
-    # targets have equal stages.
+    # lie between this fit, whose importances correlate at 0.998, 0.988 and
+    # 0.997, and fits broken on purpose: a wrong gain, another seed or one factor
+    # more for each split stays below 0.95, and a stopping window one stage short
+    # leaves at most 45% of the targets with equal stages. Smaller mistakes, such
+    # as constant factors that are drawn again, show only in the exact fit above.
     values, names = _values(form)
     reference = _reference()
     targets = reference["targets"].tolist()

@@ -189,7 +189,7 @@ CyteArc is copyright Nygen Analytics AB and is licensed under the BSD 3-Clause L
 - Source: <https://github.com/scikit-learn/scikit-learn>
 - Copyright (c) 2007-2026 The scikit-learn developers.
 - License: BSD-3-Clause
-- Used in: `cytearc/regulons/boosting.py`, which adapts parts of the squared-error gradient boosting of scikit-learn 1.9.1 (`ensemble/_gb.py` and `_gradient_boosting.pyx`: the stage loop and the draw of the cells of each stage; `tree/_splitter.pyx`, `_tree.pyx` and `_utils.pyx`: the draw of the features of each split, the order in which a tree's nodes draw them and the impurity importances), and the same draws in `tests/test_regulons_grn.py`; and `tests/paris_quality_gate.py` (the adjusted Rand index in scikit-learn's pair-confusion form), which is test code and not part of the installed package.
+- Used in: `cytearc/regulons/boosting.py`, which adapts parts of the squared-error gradient boosting of scikit-learn 1.9.1 (`ensemble/_gb.py` and `_gradient_boosting.pyx`: the stage loop and the draw of the cells of each stage; `tree/_splitter.pyx`, `_tree.pyx` and `_utils.pyx`: the draw of the features of each split, the order in which a tree's nodes draw them and the impurity importances; `utils/_random.pxd`: the XorShift generator of these draws), and the same draws in `tests/test_regulons_grn.py`; and `tests/paris_quality_gate.py` (the adjusted Rand index in scikit-learn's pair-confusion form), which is test code and not part of the installed package.
 
 ### AnnData
 
