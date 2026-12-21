@@ -221,9 +221,8 @@ def prepare_network(
 
     A target matches the active features of the same name or, when there is
     none, those whose names differ from it only in case, which a warning tells.
-    A target that matches
-    several active features, such as a gene symbol shared by two feature ids,
-    is ambiguous. With ``ambiguous_targets="drop"`` its
+    A target that matches several active features, such as a gene symbol shared
+    by two feature ids, is ambiguous. With ``ambiguous_targets="drop"`` its
     edges are removed before ``tmin`` pruning, a warning names it, and the
     result lists it in ``dropped_ambiguous_targets``. With ``"error"`` it
     raises ``ValueError``. Only the retained edges enter the network digest.

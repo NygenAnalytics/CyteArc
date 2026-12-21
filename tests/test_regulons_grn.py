@@ -806,9 +806,9 @@ def test_the_fits_hold_what_grn_fit_bytes_charges(monkeypatch):
     assert held_within_charge(held, charged)
     # The charge would be too small for one fit, or without the sorted cells,
     # which are 4 bytes for each cell and factor.
-    # Its third argument was max_stages in CyteArc 1.6.0.
-    with pytest.raises(TypeError, match="positional arguments"):
-        grn.grn_fit_bytes(n_cells, n_factors, parameters.maxStages)
     one_fit = grn.grn_fit_bytes(n_cells, n_factors, nthreads=1)
     assert not held_within_charge(held, one_fit)
     assert not held_within_charge(held, charged - 4 * n_cells * n_factors)
+    # The third argument was max_stages in CyteArc 1.6.0.
+    with pytest.raises(TypeError, match="positional arguments"):
+        grn.grn_fit_bytes(n_cells, n_factors, parameters.maxStages)
