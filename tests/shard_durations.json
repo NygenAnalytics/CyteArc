@@ -393,7 +393,7 @@
   "tests/test_regulons_cistromes.py": 0.0,
   "tests/test_regulons_databases.py": 0.1,
   "tests/test_regulons_datastore.py": 16.0,
-  "tests/test_regulons_grn.py": 3.5,
+  "tests/test_regulons_grn.py": 6.8,
   "tests/test_regulons_links.py": 0.4,
   "tests/test_regulons_motif_rankings.py": 0.5,
   "tests/test_regulons_programs.py": 1.2,

@@ -10,7 +10,7 @@ import pandas as pd
 
 from ..utils.arguments import RANDOM_STATE_MAX, integer_argument
 from ..utils.shutdown import shutdown_checkpoint
-from .boosting import factor_cells, fit_boosted_trees
+from .boosting import fit_boosted_trees, sort_factor_cells
 
 __all__ = [
     "GRNBOOST2_PARAMETERS",
@@ -71,7 +71,8 @@ class GrnParameters:
     def regressor_kwargs(self) -> dict[str, float | int]:
         """Keyword arguments for ``sklearn.ensemble.GradientBoostingRegressor``.
 
-        With them, scikit-learn 1.9 fits the trees that ``infer_grn`` fits.
+        With them, scikit-learn grows the trees that ``infer_grn`` grows,
+        except where it lets rounding choose between splits.
         """
         return {
             "learning_rate": float(self.learningRate),
@@ -103,15 +104,13 @@ def infer_grn(
     the target out when it is a factor itself, and each factor's importance
     is recorded. This reproduces arboreto's GRNBoost2 as pySCENIC runs it:
     the same regressor settings, the same seed for every target, factors in
-    expression column order, and importances scaled by the stages fitted. The
-    regressor is compiled, and fits the trees of scikit-learn 1.9's
-    ``GradientBoostingRegressor``, so the links are arboreto's with that
-    release to the last bit, whatever release is installed: tests compare the
-    factors, stages and importances with reference fits of scikit-learn 1.9.1.
-    Earlier releases of scikit-learn choose otherwise between splits that tie,
-    as splits on factors detected in the same cells do, which changes the
-    importances of most targets slightly. A target with constant expression,
-    and a target that is the only factor, have no links.
+    expression column order, scikit-learn's random draws, and importances
+    scaled by the stages fitted. The regressor is compiled, and gives splits
+    that tie, as splits on factors detected in the same cells do, to the factor
+    drawn first, where scikit-learn lets rounding choose. The links therefore
+    differ from arboreto's with any scikit-learn release, much less than those
+    of two seeds differ. A target with constant expression, and a target that
+    is the only factor, have no links.
 
     Args:
         expression: Cells-by-genes matrix. SCENIC uses raw counts.
@@ -216,13 +215,17 @@ def _names(names: Sequence[str], argument: str) -> list[str]:
     return [str(name) for name in names]
 
 
-def grn_fit_bytes(n_cells: int, n_regulators: int, max_stages: int) -> int:
-    """Estimate the bytes that one target's fit holds beside the shared factors.
+def grn_fit_bytes(
+    n_cells: int, n_regulators: int, max_stages: int, nthreads: int
+) -> int:
+    """Estimate the bytes that fitting targets on ``nthreads`` threads holds.
 
-    The fit holds the target and its residuals and predictions as float64,
-    which cells are in the bag, their order and their positions, a word of
-    each factor's order and a float64 importance, and the improvement of each
-    of up to ``max_stages`` stages.
+    They come on top of the expression. The threads share one float32 copy of
+    the regulators' values and, as uint32, each regulator's cells above its
+    lowest value, at most all of them. The fit on each thread holds the
+    target, its residuals and its predictions as float64, the node of each
+    cell and the cells in the bag, two orders and a float64 importance of the
+    regulators, and the improvement of each of up to ``max_stages`` stages.
 
     Raises:
         TypeError: If an argument is not an integer.
@@ -231,12 +234,16 @@ def grn_fit_bytes(n_cells: int, n_regulators: int, max_stages: int) -> int:
     cells = integer_argument(n_cells, "n_cells", minimum=1)
     regulators = integer_argument(n_regulators, "n_regulators", minimum=1)
     stages = integer_argument(max_stages, "max_stages", minimum=1)
-    return 34 * cells + 24 * regulators + 8 * stages
+    threads = integer_argument(nthreads, "nthreads", minimum=1)
+    # Beside its cells, a regulator has a lowest value and a start.
+    shared = (8 * cells + 12) * regulators
+    fit = 29 * cells + 16 * regulators + 8 * stages
+    return shared + threads * fit
 
 
 def _fit_links(
     factors: np.ndarray,
-    detected: tuple[np.ndarray, np.ndarray, np.ndarray],
+    sorted_cells: tuple[np.ndarray, np.ndarray, np.ndarray],
     tf_columns: np.ndarray,
     own: int | None,
     target: np.ndarray,
@@ -247,12 +254,13 @@ def _fit_links(
     """Return the factor columns and arboreto's importances of one target's links.
 
     ``own`` is the target's position among the factors, or None when it is
-    not one, and the factor never predicts itself. An importance is
-    scikit-learn's normalized impurity importance times the stages fitted.
+    not one, and the factor never predicts itself. An importance is the
+    factor's share of the squared error that the splits remove, as
+    scikit-learn's normalized impurity importance is, times the stages fitted.
     """
-    gains, split_trees, stages = fit_boosted_trees(
+    importances, stages = fit_boosted_trees(
         factors,
-        detected,
+        sorted_cells,
         -1 if own is None else own,
         target,
         float(target.mean()),
@@ -265,11 +273,9 @@ def _fit_links(
         seed,
         cancel,
     )
-    # scikit-learn's mean over the trees with a split, normalized; trees
-    # without gains leave no importances.
-    importances = gains / max(split_trees, 1)
+    # Trees without a split that lowers the error leave no importances.
     total = importances.sum()
-    if total != 0:
+    if total > 0:
         importances = importances / total * stages
     codes = tf_columns if own is None else np.delete(tf_columns, own)
     keep = importances > 0
@@ -297,7 +303,7 @@ def _grn_links(
     """
     # Each factor's values lie together, as the fits read them.
     factors = np.asfortranarray(matrix[:, tf_columns], dtype=np.float32).T
-    detected = factor_cells(factors)
+    sorted_cells = sort_factor_cells(factors)
     own_position = {column: index for index, column in enumerate(tf_columns.tolist())}
     columns = target_columns.tolist()
     results: list[tuple[np.ndarray, np.ndarray] | None] = [None] * len(columns)
@@ -311,7 +317,7 @@ def _grn_links(
         if np.all(target == target[0]) or (own is not None and len(tf_columns) == 1):
             return None
         return _fit_links(
-            factors, detected, tf_columns, own, target, parameters, seed, cancel
+            factors, sorted_cells, tf_columns, own, target, parameters, seed, cancel
         )
 
     with ThreadPoolExecutor(nthreads, thread_name_prefix="cytearc-grn") as pool:

@@ -345,9 +345,12 @@ def test_grn_charges_the_fit_of_each_thread(store_path, tmp_path):
             )
         return refused.value
 
-    # Each thread holds one fit beside the expression and the links.
-    fit = grn.grn_fit_bytes(N_CELLS, len(TFS), FAST["max_stages"])
-    assert refusal(4).needed_bytes - refusal(1).needed_bytes == 3 * fit
+    # Each thread holds one fit beside what the threads share.
+    four, one = (
+        grn.grn_fit_bytes(N_CELLS, len(TFS), FAST["max_stages"], threads)
+        for threads in (4, 1)
+    )
+    assert refusal(4).needed_bytes - refusal(1).needed_bytes == four - one > 0
 
 
 def test_grn_identity_and_links_do_not_depend_on_the_threads(

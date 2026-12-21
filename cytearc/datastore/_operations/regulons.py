@@ -277,7 +277,9 @@ class _RegulonOperationsMixin(_RegulonOperationsBase):
             nthreads: The most targets fitted at once, each on a thread. The
                 store's thread count when omitted. It does not change the
                 result.
-            invalidate_cache: Recompute even when a matching result exists.
+            invalidate_cache: Recompute even when a matching result exists,
+                such as a network that CyteArc 1.6.0 or earlier saved, whose
+                fits settled ties between splits by rounding.
 
         Returns:
             A complete ``grn_adjacencies`` artifact.
@@ -422,14 +424,12 @@ class _RegulonOperationsMixin(_RegulonOperationsBase):
         )
         if planned.reused:
             return planned.ref
-        # The matrix, the regulators' copy and the cells where each regulator
-        # is above its lowest value, at most all of them, the correlation
-        # blocks, about 64 bytes per possible link while the links are
-        # sorted, correlated, and written, and the fit on each thread.
-        needed = 4 * n_cells * (n_genes + 2 * n_regulators)
+        # The matrix, the fits, the correlation blocks, and about 64 bytes per
+        # possible link while the links are sorted, correlated, and written.
+        needed = 4 * n_cells * n_genes
+        needed += grn_fit_bytes(n_cells, n_regulators, max_stages, threads)
         needed += 8 * n_cells * 2 * max(n_regulators, 256)
         needed += 64 * n_genes * n_regulators
-        needed += threads * grn_fit_bytes(n_cells, n_regulators, max_stages)
         if needed > self.resources.memoryBytes:
             raise MemoryBudgetError(
                 f"GRN inference over {n_cells} cells and {n_genes} genes needs "

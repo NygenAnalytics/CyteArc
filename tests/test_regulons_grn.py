@@ -1,7 +1,10 @@
+import math
 import subprocess
 import sys
 import threading
 import tracemalloc
+from collections.abc import Callable
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -13,10 +16,11 @@ from cytearc.regulons.grn import GRNBOOST2_PARAMETERS, GrnParameters, infer_grn
 from tests.memory_helpers import held_within_charge
 
 _FAST = GrnParameters(maxStages=200, earlyStopWindow=10)
-# Counts of 30 factors and 12 other genes in 250 cells of the 1k PBMC CITE-seq
-# fixture, and the importances that scikit-learn 1.9.1 gave each factor for
-# each of 15 targets, fitted as CyteArc 1.6.0 fitted them, with
-# GradientBoostingRegressor and an early-stopping monitor.
+# Counts of 300 factors and 32 other genes in 400 cells of the 1k PBMC CITE-seq
+# fixture, the total counts of those cells, and the importances that
+# scikit-learn 1.9.1 gave each factor for 40 targets, 8 of them factors, fitted
+# as CyteArc 1.6.0 fitted them, with GradientBoostingRegressor and an
+# early-stopping monitor.
 _SCIKIT_LEARN = (
     Path(__file__).parent / "data" / "networks" / "scikit_learn_1_9_1_links.npz"
 )
@@ -27,10 +31,14 @@ def _reference() -> dict[str, np.ndarray]:
         return {key: stored[key] for key in stored.files}
 
 
-def _normalized(counts: np.ndarray) -> np.ndarray:
-    """log1p of counts per 10,000, as the reference fits read them."""
-    totals = np.maximum(counts.sum(axis=1, keepdims=True), 1)
-    return np.log1p(counts / totals * 1e4).astype(np.float32)
+def _values(form: str) -> tuple[np.ndarray, list[str]]:
+    """The fixture's counts, as they are or as log1p of counts per 10,000."""
+    reference = _reference()
+    counts = reference["counts"].astype(np.float32)
+    if form == "log":
+        totals = np.maximum(reference["totals"], 1)[:, None]
+        counts = np.log1p(counts / totals * 1e4).astype(np.float32)
+    return counts, reference["names"].tolist()
 
 
 def _expression(seed: int = 0, n_cells: int = 120) -> tuple[np.ndarray, list[str]]:
@@ -59,198 +67,334 @@ def test_grnboost2_defaults_match_arboreto():
     assert GRNBOOST2_PARAMETERS.earlyStopping == "stage"
 
 
-@pytest.mark.parametrize("form", ["raw", "log"])
-@pytest.mark.parametrize("rule", ["stage", "consecutive"])
-def test_links_are_those_of_scikit_learn_1_9(form, rule):
-    reference = _reference()
-    counts = reference["counts"]
-    names = reference["names"].tolist()
-    expression = counts.astype(np.float32) if form == "raw" else _normalized(counts)
-    targets = [names[row] for row in reference["targets"]]
+class _ScikitLearnDraws:
+    """The factors that scikit-learn's splitter tries at the nodes of one tree.
+
+    It draws them from an array of all factors by XorShift numbers that start
+    at the tree's seed. It moves those it finds constant in a node to the front
+    of the array, where the node's children know them.
+    """
+
+    def __init__(self, seed: int, n_factors: int) -> None:
+        self.state = seed
+        self.factors = list(range(n_factors))
+        self.constant = [0] * n_factors
+
+    def _number(self, low: int, high: int) -> int:
+        state = self.state or 1
+        state ^= (state << 13) & 0xFFFFFFFF
+        state ^= state >> 17
+        state ^= (state << 5) & 0xFFFFFFFF
+        self.state = state
+        return low + state % 2**31 % (high - low)
+
+    def node(
+        self, known: int, n_draws: int, is_constant: Callable[[int], bool]
+    ) -> tuple[list[int], int]:
+        """Return the factors that a node tries, and how many its children know."""
+        factors, tried = self.factors, []
+        remaining, n_constant = len(factors), known
+        visited = found = skipped = 0
+        while remaining > n_constant and (
+            visited < n_draws or visited <= found + skipped
+        ):
+            visited += 1
+            place = self._number(skipped, remaining - found)
+            if place < known:
+                factors[skipped], factors[place] = factors[place], factors[skipped]
+                skipped += 1
+                continue
+            place += found
+            if is_constant(factors[place]):
+                front = n_constant
+                factors[front], factors[place] = factors[place], factors[front]
+                found += 1
+                n_constant += 1
+                continue
+            remaining -= 1
+            factors[remaining], factors[place] = factors[place], factors[remaining]
+            tried.append(factors[remaining])
+        factors[:known] = self.constant[:known]
+        self.constant[known:n_constant] = factors[known:n_constant]
+        return tried, n_constant
+
+
+def _exact_fit(
+    factors: np.ndarray, target: list[float], parameters: GrnParameters, seed: int
+) -> tuple[np.ndarray, int]:
+    """Fit one target as GRNBoost2 is defined, with every sum and gain exact.
+
+    ``factors`` are cells by factors, without the target's own. Returns each
+    factor's importance and the stages.
+    """
+    n_cells, n_factors = factors.shape
+    n_draws = max(1, int(parameters.maxFeatures * n_factors))
+    n_in_bag = max(1, int(parameters.subsample * n_cells))
+    random = np.random.RandomState(seed)
+    prediction = [float(np.mean(target))] * n_cells
+    importance = [Fraction(0)] * n_factors
+    improvements: list[Fraction] = []
+    after = Fraction(0)
+    # Values are rounded to a grid whose unit is a power of two, 2**-44 to
+    # 2**-43 of the bag's cells times the widest first residual.
+    spread = max(abs(t - prediction[0]) for t in target)
+    unit = Fraction(2) ** (math.frexp(n_in_bag * spread)[1] - 44)
+    for stage in range(1, parameters.maxStages + 1):
+
+        def residuals() -> list[int]:
+            return [
+                round(Fraction(t) / unit) - round(Fraction(p) / unit)
+                for t, p in zip(target, prediction, strict=True)
+            ]
+
+        residual = residuals()
+        bag: list[int] = []
+        for cell, draw in enumerate(random.uniform(size=n_cells)):
+            if draw * (n_cells - cell) < n_in_bag - len(bag):
+                bag.append(cell)
+        out = sorted(set(range(n_cells)) - set(bag))
+        draws = _ScikitLearnDraws(
+            int(random.randint(np.iinfo(np.int32).max)), n_factors
+        )
+        before, previous = sum(residual[c] ** 2 for c in out), after
+        leaves: list[tuple[list[int], float]] = []
+
+        def grow(cells: list[int], reached: list[int], depth: int, known: int) -> None:
+            # ``cells`` are the node's in the bag, and ``reached`` all of them.
+            total, size, best = sum(residual[c] for c in cells), len(cells), None
+            if depth < 3 and len({residual[c] for c in cells}) > 1:
+
+                def is_constant(factor: int) -> bool:
+                    values = [factors[c, factor] for c in cells]
+                    return max(values) <= min(values) + np.float32(1e-7)
+
+                tried, known = draws.node(known, n_draws, is_constant)
+                for factor in tried:
+                    by_value = sorted(cells, key=lambda c: factors[c, factor])
+                    left = 0
+                    for n_left in range(1, size):
+                        left += residual[by_value[n_left - 1]]
+                        below = factors[by_value[n_left - 1], factor]
+                        above = factors[by_value[n_left], factor]
+                        if above <= below + np.float32(1e-7):
+                            continue
+                        gain = Fraction(left**2, n_left)
+                        gain += Fraction((total - left) ** 2, size - n_left)
+                        # The factor drawn first wins a tie, by its lowest split.
+                        if best is None or gain > best[0]:
+                            best = gain, factor, (float(below) + float(above)) / 2
+            if best is None:
+                leaves.append((reached, float(total * unit / size)))
+                return
+            gain, factor, threshold = best
+            importance[factor] += (gain - Fraction(total**2, size)) * unit**2
+            left_of = {c: float(factors[c, factor]) <= threshold for c in reached}
+            for side in (True, False):
+                grow(
+                    [c for c in cells if left_of[c] is side],
+                    [c for c in reached if left_of[c] is side],
+                    depth + 1,
+                    known,
+                )
+
+        grow(bag, list(range(n_cells)), 0, 0)
+        for cells, value in leaves:
+            for cell in cells:
+                prediction[cell] += parameters.learningRate * value
+        after = sum(residuals()[c] ** 2 for c in out) * unit**2 / len(out)
+        if parameters.earlyStopping == "stage" or stage == 1:
+            improvements.append(before * unit**2 / len(out) - after)
+        else:
+            improvements.append(previous - after)
+        window = parameters.earlyStopWindow
+        if stage >= window and sum(improvements[-window:]) < 0:
+            break
+    total = sum(importance)
+    return np.array(
+        [float(i / total * stage) if total else 0.0 for i in importance]
+    ), stage
+
+
+def _near_values(seed: int) -> np.ndarray:
+    """Eight factors with values closer than 1e-7, and two targets that follow them.
+
+    Values step by 0.1, and up to three nudges of 4e-8 make some of them runs
+    of near values that span more than 1e-7. A few are 5e-7 higher.
+    """
+    rng = np.random.default_rng(seed)
+    steps = 0.1 * rng.poisson(0.8, size=(300, 8)) - 0.3 * (np.arange(8) >= 4)
+    nudges = 4e-8 * rng.integers(0, 4, size=(300, 8))
+    values = steps + nudges + 5e-7 * (rng.random((300, 8)) < 0.1)
+    followers = [values[:, 0] + values[:, 5], 3 * values[:, 2]]
+    targets = [f + rng.normal(0, 0.05, 300) for f in followers]
+    return np.column_stack([values, *targets]).astype(np.float32)
+
+
+@pytest.mark.parametrize("form", ["raw", "log", "near"])
+def test_links_are_those_of_an_exact_fit_of_the_definition(form):
+    if form == "near":
+        values, n_factors = _near_values(3), 8
+        gaps = np.diff(np.unique(values[:, 0]).astype(np.float64))
+        assert (gaps < 1e-7).any() and ((gaps > 1e-7) & (gaps < 1e-6)).any()
+    else:
+        values, n_factors = _values(form)[0], 300
+    names = [f"G{column}" for column in range(values.shape[1])]
+    rng = np.random.default_rng(["raw", "log", "near"].index(form))
+    stopped = links_found = 0
+    for trial in range(16):
+        cells = np.sort(
+            rng.choice(len(values), int(rng.integers(8, 80)), replace=False)
+        )
+        varying = np.flatnonzero(np.ptp(values[cells], axis=0) > 0)
+        # Every fourth target is itself a factor.
+        pool = varying[varying < n_factors] if trial % 4 == 0 else varying
+        target = int(rng.choice(pool))
+        factors = rng.choice(
+            n_factors, min(n_factors, int(rng.integers(2, 20))), replace=False
+        )
+        if target < n_factors:
+            factors = np.union1d(factors, [target])
+        others = [int(f) for f in np.sort(factors) if f != target]
+        parameters = GrnParameters(
+            maxStages=int(rng.integers(5, 60)),
+            earlyStopWindow=int(rng.integers(2, 15)),
+            maxFeatures=float(rng.choice([0.1, 0.3, 1.0])),
+            subsample=float(rng.choice([0.5, 0.9])),
+            learningRate=float(rng.choice([0.01, 0.1])),
+            earlyStopping=str(rng.choice(["stage", "consecutive"])),
+        )
+        seed = [0, 2**32 - 1][trial] if trial < 2 else int(rng.integers(2**32))
+
+        links = infer_grn(
+            values[cells],
+            names,
+            [names[factor] for factor in factors],
+            targets=[names[target]],
+            seed=seed,
+            parameters=parameters,
+        )
+        expected, stages = _exact_fit(
+            values[np.ix_(cells, others)],
+            values[cells, target].astype(np.float64).tolist(),
+            parameters,
+            seed,
+        )
+
+        found = links.set_index("TF")["importance"]
+        assert set(found.index) <= {names[factor] for factor in others}
+        observed = found.reindex([names[f] for f in others], fill_value=0.0).to_numpy()
+        message = f"trial {trial}: target {target}, factors {others}, {parameters}"
+        np.testing.assert_allclose(
+            observed, expected, rtol=0, atol=1e-9 * expected.max(), err_msg=message
+        )
+        # Importances sum to the stages.
+        assert round(observed.sum()) == (stages if expected.any() else 0), message
+        stopped += stages < parameters.maxStages
+        links_found += len(links)
+    # Some fits stop early, and most find links.
+    assert stopped > 3 and links_found > 30
+
+
+@pytest.mark.parametrize(
+    ("counts", "target", "seed", "importances"),
+    [
+        # In the bag are the cells with targets 0, 1, 1 and 0. Parting a 1 or a
+        # 0 from the others gains the same, and factor 1, drawn first, parts
+        # the 1, which lowers the error by 3 * 1 / 4 * (2 / 3)**2 = 1/3. Then
+        # factor 0 parts a 0: 2 * 1 / 3 * (1 / 2)**2 = 1/6.
+        (
+            [[0, 0], [0, 0], [0, 2], [1, 0], [1, 0]],
+            [0, 1, 1, 2, 0],
+            3162,
+            [1 / 3, 2 / 3],
+        ),
+        # In the bag are targets 1, 2, 2 and 1. Factor 1 parts either 1 for the
+        # same gain, and its lower split wins, which lowers the error by
+        # 1 * 3 / 4 * (2 / 3)**2 = 1/3. Then factor 0 parts the other 1 from
+        # the 2s: 1 * 2 / 3 * 1**2 = 2/3.
+        (
+            [[0, 2], [1, 1], [2, 4], [1, 0], [0, 0]],
+            [1, 2, 2, 1, 0],
+            6561,
+            [2 / 3, 1 / 3],
+        ),
+        # In the bag are targets 1, 0, 2, 1 and 1, and every split leaves a
+        # mean of 1 on both sides, so there are no links. Sums in the order of
+        # each factor's values make the sides differ by rounding.
+        (
+            [[0, 2], [1, 3], [0, 0], [0, 0], [0, 1], [0, 2]],
+            [0, 1, 0, 2, 1, 1],
+            8173,
+            [0, 0],
+        ),
+    ],
+)
+def test_ties_that_rounding_would_settle_follow_the_definition(
+    counts, target, seed, importances
+):
+    values = np.column_stack([counts, target]).astype(np.float32)
+    parameters = GrnParameters(maxStages=1, maxFeatures=1.0)
 
     links = infer_grn(
-        expression,
+        values,
+        ["F0", "F1", "T"],
+        ["F0", "F1"],
+        targets=["T"],
+        seed=seed,
+        parameters=parameters,
+    )
+
+    found = links.set_index("TF")["importance"].reindex(["F0", "F1"], fill_value=0.0)
+    np.testing.assert_allclose(found, importances, rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("form", "rule", "seed", "correlation", "strongest", "stages"),
+    [
+        ("raw", "stage", 2**31 + 7, 0.99, 0.9, 0.6),
+        ("log", "stage", 7, 0.97, 0.8, 0.75),
+        ("raw", "consecutive", 7, 0.99, 0.9, 0.9),
+    ],
+)
+def test_links_agree_with_those_of_scikit_learn(
+    form, rule, seed, correlation, strongest, stages
+):
+    # The links differ from scikit-learn's only where splits tie. The limits
+    # lie between this fit, which reaches 0.998, 0.988 and 0.997 for the
+    # correlation, and fits broken on purpose: a wrong gain or draw reaches at
+    # most 0.94, and a stopping window one stage short equal stages for 28%
+    # and 55% of the targets.
+    values, names = _values(form)
+    reference = _reference()
+    targets = reference["targets"].tolist()
+    expected = reference[f"{form}_{rule}"].astype(np.float64)
+
+    links = infer_grn(
+        values,
         names,
-        names[:30],
-        targets=targets,
-        seed=7,
+        names[:300],
+        targets=[names[target] for target in targets],
+        seed=seed,
         parameters=GrnParameters(earlyStopping=rule),
+        nthreads=4,
     )
 
-    expected = reference[f"{form}_{rule}"]
-    for target, importances in zip(targets, expected, strict=True):
-        found = links[links["target"] == target].set_index("TF")["importance"]
-        observed = found.reindex(names[:30], fill_value=0.0).to_numpy()
-        # The same factors, and importances that sum to the same stages.
-        np.testing.assert_array_equal(observed, importances, err_msg=target)
-    # Weak targets stop at the first window, and other fits run longer.
-    stages = np.round(expected.sum(axis=1))
-    assert stages.min() == 25 and stages.max() > 25
-
-
-@pytest.mark.parametrize("seed", [0, 2**32 - 1])
-def test_the_smallest_and_largest_seeds_draw_as_scikit_learn(seed):
-    reference = _reference()
-    counts = reference["counts"]
-    names = reference["names"].tolist()
-    targets = [names[row] for row in reference["targets"][:5]]
-
-    links = infer_grn(counts, names, names[:30], targets=targets, seed=seed)
-
-    for target, importances in zip(
-        targets, reference[f"raw_stage_seed_{seed}"], strict=True
-    ):
-        found = links[links["target"] == target].set_index("TF")["importance"]
-        observed = found.reindex(names[:30], fill_value=0.0).to_numpy()
-        np.testing.assert_array_equal(observed, importances, err_msg=target)
-
-
-@pytest.mark.parametrize("form", ["raw", "log"])
-def test_factors_known_constant_keep_their_order_as_in_scikit_learn(form):
-    # 300 factors of the fixture's 400 cells, many detected in a few cells
-    # only, so a node's children know more constant factors than its sibling.
-    reference = _reference()
-    counts, totals = reference["many_counts"], reference["many_totals"]
-    values = counts.astype(np.float32)
-    if form == "log":
-        values = np.log1p(counts / np.maximum(totals, 1)[:, None] * 1e4)
-    names = [f"F{index}" for index in range(300)]
-    names += [f"T{index}" for index in range(counts.shape[1] - 300)]
-
-    links = infer_grn(
-        values.astype(np.float32), names, names[:300], targets=names[300:], seed=0
+    observed = np.zeros_like(expected)
+    for row, target in enumerate(targets):
+        found = links[links["target"] == names[target]].set_index("TF")["importance"]
+        observed[row] = found.reindex(names[:300], fill_value=0.0).to_numpy()
+    # A target that is a factor has no link from itself, nor in the reference.
+    own = [(row, target) for row, target in enumerate(targets) if target < 300]
+    assert len(own) == 8
+    assert not any(
+        observed[row, target] or expected[row, target] for row, target in own
     )
-
-    for target, importances in zip(
-        names[300:], reference[f"many_{form}_stage"], strict=True
-    ):
-        found = links[links["target"] == target].set_index("TF")["importance"]
-        observed = found.reindex(names[:300], fill_value=0.0).to_numpy()
-        np.testing.assert_array_equal(
-            observed, np.where(importances > 0, importances, 0.0), err_msg=target
-        )
-
-
-def test_values_closer_than_1e_7_are_one_value_as_in_scikit_learn():
-    # Eight made-up factors whose values differ by less than 1e-7 in some
-    # cells, four of them below zero, and four targets that follow them over
-    # 570 to 1,237 stages.
-    reference = _reference()
-    values = reference["near_values"]
-    names = [f"F{index}" for index in range(8)] + [f"T{index}" for index in range(4)]
-    gaps = np.diff(np.unique(values[:, 0]))
-    assert gaps.min() < 1e-7 and values[:, 4:8].min() < 0
-
-    links = infer_grn(values, names, names[:8], targets=names[8:], seed=11)
-
-    for target, importances in zip(names[8:], reference["near_stage"], strict=True):
-        found = links[links["target"] == target].set_index("TF")["importance"]
-        observed = found.reindex(names[:8], fill_value=0.0).to_numpy()
-        np.testing.assert_array_equal(observed, importances, err_msg=target)
-    assert np.round(reference["near_stage"].sum(axis=1)).min() > 500
-
-
-# Values of 64 cells whose sort exhausts its depth on a part of 16 cells, which
-# a heap sort then orders, in pairs of equal values.
-_HEAP_SORTED = [
-    22, 3, 58, 27, 44, 6, 39, 5, 49, 39, 9, 45, 57, 33, 2, 41,
-    4, 10, 33, 46, 14, 47, 63, 55, 23, 62, 1, 19, 61, 26, 11, 16,
-    48, 53, 37, 35, 18, 60, 7, 29, 0, 31, 43, 51, 24, 20, 59, 15,
-    52, 37, 29, 31, 12, 27, 36, 41, 25, 17, 13, 8, 54, 50, 56, 21,
-]  # fmt: skip
-# The order of the cells after scikit-learn 1.9.1's sort of those values,
-# from sklearn.utils._sorting._py_simultaneous_sort.
-_SCIKIT_LEARN_ORDER = [
-    40, 26, 14, 1, 16, 7, 5, 38, 59, 10, 17, 30, 52, 58, 20, 47,
-    31, 57, 36, 27, 45, 63, 0, 24, 44, 56, 29, 3, 53, 50, 39, 51,
-    41, 13, 18, 35, 54, 49, 34, 9, 6, 15, 55, 42, 4, 11, 19, 21,
-    32, 8, 61, 43, 48, 33, 60, 23, 62, 12, 2, 46, 37, 28, 25, 22,
-]  # fmt: skip
-
-
-def test_a_sort_that_ends_in_a_heap_sort_orders_ties_as_scikit_learn():
-    row = np.array(_HEAP_SORTED, dtype=np.float32)
-    cells = np.arange(len(row), dtype=np.uint32)
-
-    boosting._sort_cells(row, cells)
-
-    assert cells.tolist() == _SCIKIT_LEARN_ORDER
-    # Equal values do not keep the order of their cells.
-    assert cells.tolist() != np.argsort(row, kind="stable").tolist()
-
-
-# Counts of 100 cells, zero in 36 of them, the first, middle and last among
-# them, so that the first pivot is zero. The partition around it leaves the
-# other cells in the order of _HEAP_SORTED, whose sort exhausts its depth.
-_DETECTED_HEAP_SORTED = [
-    0, 0, 0, 0, 0, 22, 0, 57, 32, 0, 21, 52, 44, 0, 32, 19, 36, 0, 38, 0,
-    54, 63, 0, 56, 0, 15, 5, 42, 34, 58, 46, 10, 50, 40, 59, 0, 0, 23, 4, 0,
-    28, 45, 7, 0, 6, 0, 40, 0, 0, 0, 0, 3, 0, 0, 11, 34, 47, 0, 48, 64,
-    0, 24, 0, 2, 20, 62, 27, 12, 17, 49, 0, 0, 0, 0, 61, 8, 30, 1, 0, 0,
-    0, 25, 0, 60, 16, 53, 38, 30, 0, 13, 28, 37, 42, 26, 18, 14, 9, 55, 51, 0,
-]  # fmt: skip
-# The order of the cells after scikit-learn 1.9.1's sort of those counts.
-_DETECTED_SCIKIT_LEARN_ORDER = [
-    0, 1, 2, 3, 4, 99, 6, 88, 82, 9, 80, 79, 78, 13, 73, 72, 71, 17, 70, 19,
-    62, 60, 22, 57, 24, 53, 52, 50, 49, 48, 47, 45, 43, 39, 36, 35, 77, 63, 51, 38,
-    26, 44, 42, 75, 96, 31, 54, 67, 89, 95, 25, 84, 68, 94, 15, 64, 10, 5, 37, 61,
-    81, 93, 66, 40, 90, 76, 87, 8, 14, 55, 28, 16, 91, 86, 18, 46, 33, 27, 92, 12,
-    41, 30, 56, 58, 69, 32, 98, 11, 85, 20, 97, 23, 7, 29, 34, 83, 74, 65, 21, 59,
-]  # fmt: skip
-
-
-def test_detected_cells_that_end_in_a_heap_sort_keep_scikit_learns_order():
-    row = np.array(_DETECTED_HEAP_SORTED, dtype=np.float32)
-    lowest, _, above = boosting.factor_cells(row[None, :])
-    full = np.arange(len(row), dtype=np.uint32)
-    few = full.copy()
-    where = np.arange(len(row), dtype=np.uint32)
-    marks = np.zeros(2, dtype=np.uint64)
-
-    boosting._sort_cells(row, full)
-    first = boosting._sort_few_above_lowest(row, lowest[0], above, few, where, 0, marks)
-
-    assert full.tolist() == few.tolist() == _DETECTED_SCIKIT_LEARN_ORDER
-    assert first == 36
-    assert full.tolist() != np.argsort(row, kind="stable").tolist()
-
-
-@pytest.mark.parametrize("lowest", [0.0, -1.5])
-def test_skipping_cells_at_the_lowest_value_keeps_the_order_of_a_full_sort(lowest):
-    rng = np.random.default_rng(int(-lowest * 10))
-    n_cells = 3000
-    for trial in range(40):
-        # Few distinct values above the lowest, as counts have.
-        density = (0.002, 0.02, 0.1, 0.2)[trial % 4]
-        row = np.full(n_cells, lowest, dtype=np.float32)
-        detected = rng.random(n_cells) < density
-        row[detected] = lowest + rng.integers(1, 4, size=detected.sum())
-        lowest_value, starts, above = boosting.factor_cells(row[None, :])
-        in_bag = np.sort(rng.choice(n_cells, int(0.9 * n_cells), replace=False))
-        start = int(rng.integers(0, 200))
-        size = int(rng.integers(16, 2500))
-        chosen = rng.permutation(in_bag)[:size]
-        # The kernel skips cells only when the median of the first, middle and
-        # last cells, the first pivot, is the lowest value, as here.
-        lows = chosen[row[chosen] == lowest][:3]
-        others = chosen[~np.isin(chosen, lows)]
-        node = np.insert(others, [0, size // 2 - 1, size - 3], lows)
-        assert (row[node[[0, size // 2, size - 1]]] == lowest).all()
-        where = np.full(n_cells, 2**32 - 1, dtype=np.uint32)
-        where[node] = start + np.arange(len(node))
-        marks = np.zeros((n_cells + 63) // 64, dtype=np.uint64)
-
-        full = node.astype(np.uint32)
-        boosting._sort_cells(row, full)
-        few = node.astype(np.uint32)
-        first = boosting._sort_few_above_lowest(
-            row, lowest_value[0], above, few, where, start, marks
-        )
-
-        np.testing.assert_array_equal(few, full)
-        assert first == np.sum(row[node] == lowest)
-        np.testing.assert_array_equal(where[few], start + np.arange(len(few)))
-        assert not marks.any()
+    others = np.ones(expected.shape, dtype=bool)
+    others[tuple(np.transpose(own))] = False
+    assert np.corrcoef(observed[others], expected[others])[0, 1] > correlation
+    assert np.mean(observed.argmax(axis=1) == expected.argmax(axis=1)) >= strongest
+    same_stages = np.round(observed.sum(axis=1)) == np.round(expected.sum(axis=1))
+    assert same_stages.mean() >= stages
 
 
 def test_grn_leaves_each_factor_out_of_its_own_model():
@@ -285,9 +429,8 @@ def test_grn_finds_the_simulated_regulators():
 
 
 def test_grn_is_independent_of_thread_count_and_sorted(monkeypatch):
-    reference = _reference()
-    names = reference["names"].tolist()
-    expression = _normalized(reference["counts"])
+    values, names = _values("log")
+    expression, names = values[:, :60], names[:60]
     threads: set[str] = set()
     fit = boosting.fit_boosted_trees
 
@@ -503,13 +646,13 @@ def test_a_fit_asked_to_stop_returns_at_its_next_stage():
     rng = np.random.default_rng(2)
     factors = rng.poisson(1.0, size=(3, 50)).astype(np.float32)
     target = factors[0] + rng.poisson(1.0, size=50)
-    detected = boosting.factor_cells(factors)
+    sorted_cells = boosting.sort_factor_cells(factors)
 
     def fit(stop: bool) -> tuple[np.ndarray, np.ndarray]:
         cancel = np.full(1, stop)
         return grn._fit_links(
             factors,
-            detected,
+            sorted_cells,
             np.arange(3),
             None,
             target,
@@ -522,42 +665,44 @@ def test_a_fit_asked_to_stop_returns_at_its_next_stage():
     assert len(fit(True)[1]) == 0
 
 
-def test_a_fit_holds_what_grn_fit_bytes_charges():
+def test_the_fits_hold_what_grn_fit_bytes_charges():
     # Numba allocates its arrays through Python's allocator, which traces.
+    # Every cell but one is above each factor's lowest value, so the sorted
+    # cells take as much as the factors' values.
     rng = np.random.default_rng(5)
-    n_cells, n_factors, max_stages = 60_000, 10, 3
-    factors = rng.poisson(0.3, size=(n_factors, n_cells)).astype(np.float32)
-    detected = boosting.factor_cells(factors)
-    # A column of a float32 matrix, which the fit copies as float64.
-    target = (factors[0] * 2 + rng.poisson(0.5, size=n_cells)).astype(np.float32)
+    n_cells, n_factors, max_stages = 200_000, 3, 3
+    factors = rng.normal(size=(n_cells, n_factors))
+    target = 2 * factors[:, 0] + rng.normal(size=n_cells)
+    matrix = np.column_stack([factors, target]).astype(np.float32)
     parameters = GrnParameters(maxStages=max_stages, earlyStopWindow=max_stages)
-    cancel = np.zeros(1, dtype=bool)
 
-    def fit() -> tuple[np.ndarray, np.ndarray]:
-        return grn._fit_links(
-            factors,
-            detected,
+    def fit() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return grn._grn_links(
+            matrix,
+            [f"G{column}" for column in range(n_factors + 1)],
             np.arange(n_factors),
-            None,
-            np.asarray(target, dtype=np.float64),
-            parameters,
-            0,
-            cancel,
+            np.array([n_factors]),
+            seed=0,
+            parameters=parameters,
+            nthreads=1,
+            progress=None,
         )
 
-    # The kernels compile before the fit is traced.
+    # The kernels compile before the fits are traced.
     fit()
     tracemalloc.start()
     try:
         before = tracemalloc.get_traced_memory()[0]
         tracemalloc.reset_peak()
-        codes, importances = fit()
+        codes, _, importances = fit()
         held = tracemalloc.get_traced_memory()[1] - before
     finally:
         tracemalloc.stop()
 
     assert len(codes) > 0 and importances.sum() == pytest.approx(max_stages)
-    charged = grn.grn_fit_bytes(n_cells, n_factors, max_stages)
+    charged = grn.grn_fit_bytes(n_cells, n_factors, max_stages, 1)
     assert held_within_charge(held, charged)
-    # Without one of its three float64 vectors, the charge would be too small.
+    # The charge would be too small without the sorted cells, which are 4
+    # bytes for each cell and factor, or without one of a fit's float64 vectors.
+    assert not held_within_charge(held, charged - 4 * n_cells * n_factors)
     assert not held_within_charge(held, charged - 8 * n_cells)
