@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from ..utils.arguments import float_argument, integer_argument, quoted_examples
+from ..utils.logging import logger
 
 from .cistarget import _envelope, _rank_at_max, auc_rank_cutoff, recovery_aucs
 from .databases import RankingDatabase
@@ -171,9 +172,8 @@ def prune_modules(
         with their module ``target_weights``.
 
     Raises:
-        ValueError: If a database ranks fewer than half of the genes of the
-            modules, as one of another species or gene naming does; the
-            message names genes of both.
+        ValueError: If a database skips every module, as one of another
+            species or gene naming does; the message names genes of both.
     """
     if not databases:
         raise ValueError("At least one ranking database is required")
@@ -208,24 +208,39 @@ def prune_modules(
                 "or lower aucThreshold"
             )
         found, ranks = database.ranks(all_genes)
-        # A database of another species or gene naming would skip every module.
-        if 2 * len(found) < len(all_genes):
+        column = {gene: index for index, gene in enumerate(found.tolist())}
+        motifs = database.rowNames
+        held = [
+            np.asarray([gene in column for gene in module.genes])
+            for module in module_list
+        ]
+        skipped = [
+            bool(
+                (len(present) - present.sum()) / len(present)
+                >= parameters.maxMissingFraction
+            )
+            for present in held
+        ]
+        if module_list and all(skipped):
             unranked = [gene for gene in all_genes if gene not in database]
             raise ValueError(
                 f"{database.name} ranks {len(found):,} of the {len(all_genes):,} "
-                "genes of the modules, so their modules would be skipped. It names "
-                f"genes such as {quoted_examples(database.featureNames[:3])}, and "
-                f"the modules {quoted_examples(unranked[:3])}; pass a database "
-                "that ranks the genes of the modules' species by their names"
+                "genes of the modules, and lacks a maxMissingFraction of "
+                f"{parameters.maxMissingFraction:g} or more of the genes of every "
+                "module, so it would skip them all. It names genes such as "
+                f"{quoted_examples(database.featureNames[:3])}, and the modules "
+                f"{quoted_examples(unranked[:3])}; pass a database that ranks the "
+                "genes of the modules' species by their names"
             )
-        column = {gene: index for index, gene in enumerate(found.tolist())}
-        motifs = database.rowNames
+        if any(skipped):
+            logger.info(
+                f"{database.name} skips {sum(skipped):,} of the {len(skipped):,} "
+                f"modules, {parameters.maxMissingFraction:.0%} or more of whose "
+                "genes it does not rank"
+            )
 
-        def prune_one(module: _Module) -> list[dict[str, object]]:
-            present = np.asarray([gene in column for gene in module.genes])
-            if (len(module.genes) - present.sum()) / len(module.genes) >= (
-                parameters.maxMissingFraction
-            ):
+        def prune_one(module: _Module, present: np.ndarray, skip: bool) -> list:
+            if skip:
                 return []
             # ctxcore loads the present genes sorted by name.
             order = np.argsort(module.genes[present], kind="stable")
@@ -277,11 +292,8 @@ def prune_modules(
                 )
             return rows
 
-        def run(module: _Module) -> list[dict[str, object]]:
-            return prune_one(module)
-
         if nthreads == 1:
-            results = map(run, module_list)
+            results = map(prune_one, module_list, held, skipped)
             for rows in results:
                 records.extend(rows)
                 done += 1
@@ -289,7 +301,7 @@ def prune_modules(
                     progress(done, total_tasks)
         else:
             with ThreadPoolExecutor(max_workers=nthreads) as executor:
-                for rows in executor.map(run, module_list):
+                for rows in executor.map(prune_one, module_list, held, skipped):
                     records.extend(rows)
                     done += 1
                     if progress is not None:

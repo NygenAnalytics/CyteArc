@@ -583,29 +583,11 @@ def best_motif_scores(
     Returns:
         A float64 sequences-by-motifs array.
     """
-    if not matrices:
-        raise ValueError("At least one motif matrix is required")
-    forward_matrices = [np.asarray(matrix, dtype=np.float64) for matrix in matrices]
-    if any(
-        values.ndim != 2 or values.shape[1] != 4 or values.shape[0] == 0
-        for values in forward_matrices
-    ):
-        raise ValueError("Every motif matrix must be a non-empty (width, 4) matrix")
-    motif_offsets = np.zeros(len(matrices) + 1, dtype=np.int64)
-    motif_offsets[1:] = np.cumsum([len(values) for values in forward_matrices])
-    lengths = [len(values) for values in sequences]
-    sequence_offsets = np.zeros(len(lengths) + 1, dtype=np.int64)
-    sequence_offsets[1:] = np.cumsum(lengths)
-    codes = (
-        np.concatenate(sequences).astype(np.uint8, copy=False)
-        if sequence_offsets[-1]
-        else np.zeros(0, dtype=np.uint8)
-    )
     scores: np.ndarray = _best_scores(
-        codes,
-        sequence_offsets,
-        np.ascontiguousarray(np.vstack(forward_matrices)),
-        motif_offsets,
+        np.concatenate(sequences),
+        np.cumsum([0, *map(len, sequences)]),
+        np.vstack(matrices),
+        np.cumsum([0, *map(len, matrices)]),
     )
     return scores
 

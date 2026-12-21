@@ -890,9 +890,8 @@ def test_aggregation_refuses_the_settings_of_an_approximate_search(
     # CyteArc 1.6.0 left the settings out with a warning that 1.7.0 refuses them.
     assert str(refused.value) == (
         f"ann_params contains unsupported parameters: {names}; it takes 'space', "
-        "the distance between profiles: 'l2', 'ip' or 'cosine'. Feature modules "
-        "find each feature's nearest features exactly, so they take no settings "
-        "of an approximate search"
+        "the distance between profiles: 'l2', 'ip' or 'cosine', and no settings "
+        "of a search, which is exact"
     )
     assert _aggregation_artifacts(datastore) == before
 

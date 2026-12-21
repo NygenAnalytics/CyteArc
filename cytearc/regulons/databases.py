@@ -12,6 +12,8 @@ import pandas as pd
 from ..metadata.records import MISSING_TEXT, parse_numbers
 from ..utils.arguments import float_argument, integer_argument, quoted_examples
 from ..utils.delimited import require_columns, text_chunks, text_layout
+from ..utils.logging import logger
+from ..utils.numba import numba_threads
 
 if TYPE_CHECKING:
     from ..features.genomic.motifs import Motif
@@ -166,7 +168,6 @@ def rank_genes_by_motifs(
     downstream: int = 100,
     background: Literal["subject", "even"] | Sequence[float] | np.ndarray = "subject",
     pseudocount: float = 0.8,
-    tie_seed: int = 0,
     nthreads: int = 1,
 ) -> RankingDatabase:
     """Rank genes by how well each motif matches near their start, as a cisTarget database.
@@ -180,10 +181,11 @@ def rank_genes_by_motifs(
     name that several genes share, such as a gene of the pseudoautosomal
     regions of X and Y, takes its best score of all their windows.
 
-    Each motif ranks the gene names by decreasing score, and names of equal
-    score in the order of one permutation that ``tie_seed`` draws. The ranks,
-    zero-based, go to a Feather file with a row for each motif, named in a
-    ``motifs`` column, and a column for each gene name, which
+    Each motif ranks the gene names by decreasing score. Names whose scores
+    are equal to 9 decimals share their mean rank, rounded down to a whole
+    number, as those without a stretch to score do, so the ranks do not depend
+    on chance. The zero-based ranks go to a Feather file with a row for each
+    motif, named in a ``motifs`` column, and a column for each gene name, which
     ``RankingDatabase`` reads and ``prune_modules`` takes. Writing it needs
     polars, of the ``regulons`` extra. Genes on chromosomes that the genome
     does not hold are left out, with a warning that names the chromosomes.
@@ -201,7 +203,6 @@ def rank_genes_by_motifs(
             windows, ``"even"`` uses 0.25 each, or pass four frequencies.
         pseudocount: Total pseudocount per motif position, split by the
             background.
-        tie_seed: Seed of the order of gene names of equal score.
         nthreads: Threads that score the windows. The ranks do not depend
             on it.
 
@@ -210,25 +211,34 @@ def rank_genes_by_motifs(
 
     Raises:
         ImportError: If polars is not installed.
+        FileNotFoundError: If the folder of ``path`` does not exist.
         ValueError: If an argument cannot be ranked by, such as genes on
-            none of the genome's chromosomes; the message names it.
+            none of the genome's chromosomes, or genes without a name or past
+            the end of their chromosome; the message names it.
     """
-    from ..features.genomic.annotation import transcription_start_sites
+    from scipy.stats import rankdata
+
+    from ..features.genomic.annotation import (
+        shared_chromosomes,
+        transcription_start_sites,
+    )
     from ..features.genomic.motifs import (
         background_frequencies,
         best_motif_scores,
         log_odds_matrix,
     )
-    from ..utils.logging import logger
-    from ..utils.numba import numba_threads
 
     polars = _polars()
+    folder = os.path.dirname(os.fspath(path))
+    if folder and not os.path.isdir(folder):
+        raise FileNotFoundError(
+            f"path is in the folder {folder!r}, which does not exist"
+        )
     upstream = integer_argument(upstream, "upstream", minimum=0)
     downstream = integer_argument(downstream, "downstream", minimum=0)
     if upstream + downstream == 0:
         raise ValueError("upstream and downstream leave a window of no bases")
     pseudocount = float_argument(pseudocount, "pseudocount")
-    tie_seed = integer_argument(tie_seed, "tie_seed", minimum=0)
     nthreads = integer_argument(nthreads, "nthreads", minimum=1)
     motif_ids = [motif.motifId for motif in motifs]
     # A database scores each motif against the others, so it ranks two or more.
@@ -237,52 +247,55 @@ def rank_genes_by_motifs(
     missing = {"chrom", "start", "end", "strand", "gene_name"} - set(genes.columns)
     if missing:
         raise ValueError(f"genes lacks columns {sorted(missing)}")
-    chromosomes = genes["chrom"].astype(str).to_numpy()
-    held = np.isin(chromosomes, genome.names)
-    if not held.any():
+    if genes.empty:
+        raise ValueError("genes holds no genes")
+    unnamed = genes[genes["gene_name"].isna()]
+    if len(unnamed):
         raise ValueError(
-            f"No chromosome of the genes, such as {chromosomes[0]!r}, is a sequence "
-            f"of the genome, such as {genome.names[0]!r}; use one naming, for "
-            "example with or without a 'chr' prefix"
+            f"genes holds {len(unnamed):,} genes without a gene_name, such as one "
+            f"on {unnamed['chrom'].iloc[0]} from base {unnamed['start'].iloc[0]:,}; "
+            "name them, for example by their gene_id, or leave them out"
         )
+    chromosomes = genes["chrom"].astype(str)
+    shared_chromosomes(
+        chromosomes.to_numpy(), np.asarray(genome.names, dtype=object), "the genome"
+    )
+    held = chromosomes.isin(genome.names)
     if not held.all():
         logger.warning(
             f"Leaving out {int((~held).sum())} genes on chromosomes that the genome "
             f"does not hold: {quoted_examples(sorted(set(chromosomes[~held])))}"
         )
-    kept = genes.loc[held]
-    names = kept["gene_name"].astype(str).to_numpy()
-    reserved = sorted(set(names) & set(INDEX_COLUMNS))
-    if reserved:
-        raise ValueError(
-            f"A gene may not be named {quoted_examples(reserved)}, which names the "
-            "motifs of a ranking database"
-        )
+    kept = genes.loc[held.to_numpy()]
+    chroms = chromosomes[held].tolist()
+    lengths = np.array([genome.length(chrom) for chrom in chroms])
     sites = transcription_start_sites(kept)
+    past = np.flatnonzero(sites >= lengths)
+    if len(past):
+        first = past[0]
+        raise ValueError(
+            f"Gene {kept['gene_name'].iloc[first]!r} starts at base "
+            f"{sites[first] + 1:,} of {chroms[first]}, which has "
+            f"{lengths[first]:,} bases in the genome; the annotation and the "
+            "genome are of different assemblies"
+        )
     starts = np.where(
         kept["strand"].to_numpy() == "+", sites - upstream, sites - downstream + 1
     )
-    sequences = []
-    for chrom, start in zip(chromosomes[held], starts.tolist(), strict=True):
-        length = genome.length(chrom)
-        begin = min(max(start, 0), length)
-        end = min(max(start + upstream + downstream, 0), length)
-        sequences.append(genome.encode(chrom, begin, end))
+    stops = np.minimum(starts + upstream + downstream, lengths)
+    sequences = [
+        genome.encode(chrom, start, stop)
+        for chrom, start, stop in zip(
+            chroms, np.maximum(starts, 0).tolist(), stops.tolist(), strict=True
+        )
+    ]
     frequencies = background_frequencies(background, sequences)
     matrices = [
         log_odds_matrix(motif.counts, frequencies, pseudocount=pseudocount)
         for motif in motifs
     ]
-    codes, gene_names = pd.factorize(names)
-    # The place of each gene name in the order of names of equal score.
-    tie_order = np.empty(len(gene_names), dtype=np.int64)
-    tie_order[np.random.default_rng(tie_seed).permutation(len(gene_names))] = np.arange(
-        len(gene_names)
-    )
-    fits_int16 = len(gene_names) <= np.iinfo(np.int16).max
-    ranks = np.empty(
-        (len(motifs), len(gene_names)), dtype=np.int16 if fits_int16 else np.int32
-    )
+    codes, gene_names = pd.factorize(kept["gene_name"].astype(str))
+    ranks = np.empty((len(gene_names), len(motifs)), dtype=np.int32)
     for first in range(0, len(motifs), _MOTIFS_PER_BLOCK):
         with numba_threads(nthreads):
             scores = best_motif_scores(
@@ -290,16 +303,12 @@ def rank_genes_by_motifs(
             )
         by_name = np.full((len(gene_names), scores.shape[1]), -np.inf)
         np.maximum.at(by_name, codes, scores)
-        for column in range(scores.shape[1]):
-            order = np.lexsort((tie_order, -by_name[:, column]))
-            ranks[first + column, order] = np.arange(len(gene_names))
-    frame = polars.DataFrame(
-        [
-            polars.Series(str(name), ranks[:, column])
-            for column, name in enumerate(gene_names)
-        ]
-        + [polars.Series("motifs", motif_ids)]
-    )
+        # Rounding makes equal the scores that the order of their sums parts.
+        ranks[:, first : first + _MOTIFS_PER_BLOCK] = (
+            rankdata(-np.round(by_name, 9), axis=0) - 1
+        )
+    genes_by_motifs = map(polars.Series, map(str, gene_names), ranks)
+    frame = polars.DataFrame([*genes_by_motifs, polars.Series("motifs", motif_ids)])
     frame.write_ipc(path, compression="zstd")
     return RankingDatabase(path)
 

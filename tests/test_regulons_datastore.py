@@ -45,13 +45,14 @@ def _open(zarr_loc: str, **kwargs) -> DataStore:
     )
 
 
-def _grn(store: DataStore) -> ArtifactRef:
+def _grn(store: DataStore, **kwargs) -> ArtifactRef:
     """The network of every cell and gene, reused once any test computed it."""
     return store.regulons.grn(
         store.snapshot_cell_selection("everyone"),
         features=store.features.universe(),
         tfs=TFS,
         **FAST,
+        **kwargs,
     )
 
 
@@ -135,6 +136,22 @@ def test_grn_reuses_identical_requests_and_separates_seeds(store_path):
 
     assert again == first
     assert reseeded != first
+
+
+def test_grn_infers_a_saved_network_again_only_when_asked(store_path, tmp_path):
+    path = _copy(store_path, tmp_path)
+    ref = _grn(_open(path))
+    fitted = _open(path).regulons.load_grn(ref).adjacencies
+    # As a network that another release saved, whose fit gave other importances.
+    group = artifact_group(zarr.open_group(path, mode="r+"), ref)
+    group["importance"][:] = group["importance"][:] / 2
+
+    store = _open(path)
+    kept = store.regulons.load_grn(_grn(store)).adjacencies
+    again = store.regulons.load_grn(_grn(store, invalidate_cache=True)).adjacencies
+
+    np.testing.assert_array_equal(kept["importance"], fitted["importance"] / 2)
+    pd.testing.assert_frame_equal(again, fitted)
 
 
 @pytest.mark.parametrize(
@@ -347,8 +364,7 @@ def test_grn_charges_the_fit_of_each_thread(store_path, tmp_path):
 
     # Each thread holds one fit beside what the threads share.
     four, one = (
-        grn.grn_fit_bytes(N_CELLS, len(TFS), FAST["max_stages"], threads)
-        for threads in (4, 1)
+        grn.grn_fit_bytes(N_CELLS, len(TFS), nthreads=threads) for threads in (4, 1)
     )
     assert refusal(4).needed_bytes - refusal(1).needed_bytes == four - one > 0
 
@@ -718,6 +734,21 @@ def test_connection_specificity_streams_the_correlations_of_the_scores(scored):
         store.regulons.connection_specificity(auc, margin=float("inf"))
     with pytest.raises(TypeError, match="margin must be a real number"):
         store.regulons.connection_specificity(auc, margin="0.05")
+
+
+def test_connection_specificity_names_the_regulon_of_a_score_that_is_not_finite(
+    scored, tmp_path
+):
+    path, auc = scored
+    copy = str(tmp_path / "copy.zarr")
+    shutil.copytree(path, copy)
+    scores = artifact_group(zarr.open_group(copy, mode="r+"), auc)["scores"]
+    scores[scores.shape[0] - 1, 2] = np.nan
+    store = _open(copy)
+    name = store.scores.load(auc).source_names[2]
+
+    with pytest.raises(ValueError, match=f"The activity of '{name}' is NaN or"):
+        store.regulons.connection_specificity(auc)
 
 
 @pytest.mark.parametrize("kind", ["U", "T"], ids=["fixed width", "variable width"])

@@ -1,9 +1,10 @@
-import math
 import subprocess
 import sys
 import threading
+import time
 import tracemalloc
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
@@ -57,14 +58,14 @@ def _expression(seed: int = 0, n_cells: int = 120) -> tuple[np.ndarray, list[str
 
 
 def test_grnboost2_defaults_match_arboreto():
-    assert GRNBOOST2_PARAMETERS.regressor_kwargs() == {
-        "learning_rate": 0.01,
-        "n_estimators": 5000,
-        "max_features": 0.1,
-        "subsample": 0.9,
-    }
-    assert GRNBOOST2_PARAMETERS.earlyStopWindow == 25
-    assert GRNBOOST2_PARAMETERS.earlyStopping == "stage"
+    assert GRNBOOST2_PARAMETERS == GrnParameters(
+        learningRate=0.01,
+        maxStages=5000,
+        maxFeatures=0.1,
+        subsample=0.9,
+        earlyStopWindow=25,
+        earlyStopping="stage",
+    )
 
 
 class _ScikitLearnDraws:
@@ -131,23 +132,15 @@ def _exact_fit(
     n_draws = max(1, int(parameters.maxFeatures * n_factors))
     n_in_bag = max(1, int(parameters.subsample * n_cells))
     random = np.random.RandomState(seed)
-    prediction = [float(np.mean(target))] * n_cells
+    rate = Fraction(parameters.learningRate)
+    # scikit-learn's bounds: values this close are one, and a node whose
+    # variance is at most this is a leaf.
+    same_value, no_variance = np.float32(1e-7), Fraction(2) ** -52
+    residual = [Fraction(t) - sum(map(Fraction, target)) / n_cells for t in target]
     importance = [Fraction(0)] * n_factors
     improvements: list[Fraction] = []
     after = Fraction(0)
-    # Values are rounded to a grid whose unit is a power of two, 2**-44 to
-    # 2**-43 of the bag's cells times the widest first residual.
-    spread = max(abs(t - prediction[0]) for t in target)
-    unit = Fraction(2) ** (math.frexp(n_in_bag * spread)[1] - 44)
     for stage in range(1, parameters.maxStages + 1):
-
-        def residuals() -> list[int]:
-            return [
-                round(Fraction(t) / unit) - round(Fraction(p) / unit)
-                for t, p in zip(target, prediction, strict=True)
-            ]
-
-        residual = residuals()
         bag: list[int] = []
         for cell, draw in enumerate(random.uniform(size=n_cells)):
             if draw * (n_cells - cell) < n_in_bag - len(bag):
@@ -157,37 +150,37 @@ def _exact_fit(
             int(random.randint(np.iinfo(np.int32).max)), n_factors
         )
         before, previous = sum(residual[c] ** 2 for c in out), after
-        leaves: list[tuple[list[int], float]] = []
+        leaves: list[tuple[list[int], Fraction]] = []
 
         def grow(cells: list[int], reached: list[int], depth: int, known: int) -> None:
             # ``cells`` are the node's in the bag, and ``reached`` all of them.
             total, size, best = sum(residual[c] for c in cells), len(cells), None
-            if depth < 3 and len({residual[c] for c in cells}) > 1:
+            error = sum(residual[c] ** 2 for c in cells) - total**2 / size
+            if depth < 3 and error > size * no_variance:
 
                 def is_constant(factor: int) -> bool:
                     values = [factors[c, factor] for c in cells]
-                    return max(values) <= min(values) + np.float32(1e-7)
+                    return max(values) <= min(values) + same_value
 
                 tried, known = draws.node(known, n_draws, is_constant)
                 for factor in tried:
                     by_value = sorted(cells, key=lambda c: factors[c, factor])
-                    left = 0
+                    left = Fraction(0)
                     for n_left in range(1, size):
                         left += residual[by_value[n_left - 1]]
                         below = factors[by_value[n_left - 1], factor]
                         above = factors[by_value[n_left], factor]
-                        if above <= below + np.float32(1e-7):
+                        if above <= below + same_value:
                             continue
-                        gain = Fraction(left**2, n_left)
-                        gain += Fraction((total - left) ** 2, size - n_left)
+                        gain = left**2 / n_left + (total - left) ** 2 / (size - n_left)
                         # The factor drawn first wins a tie, by its lowest split.
                         if best is None or gain > best[0]:
                             best = gain, factor, (float(below) + float(above)) / 2
             if best is None:
-                leaves.append((reached, float(total * unit / size)))
+                leaves.append((reached, total / size))
                 return
             gain, factor, threshold = best
-            importance[factor] += (gain - Fraction(total**2, size)) * unit**2
+            importance[factor] += gain - total**2 / size
             left_of = {c: float(factors[c, factor]) <= threshold for c in reached}
             for side in (True, False):
                 grow(
@@ -200,10 +193,10 @@ def _exact_fit(
         grow(bag, list(range(n_cells)), 0, 0)
         for cells, value in leaves:
             for cell in cells:
-                prediction[cell] += parameters.learningRate * value
-        after = sum(residuals()[c] ** 2 for c in out) * unit**2 / len(out)
+                residual[cell] -= rate * value
+        after = sum(residual[c] ** 2 for c in out)
         if parameters.earlyStopping == "stage" or stage == 1:
-            improvements.append(before * unit**2 / len(out) - after)
+            improvements.append(before - after)
         else:
             improvements.append(previous - after)
         window = parameters.earlyStopWindow
@@ -408,11 +401,30 @@ def test_grn_leaves_each_factor_out_of_its_own_model():
         expression, names, ["TF1"], targets=["TF1"], seed=1, parameters=_FAST
     )
 
+    # No target gives no links either.
+    none = infer_grn(expression, names, names[:4], targets=[], seed=1)
+
     # Every other factor predicts TF1, and TF1 does not predict itself.
     assert sorted(links["TF"]) == ["TF0", "TF2", "TF3"]
     assert links["target"].tolist() == ["TF1"] * 3
-    assert alone.empty
-    assert list(alone.columns) == list(links.columns)
+    assert alone.empty and none.empty
+    assert list(alone.columns) == list(none.columns) == list(links.columns)
+
+
+def test_a_target_of_no_variance_to_scikit_learn_has_no_links():
+    # scikit-learn makes a leaf of a node whose variance is at most float64's
+    # epsilon, 2.2e-16. Counts times 1e-9 vary less, and counts times 1e-8 more.
+    expression, names = _expression(n_cells=200)
+    links = {}
+    for scale in (1e-9, 1e-8):
+        scaled = expression.astype(np.float64)
+        scaled[:, names.index("G0")] *= scale
+        links[scale] = infer_grn(
+            scaled, names, names[:4], targets=["G0"], seed=0, parameters=_FAST
+        )
+
+    assert links[1e-9].empty
+    assert links[1e-8]["TF"].iloc[0] == "TF0"
 
 
 def test_grn_finds_the_simulated_regulators():
@@ -483,6 +495,8 @@ def test_grn_reports_progress():
         ({"expression": np.zeros(8)}, "cells-by-genes"),
         ({"expression": np.ones((3, 8), dtype=complex)}, "real-valued"),
         ({"expression": np.full((3, 8), np.nan)}, "finite"),
+        # float32 holds the factors, and would hold this value as infinity.
+        ({"expression": np.full((3, 8), 1e39)}, "range of float32"),
         ({"expression": np.ones((1, 8))}, "two cells"),
     ],
 )
@@ -642,67 +656,159 @@ def test_an_error_on_the_calling_thread_stops_the_running_fits(monkeypatch):
     assert flags[0][0]
 
 
-def test_a_fit_asked_to_stop_returns_at_its_next_stage():
+def test_an_interrupt_while_targets_are_handed_over_stops_the_fits(monkeypatch):
+    expression, names = _expression(4, n_cells=200)
+    flags: list[np.ndarray] = []
+    handed: list[tuple] = []
+    fitting = threading.Event()
+    fit = boosting.fit_boosted_trees
+
+    def recorded(*args):
+        flags.append(args[-1])
+        fitting.set()
+        return fit(*args)
+
+    class Interrupted(ThreadPoolExecutor):
+        def submit(self, fn, /, *args, **kwargs):
+            # Ctrl-C arrives with the second target, while the first is fitted.
+            if handed:
+                assert fitting.wait(timeout=60)
+                raise KeyboardInterrupt
+            handed.append(args)
+            return super().submit(fn, *args, **kwargs)
+
+    monkeypatch.setattr(grn, "fit_boosted_trees", recorded)
+    monkeypatch.setattr(grn, "ThreadPoolExecutor", Interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        infer_grn(expression, names, names[:4], seed=0, nthreads=2)
+
+    # The fit in progress was asked to stop.
+    assert len(flags) == 1 and flags[0][0]
+
+
+def test_the_cells_of_a_factor_are_sorted_by_value_and_then_by_cell():
+    rng = np.random.default_rng(6)
+    factors = rng.integers(0, 4, size=(3, 500)).astype(np.float32)
+
+    lowest, starts, cells = boosting.sort_factor_cells(factors)
+
+    for factor, row in enumerate(factors):
+        expected = sorted(
+            np.flatnonzero(row > row.min()), key=lambda cell: (-row[cell], cell)
+        )
+        assert lowest[factor] == row.min()
+        assert cells[starts[factor] : starts[factor + 1]].tolist() == expected
+
+
+def test_sorting_the_factors_leaves_other_threads_running():
+    # Dense values, whose sort takes long, as normalized values can have.
+    factors = np.random.default_rng(0).normal(size=(120, 30_000)).astype(np.float32)
+    gaps, done = [], threading.Event()
+
+    def heartbeat() -> None:
+        last = time.perf_counter()
+        while not done.is_set():
+            time.sleep(0.001)
+            now = time.perf_counter()
+            gaps.append(now - last)
+            last = now
+
+    beating = threading.Thread(target=heartbeat)
+    beating.start()
+    start = time.perf_counter()
+    boosting.sort_factor_cells(factors)
+    sorting = time.perf_counter() - start
+    done.set()
+    beating.join()
+
+    # A sort that holds the GIL throughout silences the heartbeat for all of it.
+    assert max(gaps) < sorting / 2
+
+
+def test_a_running_fit_stops_when_another_thread_asks():
     rng = np.random.default_rng(2)
     factors = rng.poisson(1.0, size=(3, 50)).astype(np.float32)
     target = factors[0] + rng.poisson(1.0, size=50)
     sorted_cells = boosting.sort_factor_cells(factors)
 
-    def fit(stop: bool) -> tuple[np.ndarray, np.ndarray]:
-        cancel = np.full(1, stop)
-        return grn._fit_links(
+    def fit(max_stages: int, cancel: np.ndarray) -> int:
+        # A window as long as the fit never ends it early.
+        return boosting.fit_boosted_trees(
             factors,
             sorted_cells,
             np.arange(3),
-            None,
             target,
-            GRNBOOST2_PARAMETERS,
-            1,
+            *(0.01, max_stages, 0.1, 0.9, max_stages, True),
+            grn._legacy_generator(1),
             cancel,
-        )
+        )[1]
 
-    assert fit(False)[1].sum() > 25
-    assert len(fit(True)[1]) == 0
+    # The kernel compiles, and a fit asked to stop before it starts has no stage.
+    assert fit(1, np.zeros(1, dtype=bool)) == 1
+    assert fit(1, np.ones(1, dtype=bool)) == 0
+    cancel = np.zeros(1, dtype=bool)
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(fit, 1_000_000, cancel)
+        # This thread goes on only while the fit holds no GIL.
+        time.sleep(0.05)
+        cancel[0] = True
+        stages = running.result()
+
+    assert 0 < stages < 1_000_000
 
 
-def test_the_fits_hold_what_grn_fit_bytes_charges():
+def test_the_fits_hold_what_grn_fit_bytes_charges(monkeypatch):
     # Numba allocates its arrays through Python's allocator, which traces.
     # Every cell but one is above each factor's lowest value, so the sorted
-    # cells take as much as the factors' values.
+    # cells take as much as the factors' values. One target is a factor.
     rng = np.random.default_rng(5)
-    n_cells, n_factors, max_stages = 200_000, 3, 3
+    n_cells, n_factors = 20_000, 8
     factors = rng.normal(size=(n_cells, n_factors))
     target = 2 * factors[:, 0] + rng.normal(size=n_cells)
     matrix = np.column_stack([factors, target]).astype(np.float32)
-    parameters = GrnParameters(maxStages=max_stages, earlyStopWindow=max_stages)
+    names = [f"G{column}" for column in range(n_factors + 1)]
+    parameters = GrnParameters(maxStages=3, earlyStopWindow=3)
 
     def fit() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return grn._grn_links(
             matrix,
-            [f"G{column}" for column in range(n_factors + 1)],
+            names,
             np.arange(n_factors),
-            np.array([n_factors]),
+            np.array([0, n_factors]),
             seed=0,
             parameters=parameters,
-            nthreads=1,
+            nthreads=2,
             progress=None,
         )
 
-    # The kernels compile before the fits are traced.
+    # The kernels compile before the fits are traced, which start together.
     fit()
+    together = threading.Barrier(2)
+    kernel = boosting.fit_boosted_trees
+
+    def started_together(*args):
+        together.wait()
+        return kernel(*args)
+
+    monkeypatch.setattr(grn, "fit_boosted_trees", started_together)
     tracemalloc.start()
     try:
         before = tracemalloc.get_traced_memory()[0]
         tracemalloc.reset_peak()
-        codes, _, importances = fit()
+        _, targets, importances = fit()
         held = tracemalloc.get_traced_memory()[1] - before
     finally:
         tracemalloc.stop()
 
-    assert len(codes) > 0 and importances.sum() == pytest.approx(max_stages)
-    charged = grn.grn_fit_bytes(n_cells, n_factors, max_stages, 1)
+    assert set(targets) == {0, n_factors}
+    assert importances.sum() == pytest.approx(2 * parameters.maxStages)
+    charged = grn.grn_fit_bytes(n_cells, n_factors, nthreads=2)
     assert held_within_charge(held, charged)
-    # The charge would be too small without the sorted cells, which are 4
-    # bytes for each cell and factor, or without one of a fit's float64 vectors.
+    # The charge would be too small for one fit, or without the sorted cells,
+    # which are 4 bytes for each cell and factor.
+    # Its third argument was max_stages in CyteArc 1.6.0.
+    with pytest.raises(TypeError, match="positional arguments"):
+        grn.grn_fit_bytes(n_cells, n_factors, parameters.maxStages)
+    one_fit = grn.grn_fit_bytes(n_cells, n_factors, nthreads=1)
+    assert not held_within_charge(held, one_fit)
     assert not held_within_charge(held, charged - 4 * n_cells * n_factors)
-    assert not held_within_charge(held, charged - 8 * n_cells)

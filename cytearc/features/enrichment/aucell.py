@@ -296,11 +296,11 @@ def compute_aucell(
 
     The scores are those of ``ds.scores.aucell``, which computes them with the
     same code. A cell's genes are ranked by decreasing count, and its score for
-    a set is the area under the curve that counts the set's genes among the
-    cell's ``n_up`` highest ranked, as a share of the largest possible area:
-    1 when the set's genes rank first and 0 when none of them is among the
-    ``n_up``. Scaling a cell's counts changes no score, so raw and
-    depth-normalized counts give the same ones. The cells are scored
+    a set is the area under the curve that counts the set's genes along the
+    ranks up to ``n_up``, as a share of the largest possible area: 1 when the
+    set's genes rank first and 0 when none of them ranks above ``n_up``. A cell
+    without counts scores 0 for every set. Scaling a cell's counts changes no
+    score, so raw and depth-normalized counts give the same ones. The cells are scored
     independently of each other, so a data set can be scored in parts.
 
     Args:
@@ -312,10 +312,11 @@ def compute_aucell(
         net: Gene sets, one row for each gene of each set, with the set in
             ``source`` and the gene in ``target``. A target matches the gene
             of the same name or, when there is none, the one whose name
-            differs only in case.
+            differs only in case, with a warning. A ``weight`` column is
+            ignored.
         tmin: Sets with fewer matched genes than this are left out.
-        n_up: How many of a cell's highest ranked genes count, 5% of the genes
-            when None.
+        n_up: The rank from which on a gene adds nothing, so that a cell's
+            ``n_up - 1`` highest ranked genes count; 5% of the genes when None.
         tie_seed: Seed of the order in which genes of equal count are ranked,
             which is the same in every cell.
         ambiguous_targets: What to do with a target that several genes match:
@@ -331,7 +332,7 @@ def compute_aucell(
     Raises:
         TypeError: If an argument has the wrong type, such as sparse counts.
         ValueError: If no set has ``tmin`` matched genes, or another argument
-            cannot be scored; the message names it.
+            cannot be scored, such as counts that are not finite.
     """
     from scipy.sparse import issparse
 
@@ -354,9 +355,10 @@ def compute_aucell(
     scores = []
     if issparse(counts):
         raise TypeError(
-            f"counts must be dense, not a sparse {type(counts).__name__}: pass its "
-            "cells in dense blocks, such as (counts[start:start + 1000].toarray() "
-            "for start in range(0, counts.shape[0], 1000))"
+            f"counts must be dense, not a sparse {type(counts).__name__}: with "
+            "rows = counts.tocsr(), pass its cells in dense blocks, such as "
+            "(rows[start:start + 1000].toarray() for start in range(0, "
+            "rows.shape[0], 1000))"
         )
     for block in (counts,) if isinstance(counts, np.ndarray) else counts:
         if not isinstance(block, np.ndarray):

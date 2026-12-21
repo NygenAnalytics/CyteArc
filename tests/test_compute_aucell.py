@@ -1,3 +1,4 @@
+import inspect
 import re
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import pandas as pd
 import pytest
 from scipy.sparse import csr_matrix
 
+from cytearc.datastore.namespaces import ScoresAccessor
 from cytearc.regulons import compute_aucell
 
 GENES = np.arange(1, 397)
@@ -226,14 +228,14 @@ def test_numpy_integers_are_accepted():
         (
             {"counts": csr_matrix(np.ones((2, 396)))},
             TypeError,
-            "counts must be dense, not a sparse csr_matrix: pass its cells in dense",
+            "counts must be dense, not a sparse csr_matrix: with rows = counts",
         ),
         ({"counts": np.full((1, 396), np.nan)}, ValueError, "must be finite"),
         ({"counts": np.empty((0, 396))}, ValueError, "counts holds no cells"),
         ({"counts": iter([])}, ValueError, "counts holds no cells"),
     ],
 )
-def test_unusable_arguments_are_refused_by_name(change, error, message):
+def test_unusable_arguments_are_refused(change, error, message):
     arguments = {
         "counts": cells_without_ties(),
         "gene_names": NAMES,
@@ -242,6 +244,46 @@ def test_unusable_arguments_are_refused_by_name(change, error, message):
     } | change
     with pytest.raises(error, match=message):
         compute_aucell(arguments.pop("counts"), **arguments)
+
+
+@pytest.mark.parametrize("form", ["bsr", "coo", "csc", "csr", "dia", "dok", "lil"])
+def test_the_advice_for_sparse_counts_scores_every_sparse_format(form):
+    dense, net = cells_without_ties(), gene_sets()
+    counts = csr_matrix(dense).asformat(form)
+    with pytest.raises(TypeError) as refused:
+        compute_aucell(counts, gene_names=NAMES, net=net)
+    advice = re.fullmatch(
+        r"counts must be dense, .*: with rows = counts\.tocsr\(\), pass its cells in "
+        r"dense blocks, such as (\(rows\[.*)",
+        str(refused.value),
+    )
+
+    blocks = eval(advice[1], {"rows": counts.tocsr()})
+
+    pd.testing.assert_frame_equal(
+        compute_aucell(blocks, gene_names=NAMES, net=net),
+        compute_aucell(dense, gene_names=NAMES, net=net),
+    )
+
+
+def test_the_defaults_are_those_of_the_stored_scores():
+    stored = inspect.signature(ScoresAccessor.aucell).parameters
+    of_arrays = inspect.signature(compute_aucell).parameters
+
+    shared = [name for name in of_arrays if name in stored]
+    assert {"tmin", "n_up", "tie_seed", "ambiguous_targets"} <= set(shared)
+    for name in set(shared) - {"net", "nthreads"}:
+        assert of_arrays[name].default == stored[name].default, name
+
+
+def test_a_cell_without_counts_scores_0_for_every_set():
+    counts = np.zeros((2, 396))
+    counts[1] = cells_without_ties()[0]
+
+    scores = compute_aucell(counts, gene_names=NAMES, net=gene_sets(), n_up=200)
+
+    # By the order of ties alone, the first cell would score above 0.
+    assert (scores.iloc[0] == 0).all() and (scores.iloc[1] > 0).any()
 
 
 def test_scoring_cells_loads_no_storage_package():

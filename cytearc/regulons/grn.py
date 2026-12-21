@@ -1,9 +1,9 @@
 """Transcription-factor to target importance by stochastic gradient boosting."""
 
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -67,19 +67,6 @@ class GrnParameters:
         integer_argument(self.earlyStopWindow, "earlyStopWindow", minimum=1)
         if self.earlyStopping not in ("stage", "consecutive"):
             raise ValueError("earlyStopping must be 'stage' or 'consecutive'")
-
-    def regressor_kwargs(self) -> dict[str, float | int]:
-        """Keyword arguments for ``sklearn.ensemble.GradientBoostingRegressor``.
-
-        With them, scikit-learn grows the trees that ``infer_grn`` grows,
-        except where it lets rounding choose between splits.
-        """
-        return {
-            "learning_rate": float(self.learningRate),
-            "n_estimators": int(self.maxStages),
-            "max_features": float(self.maxFeatures),
-            "subsample": float(self.subsample),
-        }
 
 
 #: GRNBoost2 defaults (arboreto 0.1.6 ``SGBM_KWARGS`` and its early-stopping window).
@@ -147,12 +134,9 @@ def infer_grn(
             f"{type(expression).__name__}: the fits read every value, so pass "
             "expression.toarray() of the cells and genes to model"
         )
-    gene_names, tf_names = (
-        _names(gene_names, "gene_names"),
-        _names(tf_names, "tf_names"),
-    )
-    if targets is not None:
-        targets = _names(targets, "targets")
+    names = _names(gene_names, "gene_names")
+    tf_set = set(_names(tf_names, "tf_names"))
+    targets = names if targets is None else _names(targets, "targets")
     matrix = np.asarray(expression)
     if matrix.ndim != 2:
         raise ValueError("expression must be a cells-by-genes matrix")
@@ -160,10 +144,10 @@ def infer_grn(
         matrix.dtype, np.complexfloating
     ):
         raise ValueError("expression must be real-valued")
-    # A sum is non-finite exactly when a value is, without a mask of the matrix.
-    if not np.isfinite(matrix.sum(dtype=np.float64)):
-        raise ValueError("expression must be finite")
-    names = list(gene_names)
+    # The factors are held as float32. NaN fails both comparisons.
+    limit = np.finfo(np.float32).max
+    if matrix.size and not (-limit <= matrix.min() and matrix.max() <= limit):
+        raise ValueError("expression must be finite and within the range of float32")
     if len(names) != matrix.shape[1]:
         raise ValueError("gene_names must align with the expression columns")
     if len(set(names)) != len(names):
@@ -172,18 +156,14 @@ def infer_grn(
     nthreads = integer_argument(nthreads, "nthreads", minimum=1)
     if matrix.shape[0] < 2:
         raise ValueError("At least two cells are required")
-    tf_set = set(tf_names)
     tf_columns = [index for index, name in enumerate(names) if name in tf_set]
     if not tf_columns:
         raise ValueError("None of tf_names is an expression column")
     position = {name: index for index, name in enumerate(names)}
-    if targets is None:
-        target_columns = list(range(len(names)))
-    else:
-        missing = [name for name in targets if name not in position]
-        if missing:
-            raise ValueError(f"Targets are not expression columns: {missing[:5]}")
-        target_columns = list(dict.fromkeys(position[name] for name in targets))
+    missing = [name for name in targets if name not in position]
+    if missing:
+        raise ValueError(f"Targets are not expression columns: {missing[:5]}")
+    target_columns = [position[name] for name in dict.fromkeys(targets)]
     tf_codes, target_codes, importance = _grn_links(
         matrix,
         names,
@@ -215,17 +195,14 @@ def _names(names: Sequence[str], argument: str) -> list[str]:
     return [str(name) for name in names]
 
 
-def grn_fit_bytes(
-    n_cells: int, n_regulators: int, max_stages: int, nthreads: int
-) -> int:
+def grn_fit_bytes(n_cells: int, n_regulators: int, *, nthreads: int) -> int:
     """Estimate the bytes that fitting targets on ``nthreads`` threads holds.
 
     They come on top of the expression. The threads share one float32 copy of
     the regulators' values and, as uint32, each regulator's cells above its
     lowest value, at most all of them. The fit on each thread holds the
     target, its residuals and its predictions as float64, the node of each
-    cell and the cells in the bag, two orders and a float64 importance of the
-    regulators, and the improvement of each of up to ``max_stages`` stages.
+    cell and the cells in the bag.
 
     Raises:
         TypeError: If an argument is not an integer.
@@ -233,53 +210,16 @@ def grn_fit_bytes(
     """
     cells = integer_argument(n_cells, "n_cells", minimum=1)
     regulators = integer_argument(n_regulators, "n_regulators", minimum=1)
-    stages = integer_argument(max_stages, "max_stages", minimum=1)
     threads = integer_argument(nthreads, "nthreads", minimum=1)
-    # Beside its cells, a regulator has a lowest value and a start.
-    shared = (8 * cells + 12) * regulators
-    fit = 29 * cells + 16 * regulators + 8 * stages
-    return shared + threads * fit
+    return 8 * cells * regulators + threads * 29 * cells
 
 
-def _fit_links(
-    factors: np.ndarray,
-    sorted_cells: tuple[np.ndarray, np.ndarray, np.ndarray],
-    tf_columns: np.ndarray,
-    own: int | None,
-    target: np.ndarray,
-    parameters: GrnParameters,
-    seed: int,
-    cancel: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return the factor columns and arboreto's importances of one target's links.
-
-    ``own`` is the target's position among the factors, or None when it is
-    not one, and the factor never predicts itself. An importance is the
-    factor's share of the squared error that the splits remove, as
-    scikit-learn's normalized impurity importance is, times the stages fitted.
-    """
-    importances, stages = fit_boosted_trees(
-        factors,
-        sorted_cells,
-        -1 if own is None else own,
-        target,
-        float(target.mean()),
-        parameters.learningRate,
-        parameters.maxStages,
-        parameters.maxFeatures,
-        parameters.subsample,
-        parameters.earlyStopWindow,
-        parameters.earlyStopping == "stage",
-        seed,
-        cancel,
-    )
-    # Trees without a split that lowers the error leave no importances.
-    total = importances.sum()
-    if total > 0:
-        importances = importances / total * stages
-    codes = tf_columns if own is None else np.delete(tf_columns, own)
-    keep = importances > 0
-    return codes[keep], importances[keep]
+def _legacy_generator(seed: int) -> np.random.Generator:
+    """Return a generator of the draws of ``np.random.RandomState(seed)``."""
+    bits = np.random.MT19937()
+    state: Any = np.random.RandomState(seed).get_state(legacy=False)
+    bits.state = state
+    return np.random.Generator(bits)
 
 
 def _grn_links(
@@ -304,47 +244,48 @@ def _grn_links(
     # Each factor's values lie together, as the fits read them.
     factors = np.asfortranarray(matrix[:, tf_columns], dtype=np.float32).T
     sorted_cells = sort_factor_cells(factors)
-    own_position = {column: index for index, column in enumerate(tf_columns.tolist())}
-    columns = target_columns.tolist()
-    results: list[tuple[np.ndarray, np.ndarray] | None] = [None] * len(columns)
     cancel = np.zeros(1, dtype=np.bool_)
 
-    def fit(column: int) -> tuple[np.ndarray, np.ndarray] | None:
+    def fit(column: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         target = np.asarray(matrix[:, column], dtype=np.float64)
-        own = own_position.get(column)
-        # A constant target and a lone factor, which no other factor can
-        # predict, have no links.
-        if np.all(target == target[0]) or (own is not None and len(tf_columns) == 1):
-            return None
-        return _fit_links(
-            factors, sorted_cells, tf_columns, own, target, parameters, seed, cancel
-        )
+        importances, stages = np.zeros(len(tf_columns)), 0
+        if np.any(target != target[0]):
+            importances, stages = fit_boosted_trees(
+                factors,
+                sorted_cells,
+                np.flatnonzero(tf_columns != column),
+                target,
+                parameters.learningRate,
+                parameters.maxStages,
+                parameters.maxFeatures,
+                parameters.subsample,
+                parameters.earlyStopWindow,
+                parameters.earlyStopping == "stage",
+                _legacy_generator(seed),
+                cancel,
+            )
+        # scikit-learn normalizes the importances, and arboreto multiplies
+        # them by the stages.
+        linked = np.flatnonzero(importances)
+        shares = importances[linked] / importances.sum()
+        return tf_columns[linked], np.full(len(linked), column), shares * stages
 
+    links = []
     with ThreadPoolExecutor(nthreads, thread_name_prefix="cytearc-grn") as pool:
-        futures = {
-            pool.submit(fit, column): position
-            for position, column in enumerate(columns)
-        }
         try:
-            for done, future in enumerate(as_completed(futures), start=1):
-                results[futures[future]] = future.result()
+            for done, found in enumerate(pool.map(fit, target_columns), start=1):
+                links.append(found)
                 if progress is not None:
-                    progress(done, len(columns))
+                    progress(done, len(target_columns))
                 shutdown_checkpoint()
         finally:
             # Stop the fits still running, whose links are not wanted, and
             # those not started.
             cancel[0] = True
-            for future in futures:
-                future.cancel()
-    fitted = [(column, result) for column, result in zip(columns, results) if result]
-    if not fitted:
+            pool.shutdown(cancel_futures=True)
+    if not links:
         return (np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.float64))
-    tf_codes = np.concatenate([codes for _, (codes, _) in fitted])
-    importance = np.concatenate([values for _, (_, values) in fitted])
-    target_codes = np.repeat(
-        [column for column, _ in fitted], [len(values) for _, (_, values) in fitted]
-    )
+    tf_codes, target_codes, importance = map(np.concatenate, zip(*links))
     name_rank = np.argsort(np.argsort(np.asarray(names, dtype=object), kind="stable"))
     order = np.lexsort((name_rank[tf_codes], name_rank[target_codes], -importance))
     return tf_codes[order], target_codes[order], importance[order]

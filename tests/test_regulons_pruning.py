@@ -14,6 +14,7 @@ from cytearc.regulons.pruning import (  # noqa: E402
     prune_modules,
     regulons_from_motifs,
 )
+from cytearc.utils.logging import logger  # noqa: E402
 
 
 def _adjacencies() -> pd.DataFrame:
@@ -338,7 +339,8 @@ def test_prune_modules_skips_modules_missing_from_the_database(tmp_path):
     # The motif is found while under a fifth of the module is missing, and
     # the module is skipped from exactly a fifth, as pySCENIC does.
     assert prune(5)["motif"].tolist() == ["m3"]
-    assert prune(6).empty
+    with pytest.raises(ValueError, match="ranks 24 of the 30 genes of the modules"):
+        prune(6)
 
 
 def test_prune_modules_refuses_a_database_that_names_genes_otherwise(tmp_path):
@@ -386,11 +388,74 @@ def test_prune_modules_refuses_a_database_that_names_genes_otherwise(tmp_path):
     assert "db.feather ranks 1 of the 31 genes of the modules" in message
     assert "'G0', 'G1', 'G2'" in message
     assert "'ENSG00000000000', 'ENSG00000000001', 'ENSG00000000002'" in message
-    # Half of the genes ranked is enough to score the module, and too few.
-    half = genes[:15] + [f"X{index}" for index in range(15)]
-    assert prune(half).empty
-    with pytest.raises(ValueError, match="ranks 14 of the 30 genes"):
-        prune(genes[:14] + [f"X{index}" for index in range(16)])
+    # A database that ranks four fifths of a module's genes skips it too.
+    most = genes[:24] + [f"X{index}" for index in range(6)]
+    with pytest.raises(ValueError, match="'X0', 'X1', 'X2'; pass a database"):
+        prune(most)
+
+
+def test_prune_modules_prunes_the_modules_that_a_database_ranks(tmp_path):
+    # A module and a database for each of two species, whose gene names differ.
+    rng = np.random.default_rng(2)
+    genes = {name: [f"{name}{index}" for index in range(600)] for name in "HM"}
+    databases = []
+    for name, names in genes.items():
+        rankings = np.vstack([rng.permutation(600) for _ in range(80)])
+        # m3 ranks the module's 24 genes among its top 30.
+        top = rng.permutation(30)[:24]
+        rest = rng.permutation(np.setdiff1d(np.arange(600), top))
+        rankings[3] = np.concatenate([top, rest])
+        path = tmp_path / f"{name}.feather"
+        databases.append(_database(path, rankings, names, [f"m{i}" for i in range(80)]))
+    annotations = pd.concat(
+        [_ANNOTATIONS.assign(motif="m3", TF=f"{name}0") for name in genes]
+    )
+
+    def modules(*members: list[str]) -> pd.DataFrame:
+        return pd.concat(
+            pd.DataFrame(
+                {
+                    "source": f"{targets[0]} module",
+                    "TF": targets[0],
+                    "direction": "activating",
+                    "context": "top50",
+                    "target": targets,
+                    "weight": 1.0,
+                }
+            )
+            for targets in members
+        )
+
+    messages: list[str] = []
+    sink = logger.add(lambda m: messages.append(m.record["message"]), level="INFO")
+    try:
+        both = prune_modules(
+            modules(genes["H"][:24], genes["M"][:24]),
+            databases,
+            annotations,
+            parameters=PruningParameters(rankThreshold=100),
+        )
+        # 40% of the genes ranked, which maxMissingFraction allows.
+        few = prune_modules(
+            modules(genes["H"][:24] + [f"X{index}" for index in range(36)]),
+            databases[:1],
+            annotations,
+            parameters=PruningParameters(rankThreshold=100, maxMissingFraction=0.7),
+        )
+    finally:
+        logger.remove(sink)
+
+    assert dict(zip(both["TF"], both["database"], strict=True)) == {
+        "H0": "H.feather",
+        "M0": "M.feather",
+    }
+    assert few["TF"].tolist() == ["H0"]
+    # Each database says how many modules it skips, once.
+    assert messages == [
+        f"{name}.feather skips 1 of the 2 modules, 20% or more of whose genes it "
+        "does not rank"
+        for name in "HM"
+    ]
 
 
 def test_prune_modules_takes_each_motifs_best_annotation_without_a_warning(tmp_path):

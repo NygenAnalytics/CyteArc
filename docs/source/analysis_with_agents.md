@@ -357,7 +357,8 @@ Treat every regulon as a hypothesis about regulation, not as evidence of binding
   and targets that persist across seeds.
 - Use a cisTarget database for the same species and gene naming as the expression data, and a
   JASPAR or cisTarget motif collection with the factor annotations it was built for.
-  `prune_modules` refuses a database that ranks fewer than half of the module genes. A factor
+  `prune_modules` logs how many modules each database skips because it lacks a fifth or more
+  of their genes, and refuses one that skips them all; check how many modules survive. A factor
   with many annotated motifs passes by chance more often, so prefer direct annotations or a
   JASPAR ranking from `rank_genes_by_motifs` ([measured shares](reference/api/regulons.md#choose-the-motif-data)),
   and report what passes as co-expression near motifs, not as binding.

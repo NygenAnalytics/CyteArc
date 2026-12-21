@@ -993,7 +993,7 @@ def test_lineage_aggregation_records_the_distance_and_refuses_search_settings(
 
     with pytest.raises(
         ValueError,
-        match="unsupported parameters: 'M', 'ef'; .* no settings of an approximate",
+        match="unsupported parameters: 'M', 'ef'; .* no settings of a search",
     ):
         datastore.trajectory.lineage_aggregation(
             lineage_fate, **arguments, ann_params={"ef": 40.5, "M": 16}

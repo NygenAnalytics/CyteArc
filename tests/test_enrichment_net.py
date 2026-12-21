@@ -1,3 +1,5 @@
+from collections.abc import Iterator
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -112,7 +114,10 @@ def test_prepare_network_detects_duplicate_and_ambiguous_matches():
             tmin=1,
             weighted=False,
         )
-    with pytest.raises(ValueError, match="after case-insensitive"):
+    with pytest.raises(
+        ValueError,
+        match="source 'Set' names the active feature 'GeneA' as 'GeneA' and 'GENEA'",
+    ):
         prepare_network(
             collapsed_duplicate,
             active_feature_names=features,
@@ -279,7 +284,7 @@ def test_prepared_network_rejects_malformed_dropped_targets(dropped):
         dataclasses.replace(prepared, dropped_ambiguous_targets=dropped)
 
 
-def _legacy_prepare(
+def _prepare_edge_by_edge(
     net: pd.DataFrame,
     *,
     active_feature_names: np.ndarray,
@@ -352,9 +357,22 @@ def _legacy_prepare(
         )
     frame = frame.loc[matched_rows].copy()
     frame["feature_index"] = np.asarray(matched_indices, dtype=np.int64)
-    if frame.duplicated(subset=["source", "feature_index"]).any():
+    repeated = frame.duplicated(subset=["source", "feature_index"])
+    if repeated.any():
+        row = frame[repeated].iloc[0]
+        same_pair = frame[
+            (frame["source"] == row["source"])
+            & (frame["feature_index"] == row["feature_index"])
+        ]
+        feature = str(
+            np.asarray(active_feature_names)[
+                feature_index.tolist().index(row["feature_index"])
+            ]
+        )
         raise ValueError(
-            "Network contains duplicate edges after case-insensitive feature matching"
+            f"Network source {row['source']!r} names the active feature "
+            f"{feature!r} as {same_pair['target'].iloc[0]!r} and "
+            f"{row['target']!r}; keep one of them"
         )
     counts = frame.groupby("source", sort=False, observed=True).size()
     kept_sources = sorted(str(source) for source in counts[counts >= tmin].index)
@@ -414,7 +432,7 @@ def _prepared_outcome(prepare, net: pd.DataFrame, **kwargs) -> tuple:
 
 
 # Texts whose upper case differs in length or merges distinct values, beside
-# blanks, padding, case variants, and text that looks numeric.
+# padding, case variants, and text that looks numeric.
 _TEXTS = [
     "GeneA",
     "genea",
@@ -430,8 +448,6 @@ _TEXTS = [
     "ǆ",
     "x\x1fy",
     "x y",
-    "",
-    " ",
     "nan",
     "1",
     "1.0",
@@ -462,6 +478,11 @@ def _generated_networks(seed: int) -> list[pd.DataFrame]:
                 "target": rng.choice([*_TEXTS, *_FEATURES], size=n_edges),
             }
         )
+        if kind == 6:
+            # Blank names, which end the preparation before the matching.
+            for column in ("source", "target"):
+                blank = rng.random(n_edges) < 0.1
+                net.loc[blank, column] = rng.choice(["", " "], size=blank.sum())
         if kind == 1:
             net = net.astype(object)
         elif kind == 2:
@@ -480,6 +501,12 @@ def _generated_networks(seed: int) -> list[pd.DataFrame]:
         elif kind == 5:
             net = net.drop_duplicates(subset=["source", "target"])
             net.index = [f"edge{index}" for index in range(len(net))]
+        if kind > 0:
+            # Repeated edges, which end it too, stay in the first kind.
+            texts = net.astype(object).map(lambda value: str(value).strip())
+            net = net[~texts.duplicated().to_numpy()]
+            if kind != 5:
+                net = net.reset_index(drop=True)
         if kind == 7:
             net["weight"] = rng.choice([True, False], size=len(net))
         elif kind % 3 == 0:
@@ -490,29 +517,56 @@ def _generated_networks(seed: int) -> list[pd.DataFrame]:
     return networks
 
 
-@pytest.mark.parametrize("seed", range(6))
-def test_prepare_network_matches_the_per_edge_preparation(seed):
+def _generated_cases(seed: int) -> Iterator[tuple[pd.DataFrame, dict]]:
     rng = np.random.default_rng(100 + seed)
     # Half of the seeds may give several features one name.
     names = rng.choice(_FEATURES, size=int(rng.integers(1, 9)), replace=seed > 2)
     if seed % 2:
         names = names.astype(object)
     indices = rng.permutation(50)[: len(names)]
-
     for net in _generated_networks(seed):
         for weighted in (False, True):
             for ambiguous_targets in ("drop", "error"):
                 for tmin in (1, 2):
-                    options = {
-                        "active_feature_names": names,
-                        "active_feature_index": indices,
-                        "tmin": tmin,
-                        "weighted": weighted,
-                        "ambiguous_targets": ambiguous_targets,
-                    }
-                    assert _prepared_outcome(
-                        prepare_network, net, **options
-                    ) == _prepared_outcome(_legacy_prepare, net, **options)
+                    yield (
+                        net,
+                        {
+                            "active_feature_names": names,
+                            "active_feature_index": indices,
+                            "tmin": tmin,
+                            "weighted": weighted,
+                            "ambiguous_targets": ambiguous_targets,
+                        },
+                    )
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_prepare_network_matches_the_edge_by_edge_preparation(seed):
+    for net, options in _generated_cases(seed):
+        assert _prepared_outcome(prepare_network, net, **options) == _prepared_outcome(
+            _prepare_edge_by_edge, net, **options
+        )
+
+
+def test_most_generated_networks_reach_the_matching():
+    # An outcome is the prepared network, or the type and text of its error.
+    outcomes = [
+        _prepared_outcome(prepare_network, net, **options)
+        for seed in range(6)
+        for net, options in _generated_cases(seed)
+    ]
+    scored = sum(len(outcome) > 2 for outcome in outcomes)
+    matched = scored + sum(
+        any(
+            word in str(outcome)
+            for word in ("overlapping", "remain", "matches", "names the")
+        )
+        for outcome in outcomes
+        if len(outcome) == 2
+    )
+    ambiguous = sum(len(outcome) > 2 and outcome[-1] != () for outcome in outcomes)
+    assert matched > 0.6 * len(outcomes) and scored > len(outcomes) / 4
+    assert ambiguous > 0
 
 
 def test_a_target_matches_its_own_name_before_names_in_another_case():
@@ -532,6 +586,32 @@ def test_a_target_matches_its_own_name_before_names_in_another_case():
     np.testing.assert_array_equal(prepared.source_names, ["A", "B", "D"])
     np.testing.assert_array_equal(prepared.edge_feature_index, [3, 7, 5])
     assert prepared.dropped_ambiguous_targets == ("DL", "Tup")
+
+
+def test_one_warning_names_the_targets_that_match_only_in_another_case():
+    messages: list[str] = []
+    sink = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+
+    def prepare(targets: list[str]) -> list[int]:
+        return prepare_network(
+            pd.DataFrame({"source": "A", "target": targets}),
+            active_feature_names=np.array(["Dl", "gata1", "g1"]),
+            active_feature_index=np.array([7, 3, 5]),
+            tmin=1,
+            weighted=False,
+        ).edge_feature_index.tolist()
+
+    try:
+        # The features lack dl, whose counts are not those of Dl.
+        assert prepare(["dl", "GATA1", "g1"]) == [3, 5, 7]
+        assert prepare(["Dl", "gata1", "g1"]) == [3, 5, 7]
+    finally:
+        logger.remove(sink)
+
+    assert messages == [
+        "2 network targets match an active feature only in another case, such as "
+        "'dl' to 'Dl', 'GATA1' to 'gata1'"
+    ]
 
 
 def test_prepare_network_matches_targets_as_the_case_insensitive_index(monkeypatch):

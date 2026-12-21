@@ -427,7 +427,7 @@ class _RegulonOperationsMixin(_RegulonOperationsBase):
         # The matrix, the fits, the correlation blocks, and about 64 bytes per
         # possible link while the links are sorted, correlated, and written.
         needed = 4 * n_cells * n_genes
-        needed += grn_fit_bytes(n_cells, n_regulators, max_stages, threads)
+        needed += grn_fit_bytes(n_cells, n_regulators, nthreads=threads)
         needed += 8 * n_cells * 2 * max(n_regulators, 256)
         needed += 64 * n_genes * n_regulators
         if needed > self.resources.memoryBytes:

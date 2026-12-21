@@ -220,7 +220,8 @@ def prepare_network(
     """Validate, match, prune, and canonically order a gene-set network.
 
     A target matches the active features of the same name or, when there is
-    none, those whose names differ from it only in case. A target that matches
+    none, those whose names differ from it only in case, which a warning tells.
+    A target that matches
     several active features, such as a gene symbol shared by two feature ids,
     is ambiguous. With ``ambiguous_targets="drop"`` its
     edges are removed before ``tmin`` pruning, a warning names it, and the
@@ -289,10 +290,11 @@ def prepare_network(
         weights = np.ones(len(net), dtype=np.float64)
 
     # How many features each distinct target matches, and the first of them. Case
-    # is ignored only for the targets that no feature name equals, so that fly
-    # genes such as dl and Dl stay apart.
+    # is ignored only for the targets that no feature name equals, so fly genes
+    # such as dl and Dl stay apart when both are among the features.
     match_counts = np.zeros(len(target_texts), dtype=np.int64)
     match_positions = np.zeros(len(target_texts), dtype=np.int64)
+    other_case = np.zeros(len(target_texts), dtype=bool)
     for in_case in (str, str.upper):
         key_codes, keys = pd.factorize(
             np.asarray([in_case(str(name)) for name in feature_names], dtype=object)
@@ -304,6 +306,7 @@ def prepare_network(
         found = (match_counts == 0) & (target_keys >= 0)
         match_counts[found] = np.bincount(key_codes)[target_keys[found]]
         match_positions[found] = first_feature[target_keys[found]]
+        other_case[found] = in_case is str.upper
     edge_matches = match_counts[target_codes[rows]]
     ambiguous = edge_matches > 1
     if ambiguous_targets == "error" and ambiguous.any():
@@ -336,8 +339,26 @@ def prepare_network(
     # Active feature indices are unique, so a feature's position stands for it.
     edge_positions = match_positions[target_codes[rows]]
     if _repeats_a_pair(edge_sources, edge_positions, len(feature_index)):
+        pairs = pd.Series(edge_sources * len(feature_index) + edge_positions)
+        second = int(pairs.duplicated().to_numpy().argmax())
+        first = int((pairs == pairs[second]).to_numpy().argmax())
+        named = [
+            str(target_texts[target_codes[rows[edge]]]) for edge in (first, second)
+        ]
         raise ValueError(
-            "Network contains duplicate edges after case-insensitive feature matching"
+            f"Network source {str(source_texts[edge_sources[second]])!r} names the "
+            f"active feature {str(feature_names[edge_positions[second]])!r} as "
+            f"{named[0]!r} and {named[1]!r}; keep one of them"
+        )
+    cased = np.unique(target_codes[rows][other_case[target_codes[rows]]])
+    if len(cased):
+        examples = ", ".join(
+            f"{str(target_texts[code])!r} to {str(feature_names[position])!r}"
+            for code, position in zip(cased[:3], match_positions[cased[:3]])
+        )
+        logger.warning(
+            f"{len(cased):,} network targets match an active feature only in another "
+            f"case, such as {examples}"
         )
     edge_features = feature_index[edge_positions]
 

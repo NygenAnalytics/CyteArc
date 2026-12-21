@@ -27,9 +27,7 @@ AGGREGATION_ANN_CALL_PARAMETER_NAMES = (
 )
 # The names that the ann_params of a record of the modules may hold.
 AGGREGATION_ANN_PARAMETER_NAMES = (
-    AGGREGATION_ANN_STATIC_PARAMETER_NAMES
-    | AGGREGATION_ANN_DERIVED_PARAMETER_NAMES
-    | AGGREGATION_HNSW_PARAMETER_NAMES
+    AGGREGATION_ANN_CALL_PARAMETER_NAMES | AGGREGATION_HNSW_PARAMETER_NAMES
 )
 # The potentials that a pseudotime records as its method. A record without a
 # method comes from a release before 1.4.0, which computed the truncated one.
@@ -70,18 +68,11 @@ def requested_ann_params(ann_params: Mapping[str, Any] | None) -> dict[str, Any]
         if name not in AGGREGATION_ANN_CALL_PARAMETER_NAMES
     )
     if unknown:
-        searched = not AGGREGATION_HNSW_PARAMETER_NAMES.isdisjoint(ann_params)
         raise ValueError(
             "ann_params contains unsupported parameters: "
             + ", ".join(repr(name) for name in unknown)
             + "; it takes 'space', the distance between profiles: 'l2', 'ip' or "
-            "'cosine'"
-            + (
-                ". Feature modules find each feature's nearest features exactly, "
-                "so they take no settings of an approximate search"
-                if searched
-                else ""
-            )
+            "'cosine', and no settings of a search, which is exact"
         )
     return dict(ann_params)
 

@@ -332,6 +332,8 @@ def test_aucell_of_a_store_equals_that_of_its_arrays(datastore_ephemeral) -> Non
         ],
         columns=["source", "target"],
     )
+    # Neither ranks by weights, which would drop the genes of weight 0.
+    net["weight"] = rng.choice([0.0, 1.0, 2.5], size=len(net))
     selection = datastore_ephemeral.snapshot_cell_selection("some_cells")
     features = datastore_ephemeral.features.snapshot(
         from_assay="RNA", feature_indexes=selected

@@ -427,11 +427,12 @@ def test_numpy_and_python_labels_that_print_alike_score_as_one_group():
         )
 
 
+@pytest.mark.parametrize("cell", [0, 499], ids=["first block", "last block"])
 @pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
-def test_connection_specificity_refuses_activity_that_is_not_finite(value):
+def test_connection_specificity_refuses_activity_that_is_not_finite(value, cell):
     rng = np.random.default_rng(0)
     activity = pd.DataFrame(rng.random((500, 4)), columns=["A", "B", "C", "D"])
-    activity.loc[0, "C"] = value
+    activity.loc[cell, "C"] = value
 
     # A NaN once correlated the regulon 0 with every other.
     with pytest.raises(ValueError, match="The activity of 'C' is NaN or infinite"):
