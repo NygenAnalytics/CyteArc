@@ -35,13 +35,15 @@ The table gives means of two halves of each of the `kang_29K_ctrl-ifnb_pbmc_rnas
 | --- | --- | --- | --- | --- | --- | --- |
 | cisTarget v10, every annotation | 52 | 32% | 58% | 130.5 | 49% | 92% |
 | cisTarget v10, `read_motif_annotations(..., categories=["direct"])` | 29.5 | 6% | 39% | 64 | 12% | 89% |
-| JASPAR 2026 CORE vertebrates (non-redundant), ranked by `rank_genes_by_motifs` and annotated by `motif_annotations` | 7.5 | 2% | 32% | 16.5 | 2% | 16% |
+| JASPAR 2026 CORE vertebrates (non-redundant), ranked by `rank_genes_by_motifs` and annotated by `motif_annotations` | 6.5 | 0% | 16% | 11 | 2% | 6% |
 
 The shares expected by chance are the regulons that the same networks give with the ranking file's gene names shuffled, as the mean of three shuffles, over those that the real file gives. The first shuffles the names among all genes that the file ranks, the second only among the 2,000 target genes.
 
-Direct annotations leave out the motifs that a factor has only by similarity to another motif or by orthology, and with them some known factors, such as SPI1 and CEBPB in the PBMCs of `kang_29K_ctrl-ifnb_pbmc_rnaseq`. JASPAR rankings give the fewest regulons and the smallest shares by chance. The shares depend on the data: on 3,940 cells of `tenx_5K_pbmc_rnaseq`, PBMCs of a healthy donor, with 1,230 factors, shuffles among all genes gave 63% with every annotation and 22% with direct annotations, which keep SPI1 and CEBPB there.
+Direct annotations leave out the motifs that a factor has only by similarity to another motif or by orthology, and with them some known factors, such as SPI1 and CEBPB in the PBMCs of `kang_29K_ctrl-ifnb_pbmc_rnaseq`. JASPAR rankings give the fewest regulons and the smallest shares by chance. `rank_genes_by_motifs` gives genes whose best matches score the same one shared rank, so a JASPAR ranking file holds no random choice, and the number of regulons that it gives depends only on the networks. The shares depend on the data: on 3,940 cells of `tenx_5K_pbmc_rnaseq`, PBMCs of a healthy donor, with 1,230 factors, shuffles among all genes gave 64% with every annotation and 26% with direct annotations, which keep SPI1 and CEBPB there.
 
 None of these shows that a factor binds its targets. Shuffling only among the target genes keeps what those genes share, such as promoters rich in motifs, and most atlas regulons of either cisTarget table still pass. Their motifs mark variable genes in general rather than the factor's own targets. Treat a regulon as co-expression near the motifs of its factor, and test binding with ChIP-seq or CUT&RUN.
+
+Take the ranking file and the motif table from one version of the cisTarget motif collection. With the human files of one version, 98 to 100% of the factors with direct annotations have a motif in the ranking file. A version 9 table leaves 69% of them with a motif in version 10 rankings, and a version 10 table 86% in version 9 rankings.
 
 ```{eval-rst}
 .. autofunction:: cytearc.regulons.infer_grn
