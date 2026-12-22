@@ -745,6 +745,7 @@ def test_a_running_fit_stops_when_another_thread_asks():
     factors = rng.poisson(1.0, size=(3, 50)).astype(np.float32)
     target = factors[0] + rng.poisson(1.0, size=50)
     sorted_cells = boosting.sort_factor_cells(factors)
+    random = grn._legacy_generator(1)
 
     def fit(max_stages: int, cancel: np.ndarray) -> int:
         # A window as long as the fit never ends it early.
@@ -754,25 +755,30 @@ def test_a_running_fit_stops_when_another_thread_asks():
             np.arange(3),
             target,
             *(0.01, max_stages, 0.1, 0.9, max_stages, True),
-            grn._legacy_generator(1),
+            random,
             cancel,
         )[1]
+
+    def drawn() -> int:
+        return random.bit_generator.state["state"]["pos"]
 
     # The kernel compiles, and a fit asked to stop before it starts has no stage.
     assert fit(1, np.zeros(1, dtype=bool)) == 1
     assert fit(1, np.ones(1, dtype=bool)) == 0
-    cancel = np.zeros(1, dtype=bool)
+    cancel, before = np.zeros(1, dtype=bool), drawn()
     with ThreadPoolExecutor(1) as pool:
         running = pool.submit(fit, 1_000_000, cancel)
-        # This thread goes on only while the fit holds no GIL.
-        time.sleep(0.05)
+        # The fit is in a stage once it draws. This thread goes on only while
+        # the fit holds no GIL.
+        while drawn() == before and not running.done():
+            time.sleep(0.001)
         cancel[0] = True
         stages = running.result()
 
     assert 0 < stages < 1_000_000
 
 
-def test_the_fits_hold_what_grn_fit_bytes_charges(monkeypatch):
+def test_the_fits_hold_what_grn_fit_bytes_charges():
     # Numba allocates its arrays through Python's allocator, which traces.
     # Every cell but one is above each factor's lowest value, so the sorted
     # cells take as much as the factors' values. One target is a factor.
@@ -792,20 +798,13 @@ def test_the_fits_hold_what_grn_fit_bytes_charges(monkeypatch):
             np.array([0, n_factors]),
             seed=0,
             parameters=parameters,
-            nthreads=2,
+            nthreads=1,
             progress=None,
         )
 
-    # The kernels compile before the fits are traced, which start together.
+    # The kernels compile before the fits are traced. One thread fits both
+    # targets in turn: how far fits on two threads overlap depends on the load.
     fit()
-    together = threading.Barrier(2)
-    kernel = boosting.fit_boosted_trees
-
-    def started_together(*args):
-        together.wait()
-        return kernel(*args)
-
-    monkeypatch.setattr(grn, "fit_boosted_trees", started_together)
     tracemalloc.start()
     try:
         before = tracemalloc.get_traced_memory()[0]
@@ -817,12 +816,12 @@ def test_the_fits_hold_what_grn_fit_bytes_charges(monkeypatch):
 
     assert set(targets) == {0, n_factors}
     assert importances.sum() == pytest.approx(2 * parameters.maxStages)
-    charged = grn.grn_fit_bytes(n_cells, n_factors, nthreads=2)
+    charged = grn.grn_fit_bytes(n_cells, n_factors, nthreads=1)
     assert held_within_charge(held, charged)
-    # The charge would be too small for one fit, or without the sorted cells,
-    # which are 4 bytes for each cell and factor.
-    one_fit = grn.grn_fit_bytes(n_cells, n_factors, nthreads=1)
-    assert not held_within_charge(held, one_fit)
+    # The charge would be too small without what it adds for each thread, or
+    # without the sorted cells, which are 4 bytes for each cell and factor.
+    per_thread = grn.grn_fit_bytes(n_cells, n_factors, nthreads=2) - charged
+    assert not held_within_charge(held, charged - per_thread)
     assert not held_within_charge(held, charged - 4 * n_cells * n_factors)
     # The third argument was max_stages in CyteArc 1.6.0.
     with pytest.raises(TypeError, match="positional arguments"):
