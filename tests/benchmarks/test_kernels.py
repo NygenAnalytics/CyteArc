@@ -501,9 +501,7 @@ def test_harmony_fit(bench) -> None:
     bench("harmony.fit", make, CELLS, check=check)
 
 
-def test_grn_targets_on_four_processes(bench) -> None:
-    from unittest import mock
-
+def test_grn_targets_on_four_threads(bench) -> None:
     from cytearc.regulons import grn
 
     # 500 cells and 300 factors, as the GRN inference of a cell subset holds.
@@ -522,19 +520,16 @@ def test_grn_targets_on_four_processes(bench) -> None:
         names += [f"T{index}" for index in range(n_targets)]
 
         def fit():
-            # Without a head start in the calling process, every target is
-            # fitted on the four worker processes.
-            with mock.patch.object(grn, "_IN_PROCESS_SECONDS", 0.0):
-                return grn._grn_links(
-                    matrix,
-                    names,
-                    np.arange(n_factors),
-                    np.arange(n_factors, n_factors + n_targets),
-                    seed=0,
-                    parameters=grn.GRNBOOST2_PARAMETERS,
-                    nthreads=4,
-                    progress=None,
-                )
+            return grn._grn_links(
+                matrix,
+                names,
+                np.arange(n_factors),
+                np.arange(n_factors, n_factors + n_targets),
+                seed=0,
+                parameters=grn.GRNBOOST2_PARAMETERS,
+                nthreads=4,
+                progress=None,
+            )
 
         return fit
 
@@ -551,7 +546,7 @@ def test_grn_targets_on_four_processes(bench) -> None:
         assert np.all((stages >= 1) & (stages <= 5_000))
 
     bench(
-        "regulons.grn_targets_on_four_processes",
+        "regulons.grn_targets_on_four_threads",
         make,
         Ladder(sizes=(32,), smoke=2, unit="call", targets=(1,), model="fixed"),
         check=check,

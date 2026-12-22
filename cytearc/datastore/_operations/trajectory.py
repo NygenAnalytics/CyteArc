@@ -5795,9 +5795,8 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             ann_params: The distance between profiles, as ``{"space": "l2"}``,
                 the squared Euclidean distance and the default; ``"ip"``,
                 one minus the inner product; or ``"cosine"``, one minus the
-                cosine similarity. The settings of an approximate search,
-                such as ``ef``, have no effect and are left out with a
-                ``FutureWarning``.
+                cosine similarity. Another name, such as a setting of an
+                approximate search like ``ef``, raises ``ValueError``.
             nan_cluster_value: Value assigned to features excluded from clustering.
             **norm_params: Extra keyword arguments forwarded to normalized expression.
 
@@ -7008,9 +7007,8 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             ann_params: The distance between profiles, as ``{"space": "l2"}``,
                 the squared Euclidean distance and the default; ``"ip"``,
                 one minus the inner product; or ``"cosine"``, one minus the
-                cosine similarity. The settings of an approximate search,
-                such as ``ef``, have no effect and are left out with a
-                ``FutureWarning``.
+                cosine similarity. Another name, such as a setting of an
+                approximate search like ``ef``, raises ``ValueError``.
             nan_cluster_value: Value assigned to features excluded from clustering.
             invalidate_cache: Compute a new result even when one matches.
             **norm_params: Extra keyword arguments forwarded to normalized

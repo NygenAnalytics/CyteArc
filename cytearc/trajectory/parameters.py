@@ -6,7 +6,6 @@ from typing import Any
 import numpy as np
 
 from ..utils.arguments import RANDOM_STATE_MAX, bool_argument, integer_argument
-from ..utils.warnings import warn
 
 
 # The distance between two feature profiles that the neighbor graph of the
@@ -17,16 +16,18 @@ AGGREGATION_ANN_STATIC_PARAMETER_NAMES = frozenset(
 )
 AGGREGATION_ANN_DERIVED_PARAMETER_NAMES = frozenset({"dim"})
 # The settings of the HNSW search that found approximate feature neighbors
-# until exact neighbors replaced it. The modules saved before then record them,
-# and a call that passes one is warned that it has no effect and that
-# CyteArc 1.7.0 stops accepting the names.
+# until exact neighbors replaced it. The records of the modules saved before
+# then hold them, and a call that passes one is refused.
 AGGREGATION_HNSW_PARAMETER_NAMES = frozenset(
     {"ef_construction", "M", "random_seed", "ef", "num_threads", "max_elements"}
 )
+# The names that a call's ann_params may hold.
+AGGREGATION_ANN_CALL_PARAMETER_NAMES = (
+    AGGREGATION_ANN_STATIC_PARAMETER_NAMES | AGGREGATION_ANN_DERIVED_PARAMETER_NAMES
+)
+# The names that the ann_params of a record of the modules may hold.
 AGGREGATION_ANN_PARAMETER_NAMES = (
-    AGGREGATION_ANN_STATIC_PARAMETER_NAMES
-    | AGGREGATION_ANN_DERIVED_PARAMETER_NAMES
-    | AGGREGATION_HNSW_PARAMETER_NAMES
+    AGGREGATION_ANN_CALL_PARAMETER_NAMES | AGGREGATION_HNSW_PARAMETER_NAMES
 )
 # The potentials that a pseudotime records as its method. A record without a
 # method comes from a release before 1.4.0, which computed the truncated one.
@@ -49,47 +50,31 @@ _TRUNCATED_SEED = 4444
 
 
 def requested_ann_params(ann_params: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Return the ``ann_params`` of a call without the settings of an HNSW search.
-
-    The feature neighbors are exact, so a setting of the HNSW search, such as
-    ``ef``, has no effect: it is left out, with one ``FutureWarning`` that
-    names it.
+    """Return the ``ann_params`` of a call, which name the distance between profiles.
 
     Raises:
         TypeError: If ``ann_params`` is neither a mapping nor None.
-        ValueError: If it names a parameter that is neither the distance nor a
-            setting of the HNSW search.
+        ValueError: If it names a parameter other than the distance, such as a
+            setting of the approximate search that feature modules ran before
+            they found exact neighbors.
     """
     if ann_params is None:
         return {}
     if not isinstance(ann_params, Mapping):
         raise TypeError("ann_params must be a mapping or None")
     unknown = sorted(
-        str(name) for name in ann_params if name not in AGGREGATION_ANN_PARAMETER_NAMES
+        str(name)
+        for name in ann_params
+        if name not in AGGREGATION_ANN_CALL_PARAMETER_NAMES
     )
     if unknown:
         raise ValueError(
             "ann_params contains unsupported parameters: "
             + ", ".join(repr(name) for name in unknown)
             + "; it takes 'space', the distance between profiles: 'l2', 'ip' or "
-            "'cosine'"
+            "'cosine', and no settings of a search, which is exact"
         )
-    ignored = sorted(
-        str(name) for name in ann_params if name in AGGREGATION_HNSW_PARAMETER_NAMES
-    )
-    if ignored:
-        warn(
-            "Feature modules find each feature's nearest features exactly, so "
-            "these settings of an approximate search in ann_params have no "
-            "effect, and CyteArc 1.7.0 stops accepting them; remove them: "
-            + ", ".join(repr(name) for name in ignored),
-            FutureWarning,
-        )
-    return {
-        name: value
-        for name, value in ann_params.items()
-        if name not in AGGREGATION_HNSW_PARAMETER_NAMES
-    }
+    return dict(ann_params)
 
 
 def resolve_aggregation_ann_params(

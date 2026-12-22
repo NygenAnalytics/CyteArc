@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Motif",
+    "background_frequencies",
+    "best_motif_scores",
     "log_odds_matrix",
     "match_motifs",
     "nucleotide_frequencies",
@@ -527,6 +529,69 @@ def scan_motif_matches(
     return csr_matrix(vstack(blocks, format="csr"), dtype=bool)
 
 
+@njit(cache=True, parallel=True)
+def _best_scores(
+    codes: np.ndarray,
+    sequence_offsets: np.ndarray,
+    matrices: np.ndarray,
+    motif_offsets: np.ndarray,
+) -> np.ndarray:
+    n_sequences = sequence_offsets.size - 1
+    n_motifs = motif_offsets.size - 1
+    best = np.full((n_sequences, n_motifs), -np.inf)
+    for sequence in prange(n_sequences):
+        begin = sequence_offsets[sequence]
+        length = sequence_offsets[sequence + 1] - begin
+        for motif in range(n_motifs):
+            offset = motif_offsets[motif]
+            width = motif_offsets[motif + 1] - offset
+            top = -np.inf
+            for position in range(length - width + 1):
+                window = begin + position
+                plus = minus = 0.0
+                # Both strands add the scores of the motif's positions in
+                # order, so a stretch scores alike on either strand.
+                for step in range(width):
+                    code = codes[window + step]
+                    facing = codes[window + width - 1 - step]
+                    if code > 3 or facing > 3:
+                        plus = minus = -np.inf
+                        break
+                    plus += matrices[offset + step, code]
+                    minus += matrices[offset + step, 3 - facing]
+                top = max(top, plus, minus)
+            best[sequence, motif] = top
+    return best
+
+
+def best_motif_scores(
+    sequences: Sequence[np.ndarray], matrices: Sequence[np.ndarray]
+) -> np.ndarray:
+    """Return the best score of each motif on either strand of each sequence.
+
+    A window scores the sum of its bases' scores in a ``(width, 4)`` log-odds
+    matrix, on the forward strand or the reverse-complement one, added in the
+    order of the motif's positions, so that one stretch of bases scores alike
+    on either strand and its scores tie exactly. Windows lie
+    wholly in a sequence and hold no N or other ambiguity code (code 4), and
+    a sequence without such a window scores ``-inf``.
+
+    Args:
+        sequences: Encoded sequences (see ``encode_sequence``).
+        matrices: Forward-strand ``(width, 4)`` log-odds matrices.
+
+    Returns:
+        A float64 sequences-by-motifs array.
+    """
+    scores: np.ndarray = _best_scores(
+        np.concatenate(sequences),
+        np.cumsum([0, *map(len, sequences)]),
+        np.vstack(matrices),
+        np.cumsum([0, *map(len, matrices)]),
+    )
+    return scores
+
+
 def nucleotide_frequencies(sequences: Iterable[np.ndarray]) -> np.ndarray:
     """Pooled A, C, G, T frequencies of encoded sequences, ignoring other bases.
 
@@ -540,6 +605,20 @@ def nucleotide_frequencies(sequences: Iterable[np.ndarray]) -> np.ndarray:
     if known == 0:
         raise ValueError("The sequences hold no A, C, G, or T base")
     return counts[:4] / known
+
+
+def background_frequencies(
+    background: Literal["subject", "even"] | Sequence[float] | np.ndarray,
+    sequences: Sequence[np.ndarray],
+) -> np.ndarray:
+    """Return A, C, G, T frequencies: ``"subject"`` pools those of the sequences, ``"even"`` gives 0.25 each, and four frequencies are taken as they are."""
+    if isinstance(background, str):
+        if background == "subject":
+            return nucleotide_frequencies(sequences)
+        if background == "even":
+            return np.full(4, 0.25)
+        raise ValueError("background must be 'subject', 'even', or frequencies")
+    return _background(background)
 
 
 def _strand_thresholds(
@@ -617,15 +696,7 @@ def match_motifs(
             chrom_values, start_values, end_values, strict=True
         )
     ]
-    if isinstance(background, str):
-        if background == "subject":
-            frequencies = nucleotide_frequencies(sequences)
-        elif background == "even":
-            frequencies = np.full(4, 0.25)
-        else:
-            raise ValueError("background must be 'subject', 'even', or frequencies")
-    else:
-        frequencies = _background(background)
+    frequencies = background_frequencies(background, sequences)
     matrices = [
         log_odds_matrix(
             motif.counts, frequencies, pseudocount=pseudocount, log_base=log_base

@@ -1,9 +1,7 @@
 """Transcription-factor to target importance by stochastic gradient boosting."""
 
-import time
-from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -12,22 +10,14 @@ import pandas as pd
 
 from ..utils.arguments import RANDOM_STATE_MAX, integer_argument
 from ..utils.shutdown import shutdown_checkpoint
+from .boosting import fit_boosted_trees, sort_factor_cells
 
 __all__ = [
     "GRNBOOST2_PARAMETERS",
     "GrnParameters",
     "grn_fit_bytes",
-    "grn_process_bytes",
     "infer_grn",
 ]
-
-# Targets are fitted in the calling process for at least this long before the
-# rest go to worker processes, about as long as starting the workers takes, so
-# a call whose fits end sooner starts none.
-_IN_PROCESS_SECONDS = 2.0
-# Each worker process holds at most this many targets' expression at once:
-# the one it fits and the next.
-_TARGETS_PER_PROCESS = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,109 +68,9 @@ class GrnParameters:
         if self.earlyStopping not in ("stage", "consecutive"):
             raise ValueError("earlyStopping must be 'stage' or 'consecutive'")
 
-    def regressor_kwargs(self) -> dict[str, float | int]:
-        """Keyword arguments for ``sklearn.ensemble.GradientBoostingRegressor``."""
-        return {
-            "learning_rate": float(self.learningRate),
-            "n_estimators": int(self.maxStages),
-            "max_features": float(self.maxFeatures),
-            "subsample": float(self.subsample),
-        }
-
 
 #: GRNBoost2 defaults (arboreto 0.1.6 ``SGBM_KWARGS`` and its early-stopping window).
 GRNBOOST2_PARAMETERS = GrnParameters()
-
-
-class _EarlyStopMonitor:
-    """Stop when the mean out-of-bag improvement of the last window is negative.
-
-    This is arboreto's ``EarlyStopMonitor``; scikit-learn calls it after each
-    stage with the stage index, and a true result ends the fit. It reads
-    scikit-learn's ``oob_improvement_``, whose meaning changed in
-    scikit-learn 1.3 (the ``"consecutive"`` rule there).
-    """
-
-    def __init__(self, window_length: int) -> None:
-        self.window_length = window_length
-
-    def __call__(self, current_round: int, regressor: object, _: object) -> bool:
-        if current_round < self.window_length - 1:
-            return False
-        low = max(0, current_round - self.window_length + 1)
-        improvements = regressor.oob_improvement_[low : current_round + 1]  # type: ignore[attr-defined]
-        return bool(np.mean(improvements) < 0)
-
-
-class _StageEarlyStopMonitor:
-    """GRNBoost2's early stopping with each stage's own out-of-bag improvement.
-
-    A stage's improvement is the mean squared error of the cells left out of
-    that stage before the stage minus after it, which is ``oob_improvement_``
-    in scikit-learn before 1.3. scikit-learn passes the monitor its fitting
-    loop's variables, from which the stage's mask and the predictions before
-    and after the stage are read, so this rule holds on every version.
-    """
-
-    def __init__(self, window_length: int) -> None:
-        self.window_length = window_length
-        self.improvements: list[float] = []
-        self.previous: np.ndarray | None = None
-
-    def __call__(
-        self, current_round: int, regressor: Any, fit_locals: Mapping[str, Any]
-    ) -> bool:
-        try:
-            in_bag = np.asarray(fit_locals["sample_mask"], dtype=bool)
-            current = np.asarray(fit_locals["raw_predictions"], dtype=np.float64)
-            target = np.asarray(fit_locals["y"], dtype=np.float64)
-        except KeyError as exc:
-            raise RuntimeError(
-                "scikit-learn no longer passes the boosting state that stage "
-                "early stopping reads; use earlyStopping='consecutive'"
-            ) from exc
-        current = current.reshape(len(target), -1)[:, 0]
-        if self.previous is None:
-            constant = np.asarray(regressor.init_.constant_, dtype=np.float64)
-            self.previous = np.full(len(target), float(constant.reshape(-1)[0]))
-        out_of_bag = ~in_bag
-        before = target[out_of_bag] - self.previous[out_of_bag]
-        after = target[out_of_bag] - current[out_of_bag]
-        self.improvements.append(
-            float(np.mean(before * before) - np.mean(after * after))
-        )
-        self.previous = current.copy()
-        if current_round < self.window_length - 1:
-            return False
-        window = self.improvements[current_round - self.window_length + 1 :]
-        return bool(np.mean(window) < 0)
-
-
-def _fit_target(
-    predictors: np.ndarray,
-    target: np.ndarray,
-    *,
-    parameters: GrnParameters,
-    seed: int,
-) -> np.ndarray:
-    """Return arboreto's importances of each predictor column for one target.
-
-    Importances are scikit-learn's normalized impurity importances multiplied
-    by the number of fitted stages, as arboreto reports them.
-    """
-    from sklearn.ensemble import GradientBoostingRegressor
-
-    regressor = GradientBoostingRegressor(
-        random_state=seed, **parameters.regressor_kwargs()
-    )
-    monitor: _EarlyStopMonitor | _StageEarlyStopMonitor = (
-        _StageEarlyStopMonitor(parameters.earlyStopWindow)
-        if parameters.earlyStopping == "stage"
-        else _EarlyStopMonitor(parameters.earlyStopWindow)
-    )
-    regressor.fit(predictors, target, monitor=monitor)
-    importances = np.asarray(regressor.feature_importances_, dtype=np.float64)
-    return importances * len(regressor.estimators_)
 
 
 def infer_grn(
@@ -201,8 +91,13 @@ def infer_grn(
     the target out when it is a factor itself, and each factor's importance
     is recorded. This reproduces arboreto's GRNBoost2 as pySCENIC runs it:
     the same regressor settings, the same seed for every target, factors in
-    expression column order, and importances scaled by the stages fitted. A
-    target with constant expression has no links.
+    expression column order, scikit-learn's random draws, and importances
+    scaled by the stages fitted. The regressor is compiled, and gives splits
+    that tie, as splits on factors detected in the same cells do, to the factor
+    drawn first, where scikit-learn lets rounding choose. The links therefore
+    differ from arboreto's with any scikit-learn release, much less than those
+    of two seeds differ. A target with constant expression, and a target that
+    is the only factor, have no links.
 
     Args:
         expression: Cells-by-genes matrix. SCENIC uses raw counts.
@@ -212,14 +107,11 @@ def infer_grn(
         targets: Target genes to model, by default every gene.
         seed: Random state given to every target's regressor.
         parameters: Regressor settings; GRNBoost2 defaults when omitted.
-        nthreads: The most targets fitted at once. Targets are fitted in the
-            calling process, and with ``nthreads`` above 1, those left after
-            about two seconds of fitting go to ``nthreads`` worker processes,
-            each with its own copy of the factors' expression. Worker processes
-            start as new interpreters that import the main module, so a script
-            that calls this keeps its own work under ``if __name__ ==
-            "__main__":``. The links do not depend on ``nthreads``.
-        progress: Optional ``callback(done, total)`` after each target.
+        nthreads: The most targets fitted at once, each on a thread, which
+            share one copy of the factors' expression. The links do not depend
+            on ``nthreads``.
+        progress: Optional ``callback(done, total)`` after each target, on the
+            calling thread.
 
     Returns:
         A DataFrame with ``TF``, ``target``, ``importance``, and
@@ -228,7 +120,23 @@ def infer_grn(
         importance, then by target and factor name for a deterministic order.
         pySCENIC splits modules into activating and repressing links by the
         correlation.
+
+    Raises:
+        TypeError: If ``expression`` is a sparse matrix, or a list of names is
+            one text, which would read as its letters.
+        ValueError: If an argument cannot be fitted; the message names it.
     """
+    from scipy.sparse import issparse
+
+    if issparse(expression):
+        raise TypeError(
+            "expression must be a dense array of cells by genes, not a sparse "
+            f"{type(expression).__name__}: the fits read every value, so pass "
+            "expression.toarray() of the cells and genes to model"
+        )
+    names = _names(gene_names, "gene_names")
+    tf_set = set(_names(tf_names, "tf_names"))
+    targets = names if targets is None else _names(targets, "targets")
     matrix = np.asarray(expression)
     if matrix.ndim != 2:
         raise ValueError("expression must be a cells-by-genes matrix")
@@ -236,10 +144,10 @@ def infer_grn(
         matrix.dtype, np.complexfloating
     ):
         raise ValueError("expression must be real-valued")
-    # A sum is non-finite exactly when a value is, without a mask of the matrix.
-    if not np.isfinite(matrix.sum(dtype=np.float64)):
-        raise ValueError("expression must be finite")
-    names = [str(name) for name in gene_names]
+    # The factors are held as float32. NaN fails both comparisons.
+    limit = np.finfo(np.float32).max
+    if matrix.size and not (-limit <= matrix.min() and matrix.max() <= limit):
+        raise ValueError("expression must be finite and within the range of float32")
     if len(names) != matrix.shape[1]:
         raise ValueError("gene_names must align with the expression columns")
     if len(set(names)) != len(names):
@@ -248,18 +156,14 @@ def infer_grn(
     nthreads = integer_argument(nthreads, "nthreads", minimum=1)
     if matrix.shape[0] < 2:
         raise ValueError("At least two cells are required")
-    tf_set = {str(name) for name in tf_names}
     tf_columns = [index for index, name in enumerate(names) if name in tf_set]
     if not tf_columns:
         raise ValueError("None of tf_names is an expression column")
     position = {name: index for index, name in enumerate(names)}
-    if targets is None:
-        target_columns = list(range(len(names)))
-    else:
-        missing = [str(name) for name in targets if str(name) not in position]
-        if missing:
-            raise ValueError(f"Targets are not expression columns: {missing[:5]}")
-        target_columns = list(dict.fromkeys(position[str(name)] for name in targets))
+    missing = [name for name in targets if name not in position]
+    if missing:
+        raise ValueError(f"Targets are not expression columns: {missing[:5]}")
+    target_columns = [position[name] for name in dict.fromkeys(targets)]
     tf_codes, target_codes, importance = _grn_links(
         matrix,
         names,
@@ -281,13 +185,24 @@ def infer_grn(
     ).astype({"TF": "str", "target": "str"})
 
 
-def grn_fit_bytes(n_cells: int, n_regulators: int, max_stages: int) -> int:
-    """Estimate the bytes that one target's fit holds beside its process's factors.
+def _names(names: Sequence[str], argument: str) -> list[str]:
+    """Return names as texts, refusing one text, which would read as its letters."""
+    if isinstance(names, str | bytes):
+        raise TypeError(
+            f"{argument} must be a sequence of names, not the text {names!r}; "
+            f"pass [{names!r}] for one name"
+        )
+    return [str(name) for name in names]
 
-    A factor that is also a target is fitted on a copy of the factors without
-    its own column. The fit holds a few float64 vectors of the cells, and each
-    of up to ``max_stages`` fitted stages keeps its tree, about 2 KiB and 15
-    bytes per factor with scikit-learn 1.9, which this rounds up.
+
+def grn_fit_bytes(n_cells: int, n_regulators: int, *, nthreads: int) -> int:
+    """Estimate the bytes that fitting targets on ``nthreads`` threads holds.
+
+    They come on top of the expression. The threads share one float32 copy of
+    the regulators' values and, as uint32, each regulator's cells above its
+    lowest value, at most all of them. The fit on each thread holds the
+    target, its residuals and its predictions as float64, the node of each
+    cell and the cells in the bag.
 
     Raises:
         TypeError: If an argument is not an integer.
@@ -295,121 +210,16 @@ def grn_fit_bytes(n_cells: int, n_regulators: int, max_stages: int) -> int:
     """
     cells = integer_argument(n_cells, "n_cells", minimum=1)
     regulators = integer_argument(n_regulators, "n_regulators", minimum=1)
-    stages = integer_argument(max_stages, "max_stages", minimum=1)
-    return 4 * cells * regulators + 64 * cells + stages * (2048 + 16 * regulators)
+    threads = integer_argument(nthreads, "nthreads", minimum=1)
+    return 8 * cells * regulators + threads * 29 * cells
 
 
-def grn_process_bytes(n_cells: int, n_regulators: int, max_stages: int) -> int:
-    """Estimate the bytes that one worker process of GRN inference holds.
-
-    A worker holds its own copy of the float32 factors, the expression of the
-    targets that it holds at once, and one fit (:func:`grn_fit_bytes`).
-
-    Raises:
-        TypeError: If an argument is not an integer.
-        ValueError: If an argument is below its minimum.
-    """
-    fit = grn_fit_bytes(n_cells, n_regulators, max_stages)
-    return 4 * n_cells * n_regulators + 8 * n_cells * _TARGETS_PER_PROCESS + fit
-
-
-def _fit_links(
-    tf_matrix: np.ndarray,
-    tf_columns: np.ndarray,
-    own: int | None,
-    target: np.ndarray,
-    parameters: GrnParameters,
-    seed: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return the factor columns and importances of one target's links.
-
-    ``own`` is the target's position among the factors, or None when it is
-    not one, and the factor never predicts itself.
-    """
-    predictors, codes = tf_matrix, tf_columns
-    if own is not None:
-        predictors = np.asfortranarray(np.delete(tf_matrix, own, axis=1))
-        codes = np.delete(tf_columns, own)
-    importances = _fit_target(predictors, target, parameters=parameters, seed=seed)
-    keep = importances > 0
-    return codes[keep], importances[keep]
-
-
-# The factors, their columns, the settings and the seed of a worker process,
-# which _start_worker sets once.
-_worker_factors: tuple[np.ndarray, np.ndarray, GrnParameters, int] | None = None
-
-
-def _start_worker(
-    tf_matrix: np.ndarray,
-    tf_columns: np.ndarray,
-    parameters: GrnParameters,
-    seed: int,
-) -> None:
-    """Keep a worker process's factors and hold its BLAS and OpenMP to one thread."""
-    from ..utils.compute import enter_thread_limit
-
-    global _worker_factors
-    enter_thread_limit(1)
-    _worker_factors = (tf_matrix, tf_columns, parameters, seed)
-
-
-def _fit_in_worker(
-    task: tuple[int, int | None, np.ndarray],
-) -> tuple[int, tuple[np.ndarray, np.ndarray]]:
-    """Fit one target in a worker process and return its position and links."""
-    if _worker_factors is None:
-        raise RuntimeError("A GRN worker process fitted a target before it started")
-    position, own, target = task
-    tf_matrix, tf_columns, parameters, seed = _worker_factors
-    return position, _fit_links(tf_matrix, tf_columns, own, target, parameters, seed)
-
-
-def _fit_in_processes(
-    tasks: Iterator[tuple[int, int | None, np.ndarray]],
-    n_tasks: int,
-    tf_matrix: np.ndarray,
-    tf_columns: np.ndarray,
-    *,
-    parameters: GrnParameters,
-    seed: int,
-    processes: int,
-    record: Callable[[int, tuple[np.ndarray, np.ndarray]], None],
-) -> None:
-    """Fit targets on a pool of ``processes`` new worker processes.
-
-    Each worker receives the factors once and then the expression of each
-    target it fits, at most ``_TARGETS_PER_PROCESS`` targets per worker at a
-    time. ``record`` takes each target's position and links as they arrive.
-    A worker's exception reaches the caller, and so does a shutdown request,
-    after the targets being fitted finish and before any other starts.
-    """
-    from multiprocessing import get_context
-
-    # A forked child of a process that runs threads can deadlock, so workers
-    # start as new interpreters.
-    executor = ProcessPoolExecutor(
-        max_workers=min(processes, n_tasks),
-        mp_context=get_context("spawn"),
-        initializer=_start_worker,
-        initargs=(tf_matrix, tf_columns, parameters, seed),
-    )
-    outstanding: set[Future[tuple[int, tuple[np.ndarray, np.ndarray]]]] = set()
-    try:
-        for task in tasks:
-            if len(outstanding) >= processes * _TARGETS_PER_PROCESS:
-                finished, outstanding = wait(outstanding, return_when=FIRST_COMPLETED)
-                for future in finished:
-                    record(*future.result())
-                shutdown_checkpoint()
-            outstanding.add(executor.submit(_fit_in_worker, task))
-        while outstanding:
-            finished, outstanding = wait(outstanding, return_when=FIRST_COMPLETED)
-            for future in finished:
-                record(*future.result())
-            shutdown_checkpoint()
-    finally:
-        executor.shutdown(wait=True, cancel_futures=True)
+def _legacy_generator(seed: int) -> np.random.Generator:
+    """Return a generator of the draws of ``np.random.RandomState(seed)``."""
+    bits = np.random.MT19937()
+    state: Any = np.random.RandomState(seed).get_state(legacy=False)
+    bits.state = state
+    return np.random.Generator(bits)
 
 
 def _grn_links(
@@ -425,78 +235,57 @@ def _grn_links(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the factor and target columns and importances of every link.
 
-    Targets are fitted in the calling process, and with ``nthreads`` above 1,
-    those left once fitting has taken ``_IN_PROCESS_SECONDS`` are fitted on
-    up to ``nthreads`` worker processes (:func:`_fit_in_processes`). Every
-    target's regressor has the same seed and sees the same values in any
-    process, so the links do not depend on ``nthreads``. Links are sorted by
+    Targets are fitted on up to ``nthreads`` threads, which read one copy of
+    the factors. Every target's regressor has the same seed, so the links do
+    not depend on ``nthreads``. An exception or a shutdown request on the
+    calling thread stops the fits at their next stage. Links are sorted by
     decreasing importance, then by target and factor name.
     """
-    # scikit-learn gathers predictors by column, faster in Fortran order.
-    tf_matrix = np.asfortranarray(matrix[:, tf_columns], dtype=np.float32)
-    own_position = {column: index for index, column in enumerate(tf_columns.tolist())}
-    columns = target_columns.tolist()
-    results: list[tuple[np.ndarray, np.ndarray] | None] = [None] * len(columns)
-    done = 0
+    # Each factor's values lie together, as the fits read them.
+    factors = np.asfortranarray(matrix[:, tf_columns], dtype=np.float32).T
+    sorted_cells = sort_factor_cells(factors)
+    cancel = np.zeros(1, dtype=np.bool_)
 
-    def record(position: int, links: tuple[np.ndarray, np.ndarray] | None) -> None:
-        nonlocal done
-        results[position] = links
-        done += 1
-        if progress is not None:
-            progress(done, len(columns))
+    def fit(column: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        target = np.asarray(matrix[:, column], dtype=np.float64)
+        importances, stages = np.zeros(len(tf_columns)), 0
+        if np.any(target != target[0]):
+            importances, stages = fit_boosted_trees(
+                factors,
+                sorted_cells,
+                np.flatnonzero(tf_columns != column),
+                target,
+                parameters.learningRate,
+                parameters.maxStages,
+                parameters.maxFeatures,
+                parameters.subsample,
+                parameters.earlyStopWindow,
+                parameters.earlyStopping == "stage",
+                _legacy_generator(seed),
+                cancel,
+            )
+        # scikit-learn normalizes the importances, and arboreto multiplies
+        # them by the stages.
+        linked = np.flatnonzero(importances)
+        shares = importances[linked] / importances.sum()
+        return tf_columns[linked], np.full(len(linked), column), shares * stages
 
-    def target_of(position: int) -> np.ndarray:
-        return np.asarray(matrix[:, columns[position]], dtype=np.float64)
-
-    pending: deque[int] = deque()
-    for position, column in enumerate(columns):
-        target = target_of(position)
-        # A constant target and a lone factor, which no other factor can
-        # predict, have no links.
-        if np.all(target == target[0]) or (
-            column in own_position and len(tf_columns) == 1
-        ):
-            record(position, None)
-        else:
-            pending.append(position)
-    started = time.monotonic()
-    while pending and (
-        nthreads == 1
-        or len(pending) == 1
-        or time.monotonic() - started < _IN_PROCESS_SECONDS
-    ):
-        shutdown_checkpoint()
-        position = pending.popleft()
-        own = own_position.get(columns[position])
-        record(
-            position,
-            _fit_links(
-                tf_matrix, tf_columns, own, target_of(position), parameters, seed
-            ),
-        )
-    if pending:
-        _fit_in_processes(
-            (
-                (position, own_position.get(columns[position]), target_of(position))
-                for position in pending
-            ),
-            len(pending),
-            tf_matrix,
-            tf_columns,
-            parameters=parameters,
-            seed=seed,
-            processes=nthreads,
-            record=record,
-        )
-    fitted = [(column, result) for column, result in zip(columns, results) if result]
-    if not fitted:
+    links = []
+    with ThreadPoolExecutor(nthreads, thread_name_prefix="cytearc-grn") as pool:
+        try:
+            for done, found in enumerate(pool.map(fit, target_columns), start=1):
+                links.append(found)
+                if progress is not None:
+                    progress(done, len(target_columns))
+                shutdown_checkpoint()
+        finally:
+            # Stop the fits still running, whose links are not wanted, and
+            # those not started.
+            cancel[0] = True
+            pool.shutdown(cancel_futures=True)
+    if not links:
         return (np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.float64))
-    tf_codes = np.concatenate([codes for _, (codes, _) in fitted])
-    importance = np.concatenate([values for _, (_, values) in fitted])
-    target_codes = np.repeat(
-        [column for column, _ in fitted], [len(values) for _, (_, values) in fitted]
-    )
+    tf_codes, target_codes, importance = map(np.concatenate, zip(*links))
     name_rank = np.argsort(np.argsort(np.asarray(names, dtype=object), kind="stable"))
     order = np.lexsort((name_rank[tf_codes], name_rank[target_codes], -importance))
     return tf_codes[order], target_codes[order], importance[order]

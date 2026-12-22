@@ -14,6 +14,7 @@ from cytearc.regulons.pruning import (  # noqa: E402
     prune_modules,
     regulons_from_motifs,
 )
+from cytearc.utils.logging import logger  # noqa: E402
 
 
 def _adjacencies() -> pd.DataFrame:
@@ -122,6 +123,21 @@ def test_modules_can_include_repressing_links_and_respect_min_genes():
 def test_module_parameters_reject_invalid_rules(changes, message):
     with pytest.raises(ValueError, match=message):
         ModuleParameters(**changes)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+def test_modules_from_adjacencies_refuses_an_importance_that_is_not_finite(value):
+    adjacencies = _adjacencies()
+    adjacencies.loc[7, "importance"] = value
+
+    with pytest.raises(ValueError) as refused:
+        modules_from_adjacencies(adjacencies)
+
+    link = adjacencies.loc[7]
+    assert str(refused.value).startswith(
+        "adjacencies holds 1 importances that are NaN or infinite, such as that "
+        f"of {link['TF']} for {link['target']}"
+    )
 
 
 def test_modules_from_adjacencies_requires_link_columns():
@@ -323,7 +339,174 @@ def test_prune_modules_skips_modules_missing_from_the_database(tmp_path):
     # The motif is found while under a fifth of the module is missing, and
     # the module is skipped from exactly a fifth, as pySCENIC does.
     assert prune(5)["motif"].tolist() == ["m3"]
-    assert prune(6).empty
+    with pytest.raises(ValueError, match="ranks 24 of the 30 genes of the modules"):
+        prune(6)
+
+
+def test_prune_modules_refuses_a_database_that_names_genes_otherwise(tmp_path):
+    rng = np.random.default_rng(4)
+    genes = [f"G{index}" for index in range(600)]
+    database = _database(
+        tmp_path / "db.feather",
+        np.vstack([rng.permutation(600) for _ in range(10)]),
+        genes,
+        [f"m{index}" for index in range(10)],
+    )
+    annotations = pd.DataFrame(
+        {
+            "motif": ["m3"],
+            "TF": ["G0"],
+            "motif_similarity_qvalue": [0.0],
+            "orthologous_identity": [1.0],
+            "description": ["d"],
+        }
+    )
+
+    def prune(targets):
+        modules = pd.DataFrame(
+            {
+                "source": "M",
+                "TF": targets[0],
+                "direction": "activating",
+                "context": "top50",
+                "target": targets,
+                "weight": 1.0,
+            }
+        )
+        return prune_modules(
+            modules,
+            [database],
+            annotations,
+            parameters=PruningParameters(rankThreshold=100),
+        )
+
+    # Gene ids where the database names symbols: one of 31 genes is ranked.
+    named_by_id = ["G0"] + [f"ENSG{index:011d}" for index in range(30)]
+    with pytest.raises(ValueError) as refused:
+        prune(named_by_id)
+    message = str(refused.value)
+    assert "db.feather ranks 1 of the 31 genes of the modules" in message
+    assert "'G0', 'G1', 'G2'" in message
+    assert "'ENSG00000000000', 'ENSG00000000001', 'ENSG00000000002'" in message
+    # A database that ranks four fifths of a module's genes skips it too.
+    most = genes[:24] + [f"X{index}" for index in range(6)]
+    with pytest.raises(ValueError, match="'X0', 'X1', 'X2'; pass a database"):
+        prune(most)
+
+
+def test_prune_modules_prunes_the_modules_that_a_database_ranks(tmp_path):
+    # Modules and a database for each of two species, whose gene names differ.
+    rng = np.random.default_rng(2)
+    genes = {name: [f"{name}{index}" for index in range(600)] for name in "HM"}
+    databases = []
+    for name, names in genes.items():
+        rankings = np.vstack([rng.permutation(600) for _ in range(80)])
+        # m3 ranks the module's 24 genes among its top 30.
+        top = rng.permutation(30)[:24]
+        rest = rng.permutation(np.setdiff1d(np.arange(600), top))
+        rankings[3] = np.concatenate([top, rest])
+        path = tmp_path / f"{name}.feather"
+        databases.append(_database(path, rankings, names, [f"m{i}" for i in range(80)]))
+    annotations = pd.concat(
+        [_ANNOTATIONS.assign(motif="m3", TF=f"{name}0") for name in genes]
+    )
+
+    def modules(*members: list[str]) -> pd.DataFrame:
+        return pd.concat(
+            pd.DataFrame(
+                {
+                    "source": f"{targets[0]} module",
+                    "TF": targets[0],
+                    "direction": "activating",
+                    "context": "top50",
+                    "target": targets,
+                    "weight": 1.0,
+                }
+            )
+            for targets in members
+        )
+
+    messages: list[str] = []
+    sink = logger.add(lambda m: messages.append(m.record["message"]), level="INFO")
+    try:
+        both = prune_modules(
+            modules(genes["H"][:24], genes["M"][:24], genes["M"][24:48]),
+            databases,
+            annotations,
+            parameters=PruningParameters(rankThreshold=100),
+        )
+        # 40% of the genes ranked, which maxMissingFraction allows.
+        few = prune_modules(
+            modules(genes["H"][:24] + [f"X{index}" for index in range(36)]),
+            databases[:1],
+            annotations,
+            parameters=PruningParameters(rankThreshold=100, maxMissingFraction=0.7),
+        )
+    finally:
+        logger.remove(sink)
+
+    assert dict(zip(both["TF"], both["database"], strict=True)) == {
+        "H0": "H.feather",
+        "M0": "M.feather",
+    }
+    assert few["TF"].tolist() == ["H0"]
+    # Each database says how many modules it skips, once.
+    assert messages == [
+        f"{name}.feather skips {skipped} of the 3 modules, 20% or more of whose "
+        "genes it does not rank"
+        for name, skipped in (("H", 2), ("M", 1))
+    ]
+
+
+def test_prune_modules_takes_each_motifs_best_annotation_without_a_warning(tmp_path):
+    import warnings
+
+    rng = np.random.default_rng(7)
+    genes = [f"G{index}" for index in range(300)]
+    rankings = np.vstack([rng.permutation(300) for _ in range(40)])
+    for motif in (5, 9):
+        rankings[motif] = np.concatenate(
+            [rng.permutation(25), 25 + rng.permutation(275)]
+        )
+    database = _database(
+        tmp_path / "db.feather", rankings, genes, [f"m{index}" for index in range(40)]
+    )
+    # Annotations out of the order of their factors and motifs, as a .tbl
+    # file sorted by q-value holds them.
+    annotations = pd.DataFrame(
+        {
+            "motif": ["m9", "m5", "m9", "m1", "m5"],
+            "TF": ["G0", "G0", "G7", "G0", "G0"],
+            "motif_similarity_qvalue": [0.0, 0.001, 0.0, 0.0, 0.0],
+            "orthologous_identity": [1.0, 1.0, 1.0, 1.0, 0.5],
+            "description": ["a", "b", "c", "d", "e"],
+        }
+    )
+    modules = pd.DataFrame(
+        {
+            "source": "M",
+            "TF": "G0",
+            "direction": "activating",
+            "context": "top50",
+            "target": genes[:25],
+            "weight": 1.0,
+        }
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        motifs = prune_modules(
+            modules,
+            [database],
+            annotations,
+            parameters=PruningParameters(rankThreshold=100),
+        )
+
+    # Each motif takes its best annotation: m5 the identity of 0.5 at q 0.
+    found = motifs.set_index("motif")
+    assert sorted(found.index) == ["m5", "m9"]
+    assert found.loc["m5", "annotation"] == "e"
+    assert found.loc["m9", "annotation"] == "a"
 
 
 def _ten_motif_database(path):
@@ -428,16 +611,18 @@ def test_prune_modules_reports_progress_after_each_module_and_database(
 def test_prune_modules_needs_an_enriched_motif_annotated_to_the_factor(
     tmp_path, annotated_tf, nes_threshold
 ):
-    result = prune_modules(
-        _MODULE,
-        [_ten_motif_database(tmp_path / "db.feather")],
-        _ANNOTATIONS.assign(TF=annotated_tf),
-        parameters=PruningParameters(
-            rankThreshold=10, aucThreshold=0.5, nesThreshold=nes_threshold
-        ),
+    database = _ten_motif_database(tmp_path / "db.feather")
+    annotations = _ANNOTATIONS.assign(TF=annotated_tf)
+    parameters = PruningParameters(
+        rankThreshold=10, aucThreshold=0.5, nesThreshold=nes_threshold
     )
 
-    assert result.empty
+    result = prune_modules(_MODULE, [database], annotations, parameters=parameters)
+    # Links that form no module leave nothing to prune either.
+    none = prune_modules(_MODULE[:0], [database], annotations, parameters=parameters)
+
+    assert result.empty and none.empty
+    assert list(none.columns) == list(result.columns)
 
 
 def test_regulons_from_motifs_requires_leading_edge_columns():

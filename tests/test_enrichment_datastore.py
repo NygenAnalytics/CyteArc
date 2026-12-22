@@ -7,6 +7,7 @@ import zarr
 from cytearc.assay import norm_lib_size_log
 from cytearc.datastore.datastore import DataStore
 from cytearc.matrix import ChunkedArray
+from cytearc.regulons import compute_aucell
 from cytearc.storage.artifacts import ArtifactRef
 from cytearc.storage.budget import ResourceBudget
 from cytearc.storage.sharding import write_counts_t
@@ -76,7 +77,8 @@ def test_waggr_returns_ref_streams_and_loads_explicitly(
             net,
             cell_selection,
             features=features,
-            tmin=3,
+            # A NumPy integer is taken as the integer it holds.
+            tmin=np.int64(3),
         )
 
     assert isinstance(ref, ArtifactRef)
@@ -307,6 +309,54 @@ def test_aucell_returns_ref_ignores_weights_and_restores_threads(
             tie_seed=7,
         )
     assert cached == ref
+
+
+def test_aucell_of_a_store_equals_that_of_its_arrays(datastore_ephemeral) -> None:
+    assay = datastore_ephemeral.RNA
+    cells = datastore_ephemeral.cells.active_index("I")[:40]
+    mask = np.zeros(datastore_ephemeral.cells.N, dtype=bool)
+    mask[cells] = True
+    datastore_ephemeral.cells.insert(
+        "some_cells", by_cell_id(datastore_ephemeral.cells, mask), overwrite=True
+    )
+    counts = assay.rawData[cells, :].compute()
+    selected = np.sort(np.argsort(-(counts > 0).sum(axis=0), kind="stable")[:60])
+    counts = counts[:, selected]
+    names = np.asarray(assay.feats.fetch_all("names"))[selected]
+    rng = np.random.default_rng(0)
+    net = pd.DataFrame(
+        [
+            (f"S{size}", name)
+            for size in (3, 10, 25)
+            for name in rng.choice(names, size=size, replace=False)
+        ],
+        columns=["source", "target"],
+    )
+    # Neither ranks by weights, which would drop the genes of weight 0.
+    net["weight"] = rng.choice([0.0, 1.0, 2.5], size=len(net))
+    selection = datastore_ephemeral.snapshot_cell_selection("some_cells")
+    features = datastore_ephemeral.features.snapshot(
+        from_assay="RNA", feature_indexes=selected
+    )
+
+    tables = []
+    for tie_seed in (7, 8):
+        settings = {
+            "tmin": np.int64(3),
+            "n_up": np.int64(12),
+            "tie_seed": np.int64(tie_seed),
+        }
+        ref = datastore_ephemeral.scores.aucell(
+            net, selection, features=features, **settings
+        )
+        saved = datastore_ephemeral.scores.load(ref)
+        table = compute_aucell(counts, gene_names=names, net=net, **settings)
+        np.testing.assert_array_equal(table.to_numpy(), saved.data.compute())
+        np.testing.assert_array_equal(table.columns, saved.source_names)
+        tables.append(table.to_numpy())
+    # The cells have scores, and ties that the seed orders.
+    assert tables[0].any(axis=0).all()
+    assert not np.array_equal(*tables)
 
 
 def test_aucell_cache_hit_builds_no_gene_set_index(

@@ -314,7 +314,7 @@ def test_resolve_n_up_validates_the_ranking_universe():
         resolve_n_up(4.0, None)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="n_features must be an integer"):
         resolve_n_up(True, None)  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="n_up must be an integer or None"):
+    with pytest.raises(TypeError, match="n_up must be an integer"):
         resolve_n_up(4, 2.0)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="greater than 1"):
         resolve_n_up(4, 1)
@@ -386,7 +386,7 @@ def test_make_rank_permutation_rejects_invalid_arguments():
         make_rank_permutation(1, 0)
     with pytest.raises(TypeError, match="tie_seed must be an integer"):
         make_rank_permutation(4, 0.5)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="non-negative"):
+    with pytest.raises(ValueError, match="tie_seed must be at least 0"):
         make_rank_permutation(4, -1)
 
 

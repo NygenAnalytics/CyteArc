@@ -16,6 +16,7 @@ from ..metadata.selection import valid_category_mask
 from ..utils.arguments import (
     float_argument,
     integer_argument,
+    quoted_value,
     require_labels_match_their_text,
 )
 from ..utils.numba import njit
@@ -276,7 +277,9 @@ def correlation_bytes_per_row(n_regulons: int) -> int:
     return _FLOAT_BYTES * n_regulons
 
 
-def activity_correlation(blocks: Iterable[np.ndarray], n_regulons: int) -> np.ndarray:
+def activity_correlation(
+    blocks: Iterable[np.ndarray], regulons: Sequence[str]
+) -> np.ndarray:
     """Return the Pearson correlation of each pair of regulons' activity from blocks of cells.
 
     Each block's sums of products of deviations from its own means merge into
@@ -290,14 +293,17 @@ def activity_correlation(blocks: Iterable[np.ndarray], n_regulons: int) -> np.nd
 
     Args:
         blocks: The cells' activity in blocks of rows, cells by regulons.
-        n_regulons: The regulons, the columns of every block.
+        regulons: The names of the regulons, the columns of every block.
 
     Returns:
         A symmetric regulons-by-regulons float64 array.
 
     Raises:
-        ValueError: If a block does not hold ``n_regulons`` columns.
+        ValueError: If a block does not hold a column for each regulon, or
+            holds a value that is NaN or infinite, which no correlation can
+            take; the message names the regulon.
     """
+    n_regulons = len(regulons)
     count = 0
     mean = np.zeros(n_regulons, dtype=np.float64)
     comoments = np.zeros((n_regulons, n_regulons), dtype=np.float64)
@@ -312,6 +318,15 @@ def activity_correlation(blocks: Iterable[np.ndarray], n_regulons: int) -> np.nd
         if n_rows == 0:
             continue
         block_mean = deviations.mean(axis=0)
+        # A mean is finite exactly when every value of its column is.
+        if not np.isfinite(block_mean).all():
+            regulon = regulons[int(np.argmin(np.isfinite(block_mean)))]
+            raise ValueError(
+                f"The activity of {quoted_value(regulon)} is NaN or infinite in some "
+                "cells, and a correlation needs every cell's activity; score only "
+                "cells where it is finite, as chromVAR z-scores are in cells that "
+                "expect a fragment of each set"
+            )
         deviations -= block_mean
         np.matmul(deviations.T, deviations, out=products)
         del deviations
@@ -407,13 +422,17 @@ def connection_specificity(
 
     Returns:
         A symmetric regulons-by-regulons DataFrame.
+
+    Raises:
+        ValueError: If an activity is NaN or infinite; the message names its
+            regulon.
     """
     margin = float_argument(margin, "margin")
     values = np.asarray(activity)
     if values.ndim != 2:
         raise ValueError("activity must be a cells-by-regulons table")
-    correlation = activity_correlation(_table_blocks(values), values.shape[1])
     names = list(activity.columns)
+    correlation = activity_correlation(_table_blocks(values), names)
     return pd.DataFrame(
         connection_specificity_from_correlation(correlation, margin),
         index=names,

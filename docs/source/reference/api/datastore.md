@@ -203,7 +203,7 @@ ATAC assay; see {doc}`regulons` for building those networks.
 
 ### `ds.regulons`
 
-`grn` infers transcription-factor to target importances with GRNBoost2 on the assay's stored values, its raw counts or the values of an assay imported from normalized values; the functions in {doc}`regulons` turn them into regulons. `specificity` and `connection_specificity` give the regulon specificity scores of each group of cells and the connection specificity index of each pair of regulons from a stored score artifact, such as AUCell's, reading its scores a block of cells at a time, so their memory follows a block of scores and the groups and regulons rather than every cell's scores. They save nothing.
+`grn` infers transcription-factor to target importances with GRNBoost2 on the assay's stored values, its raw counts or the values of an assay imported from normalized values, on `nthreads` threads with the code of `cytearc.regulons.infer_grn`; the functions in {doc}`regulons` turn them into regulons. `specificity` and `connection_specificity` give the regulon specificity scores of each group of cells and the connection specificity index of each pair of regulons from a stored score artifact, such as AUCell's, reading its scores a block of cells at a time, so their memory follows a block of scores and the groups and regulons rather than every cell's scores. They save nothing.
 
 ```{eval-rst}
 .. autoclass:: cytearc.datastore.namespaces.RegulonsAccessor
@@ -736,13 +736,7 @@ applies only to the paired Wilcoxon test; for subjects nested within conditions,
 column as `sample_by`. Writing a result requires `zarr_mode='r+'` and is checked before any value
 is computed, while a matching saved result is still reused from a read-only store.
 
-{py:meth}`cytearc.datastore.namespaces.ScoresAccessor.waggr` and
-{py:meth}`cytearc.datastore.namespaces.ScoresAccessor.aucell` match network targets to active feature
-names without case sensitivity. A target that matches several active features, such as a gene
-symbol shared by two feature ids, is ambiguous. The default `ambiguous_targets="drop"` removes its
-edges before `tmin` pruning, logs a warning, and records the target in the artifact's
-`dropped_ambiguous_targets` attribute; `ambiguous_targets="error"` raises instead. Both producers
-require `zarr_mode='r+'` and an intact prepared dataset identity.
+{py:meth}`cytearc.datastore.namespaces.ScoresAccessor.waggr` and {py:meth}`cytearc.datastore.namespaces.ScoresAccessor.aucell` match a network's target to the active feature of the same name or, when there is none, to the one whose name differs only in case, so genes such as `dl` and `Dl` of Drosophila stay apart when both are active. A warning says how many targets match a feature only in another case, with examples. A target that matches several active features, such as a gene symbol shared by two feature ids, is ambiguous. The default `ambiguous_targets="drop"` removes its edges before `tmin` pruning, logs a warning, and records the target in the artifact's `dropped_ambiguous_targets` attribute; `ambiguous_targets="error"` raises instead. Both producers require `zarr_mode='r+'` and an intact prepared dataset identity.
 
 {py:meth}`cytearc.datastore.namespaces.TrajectoryAccessor.aggregation` aggregates and clusters
 features before it starts an artifact. It raises `ValueError`, and leaves no incomplete artifact,

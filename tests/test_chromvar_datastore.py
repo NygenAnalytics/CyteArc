@@ -114,6 +114,8 @@ def test_chromvar_artifact_matches_the_domain_kernel(store_path):
         genome=fasta,
         n_backgrounds=20,
         background_seed=3,
+        # A NumPy integer is taken as the integer it holds.
+        tmin=np.int64(5),
     )
     result = store.scores.load(ref)
 

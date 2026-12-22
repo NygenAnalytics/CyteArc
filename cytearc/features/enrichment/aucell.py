@@ -1,17 +1,21 @@
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
+import pandas as pd
 from numba import prange
 from numpy.typing import NDArray
 
+from ...utils.arguments import integer_argument
 from ...utils.arrays import read_only_copy
 from ...utils.count_values import is_real_count_dtype
-from ...utils.numba import njit
-from .net import PreparedNetwork
+from ...utils.numba import njit, numba_threads
+from .net import AmbiguousTargets, PreparedNetwork, prepare_network
 
 __all__ = [
     "GeneSetIndex",
     "build_gene_set_index",
+    "compute_aucell",
     "make_rank_permutation",
     "resolve_n_up",
     "score_aucell_block",
@@ -58,14 +62,12 @@ class GeneSetIndex:
 
 def resolve_n_up(n_features: int, n_up: int | None) -> int:
     """Resolve the number of top-ranked features used for AUCell."""
-    if isinstance(n_features, bool) or not isinstance(n_features, int):
-        raise TypeError("n_features must be an integer")
+    n_features = integer_argument(n_features, "n_features")
     if n_features < 2:
         raise ValueError("AUCell requires at least two ranking features")
     if n_up is None:
         return int(np.clip(np.ceil(0.05 * n_features), 2, n_features))
-    if isinstance(n_up, bool) or not isinstance(n_up, int):
-        raise TypeError("n_up must be an integer or None")
+    n_up = integer_argument(n_up, "n_up")
     if not 1 < n_up <= n_features:
         raise ValueError(
             f"n_up must be greater than 1 and at most {n_features}, got {n_up}"
@@ -75,14 +77,10 @@ def resolve_n_up(n_features: int, n_up: int | None) -> int:
 
 def make_rank_permutation(n_features: int, tie_seed: int) -> np.ndarray:
     """Create the one global feature permutation used to break rank ties."""
-    if isinstance(n_features, bool) or not isinstance(n_features, int):
-        raise TypeError("n_features must be an integer")
+    n_features = integer_argument(n_features, "n_features")
     if n_features < 2:
         raise ValueError("AUCell requires at least two ranking features")
-    if isinstance(tie_seed, bool) or not isinstance(tie_seed, int):
-        raise TypeError("tie_seed must be an integer")
-    if tie_seed < 0:
-        raise ValueError("tie_seed must be non-negative")
+    tie_seed = integer_argument(tie_seed, "tie_seed", minimum=0)
     permutation = np.random.default_rng(tie_seed).permutation(n_features)
     return read_only_copy(permutation, np.int64)
 
@@ -281,3 +279,103 @@ def score_aucell_block(
     if np.any(scores < -tolerance) or np.any(scores > 1.0 + tolerance):
         raise ValueError("AUCell produced scores outside the expected [0, 1] range")
     return np.clip(scores, 0.0, 1.0)
+
+
+def compute_aucell(
+    counts: np.ndarray | Iterable[np.ndarray],
+    *,
+    gene_names: Sequence[str],
+    net: pd.DataFrame,
+    tmin: int = 5,
+    n_up: int | None = None,
+    tie_seed: int = 0,
+    ambiguous_targets: AmbiguousTargets = "drop",
+    nthreads: int = 1,
+) -> pd.DataFrame:
+    """Score how highly each cell ranks the genes of each set, without a store.
+
+    The scores are those of ``ds.scores.aucell``, which computes them with the
+    same code. A cell's genes are ranked by decreasing count, and its score for
+    a set is the area under the curve that counts the set's genes along the
+    ranks up to ``n_up``, as a share of the largest possible area: 1 when the
+    set's genes rank first and 0 when none of them ranks above ``n_up``. A cell
+    without counts scores 0 for every set. Scaling a cell's counts changes no
+    score, so raw and depth-normalized counts give the same ones. The cells are scored
+    independently of each other, so a data set can be scored in parts.
+
+    Args:
+        counts: Array of cells by genes, or an iterable of such arrays, such as
+            a generator that reads a file in parts, of which one is held at a
+            time. Every gene takes part in the ranking, so pass all genes and
+            not only those of the sets.
+        gene_names: Name of each column of ``counts``.
+        net: Gene sets, one row for each gene of each set, with the set in
+            ``source`` and the gene in ``target``. A target matches the gene
+            of the same name or, when there is none, the one whose name
+            differs only in case, with a warning. A ``weight`` column is
+            ignored.
+        tmin: Sets with fewer matched genes than this are left out.
+        n_up: The rank from which on a gene adds nothing, so that a cell's
+            ``n_up - 1`` highest ranked genes count; 5% of the genes when None.
+        tie_seed: Seed of the order in which genes of equal count are ranked,
+            which is the same in every cell.
+        ambiguous_targets: What to do with a target that several genes match:
+            ``"drop"`` leaves it out with a warning, ``"error"`` raises.
+        nthreads: The most threads to score with. The scores do not depend on
+            it.
+
+    Returns:
+        The score of each cell for each set as float32, with a row for each
+        cell in the order of ``counts`` and a column for each set, in sorted
+        order.
+
+    Raises:
+        TypeError: If an argument has the wrong type, such as sparse counts.
+        ValueError: If no set has ``tmin`` matched genes, or another argument
+            cannot be scored, such as counts that are not finite.
+    """
+    from scipy.sparse import issparse
+
+    nthreads = integer_argument(nthreads, "nthreads", minimum=1)
+    names = np.asarray(gene_names)
+    if names.ndim != 1:
+        raise ValueError("gene_names must hold one name for each column of counts")
+    n_genes = len(names)
+    n_up = resolve_n_up(n_genes, n_up)
+    network = prepare_network(
+        net,
+        active_feature_names=names,
+        active_feature_index=np.arange(n_genes),
+        tmin=tmin,
+        weighted=False,
+        ambiguous_targets=ambiguous_targets,
+    )
+    permutation = make_rank_permutation(n_genes, tie_seed)
+    sets = build_gene_set_index(network, permutation)
+    scores = []
+    if issparse(counts):
+        raise TypeError(
+            f"counts must be dense, not a sparse {type(counts).__name__}: with "
+            "rows = counts.tocsr(), pass its cells in dense blocks, such as "
+            "(rows[start:start + 1000].toarray() for start in range(0, "
+            "rows.shape[0], 1000))"
+        )
+    for block in (counts,) if isinstance(counts, np.ndarray) else counts:
+        if not isinstance(block, np.ndarray):
+            raise TypeError(
+                "counts must be a NumPy array of cells by genes, or an iterable of "
+                f"them, not of a {type(block).__name__}"
+            )
+        if block.shape[1:] != (n_genes,):
+            raise ValueError(
+                f"counts must hold a column for each of the {n_genes} gene_names, "
+                f"but it holds an array of shape {block.shape}"
+            )
+        with numba_threads(nthreads):
+            block_scores = score_aucell_block(block, permutation, sets, n_up=n_up)
+        scores.append(block_scores.astype(np.float32))
+        # Let go of the block before the next one is read.
+        del block
+    if not sum(map(len, scores)):
+        raise ValueError("counts holds no cells")
+    return pd.DataFrame(np.concatenate(scores), columns=network.source_names)

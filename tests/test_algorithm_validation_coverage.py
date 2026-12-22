@@ -123,8 +123,8 @@ def _prepare(
                 pd.DataFrame({"source": ["Set"], "target": ["GeneA"]}),
                 tmin=True,
             ),
-            ValueError,
-            "integer greater",
+            TypeError,
+            "tmin must be an integer",
         ),
         (
             lambda: _prepare(

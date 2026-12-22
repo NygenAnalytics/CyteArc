@@ -15,6 +15,7 @@ from cytearc.regulons.programs import (
     set_overlaps,
 )
 from cytearc.regulons.specificity import (
+    activity_correlation,
     connection_specificity,
     regulon_modules,
     regulon_specificity,
@@ -426,6 +427,23 @@ def test_numpy_and_python_labels_that_print_alike_score_as_one_group():
         )
 
 
+@pytest.mark.parametrize("cell", [0, 499], ids=["first block", "last block"])
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_connection_specificity_refuses_activity_that_is_not_finite(value, cell):
+    rng = np.random.default_rng(0)
+    activity = pd.DataFrame(rng.random((500, 4)), columns=["A", "B", "C", "D"])
+    activity.loc[cell, "C"] = value
+
+    # A NaN once correlated the regulon 0 with every other.
+    with pytest.raises(ValueError, match="The activity of 'C' is NaN or infinite"):
+        connection_specificity(activity)
+    with pytest.raises(ValueError, match="The activity of 'C' is NaN or infinite"):
+        activity_correlation(
+            [activity.iloc[:250].to_numpy(), activity.iloc[250:].to_numpy()],
+            list(activity.columns),
+        )
+
+
 def test_connection_specificity_and_modules():
     rng = np.random.default_rng(3)
     base = rng.normal(size=(300, 2))
@@ -594,7 +612,7 @@ def test_the_specificity_sums_let_each_block_go_before_the_next_is_read():
     codes = np.arange(30) % 3
 
     specificity_scores(lambda: blocks(values), codes, 3, 5)
-    activity_correlation(blocks(values), 5)
+    activity_correlation(blocks(values), list("ABCDE"))
 
     assert still_held == []
 
@@ -613,7 +631,8 @@ def test_activity_correlation_merges_blocks_without_cancelling_large_sums(rows):
         reference = np.corrcoef(values.T)
 
     correlation = activity_correlation(
-        (values[start : start + rows] for start in range(0, len(values), rows)), 6
+        (values[start : start + rows] for start in range(0, len(values), rows)),
+        list("ABCDEF"),
     )
 
     np.testing.assert_allclose(
@@ -632,7 +651,7 @@ def test_activity_correlation_skips_blocks_without_cells():
     # it were merged after another block.
     blocks = [empty, values[:13], empty, values[13:], empty]
 
-    correlation = activity_correlation(iter(blocks), 4)
+    correlation = activity_correlation(iter(blocks), list("ABCD"))
 
     np.testing.assert_allclose(correlation, np.corrcoef(values.T), rtol=0, atol=1e-12)
 
@@ -718,4 +737,4 @@ def test_connection_specificity_checks_its_margin_and_shapes():
     with pytest.raises(ValueError, match="square"):
         connection_specificity_from_correlation(np.zeros((2, 3)), 0.05)
     with pytest.raises(ValueError, match="must hold 2 columns"):
-        activity_correlation([np.zeros((2, 3))], 2)
+        activity_correlation([np.zeros((2, 3))], ["A", "B"])

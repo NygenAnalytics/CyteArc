@@ -10,6 +10,7 @@ import cytearc
 import cytearc.datastore.summary as datastore_summary
 import cytearc.features as feature_algorithms
 import cytearc.mapping as mapping
+import cytearc.regulons as regulons
 import cytearc.trajectory as trajectory
 
 
@@ -43,6 +44,42 @@ _EXPECTED_TRAJECTORY_EXPORTS = (
     "validate_source_sink_labels",
     "validate_source_sink_vector",
     "validate_pseudotime_regressor",
+)
+
+_EXPECTED_REGULON_EXPORTS = (
+    "GeneProgramParameters",
+    "GrnParameters",
+    "GrnResult",
+    "IndexedFasta",
+    "ModuleParameters",
+    "Motif",
+    "PruningParameters",
+    "RankingDatabase",
+    "binding_cistromes",
+    "cistromes_from_motifs",
+    "compute_aucell",
+    "connection_specificity",
+    "gc_content",
+    "gene_programs",
+    "infer_grn",
+    "link_regions_to_genes",
+    "match_motifs",
+    "modules_from_adjacencies",
+    "motif_annotations",
+    "program_regulators",
+    "program_scores",
+    "prune_modules",
+    "rank_genes_by_motifs",
+    "read_gene_annotation",
+    "read_jaspar_motifs",
+    "read_meme_motifs",
+    "read_motif_annotations",
+    "read_peak_file",
+    "region_gene_links",
+    "regulon_modules",
+    "regulon_specificity",
+    "regulons_from_motifs",
+    "set_overlaps",
 )
 
 _EXPECTED_RESULT_FIELDS = {
@@ -272,6 +309,7 @@ def test_result_facades_and_constructor_fields_are_stable():
     assert cytearc.EnrichmentResult is feature_algorithms.EnrichmentResult
     assert cytearc.MappingResult is mapping.MappingResult
     assert tuple(trajectory.__all__) == _EXPECTED_TRAJECTORY_EXPORTS
+    assert tuple(regulons.__all__) == _EXPECTED_REGULON_EXPORTS
     for name in (
         "FateMappingResult",
         "PseudotimeAggregationResult",

@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING
 from .._facade import lazy_facade as _lazy_facade
 
 if TYPE_CHECKING:
+    from ..features.enrichment.aucell import compute_aucell as compute_aucell
     from ..features.genomic.annotation import (
         link_regions_to_genes as link_regions_to_genes,
         read_gene_annotation as read_gene_annotation,
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from .databases import (
         RankingDatabase as RankingDatabase,
         motif_annotations as motif_annotations,
+        rank_genes_by_motifs as rank_genes_by_motifs,
         read_motif_annotations as read_motif_annotations,
     )
     from .grn import GrnParameters as GrnParameters, infer_grn as infer_grn
@@ -63,6 +65,7 @@ __all__ = [
     "RankingDatabase",
     "binding_cistromes",
     "cistromes_from_motifs",
+    "compute_aucell",
     "connection_specificity",
     "gc_content",
     "gene_programs",
@@ -74,6 +77,7 @@ __all__ = [
     "program_regulators",
     "program_scores",
     "prune_modules",
+    "rank_genes_by_motifs",
     "read_gene_annotation",
     "read_jaspar_motifs",
     "read_meme_motifs",
@@ -99,6 +103,7 @@ __getattr__, __dir__ = _lazy_facade(
         "RankingDatabase": ".databases",
         "binding_cistromes": ".cistromes",
         "cistromes_from_motifs": ".cistromes",
+        "compute_aucell": "..features.enrichment.aucell",
         "connection_specificity": ".specificity",
         "gc_content": "..features.genomic.sequence",
         "gene_programs": ".programs",
@@ -110,6 +115,7 @@ __getattr__, __dir__ = _lazy_facade(
         "program_regulators": ".programs",
         "program_scores": ".programs",
         "prune_modules": ".pruning",
+        "rank_genes_by_motifs": ".databases",
         "read_gene_annotation": "..features.genomic.annotation",
         "read_jaspar_motifs": "..features.genomic.motifs",
         "read_meme_motifs": "..features.genomic.motifs",

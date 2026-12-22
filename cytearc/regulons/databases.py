@@ -4,22 +4,30 @@ import os
 import re
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
 
 from ..metadata.records import MISSING_TEXT, parse_numbers
+from ..utils.arguments import float_argument, integer_argument, quoted_examples
 from ..utils.delimited import require_columns, text_chunks, text_layout
+from ..utils.logging import logger
+from ..utils.numba import numba_threads
 
 if TYPE_CHECKING:
     from ..features.genomic.motifs import Motif
+    from ..features.genomic.sequence import IndexedFasta
 
 __all__ = [
     "RankingDatabase",
     "motif_annotations",
+    "rank_genes_by_motifs",
     "read_motif_annotations",
 ]
+
+# Motifs whose scores of every gene rank_genes_by_motifs holds at once.
+_MOTIFS_PER_BLOCK = 64
 
 #: Names that a cisTarget rankings database gives its column of motifs or tracks.
 INDEX_COLUMNS = ("motifs", "tracks")
@@ -148,6 +156,161 @@ class RankingDatabase:
         if np.any(ranks < 0) or np.any(ranks >= self.total + 1):
             raise ValueError(f"{self.path.name} holds ranks outside 0..{self.total}")
         return names.astype(str), ranks
+
+
+def rank_genes_by_motifs(
+    genome: "IndexedFasta",
+    genes: pd.DataFrame,
+    motifs: Sequence["Motif"],
+    path: str | os.PathLike[str],
+    *,
+    upstream: int = 500,
+    downstream: int = 100,
+    background: Literal["subject", "even"] | Sequence[float] | np.ndarray = "subject",
+    pseudocount: float = 0.8,
+    nthreads: int = 1,
+) -> RankingDatabase:
+    """Rank genes by how well each motif matches near their start, as a cisTarget database.
+
+    A gene's window holds the ``upstream`` bases before its start and the
+    ``downstream`` bases from its start on, on its strand and within its
+    chromosome. Its score for a motif is the motif's best log-odds score on
+    either strand of a stretch of the window as wide as the motif that holds
+    no N or other ambiguity code, and a gene without one scores lowest. The
+    log-odds are those of ``match_motifs``, against the ``background``. A gene
+    name that several genes share, such as a gene of the pseudoautosomal
+    regions of X and Y, takes its best score of all their windows.
+
+    Each motif ranks the gene names by decreasing score. Names whose scores
+    are equal to 9 decimals share their mean rank, rounded down to a whole
+    number, as those without a stretch to score do, so the ranks do not depend
+    on chance. The zero-based ranks go to a Feather file with a row for each
+    motif, named in a ``motifs`` column, and a column for each gene name, which
+    ``RankingDatabase`` reads and ``prune_modules`` takes. Writing it needs
+    polars, of the ``regulons`` extra. Genes on chromosomes that the genome
+    does not hold are left out, with a warning that names the chromosomes.
+
+    Args:
+        genome: Genome of the genes.
+        genes: Genes with ``chrom``, ``start``, ``end``, ``strand`` and
+            ``gene_name`` columns, such as ``read_gene_annotation`` returns.
+        motifs: Two motifs or more to rank by, such as ``read_jaspar_motifs``
+            returns.
+        path: Feather file to write.
+        upstream: Bases before a gene's start in its window.
+        downstream: Bases from a gene's start on in its window.
+        background: ``"subject"`` uses the pooled base frequencies of the
+            windows, ``"even"`` uses 0.25 each, or pass four frequencies.
+        pseudocount: Total pseudocount per motif position, split by the
+            background.
+        nthreads: Threads that score the windows. The ranks do not depend
+            on it.
+
+    Returns:
+        The written database.
+
+    Raises:
+        ImportError: If polars is not installed.
+        FileNotFoundError: If the folder of ``path`` does not exist.
+        ValueError: If an argument cannot be ranked by, such as genes on
+            none of the genome's chromosomes, or genes without a name or past
+            the end of their chromosome; the message names it.
+    """
+    from scipy.stats import rankdata
+
+    from ..features.genomic.annotation import (
+        shared_chromosomes,
+        transcription_start_sites,
+    )
+    from ..features.genomic.motifs import (
+        background_frequencies,
+        best_motif_scores,
+        log_odds_matrix,
+    )
+
+    polars = _polars()
+    folder = os.path.dirname(os.fspath(path))
+    if folder and not os.path.isdir(folder):
+        raise FileNotFoundError(
+            f"path is in the folder {folder!r}, which does not exist"
+        )
+    upstream = integer_argument(upstream, "upstream", minimum=0)
+    downstream = integer_argument(downstream, "downstream", minimum=0)
+    if upstream + downstream == 0:
+        raise ValueError("upstream and downstream leave a window of no bases")
+    pseudocount = float_argument(pseudocount, "pseudocount")
+    nthreads = integer_argument(nthreads, "nthreads", minimum=1)
+    motif_ids = [motif.motifId for motif in motifs]
+    # A database scores each motif against the others, so it ranks two or more.
+    if len(set(motif_ids)) < max(2, len(motif_ids)):
+        raise ValueError("motifs must hold at least two motifs, with unique IDs")
+    missing = {"chrom", "start", "end", "strand", "gene_name"} - set(genes.columns)
+    if missing:
+        raise ValueError(f"genes lacks columns {sorted(missing)}")
+    if genes.empty:
+        raise ValueError("genes holds no genes")
+    unnamed = genes[genes["gene_name"].isna()]
+    if len(unnamed):
+        raise ValueError(
+            f"genes holds {len(unnamed):,} genes without a gene_name, such as one "
+            f"on {unnamed['chrom'].iloc[0]} from base {unnamed['start'].iloc[0]:,}; "
+            "name them, for example by their gene_id, or leave them out"
+        )
+    chromosomes = genes["chrom"].astype(str)
+    shared_chromosomes(
+        chromosomes.to_numpy(), np.asarray(genome.names, dtype=object), "the genome"
+    )
+    held = chromosomes.isin(genome.names)
+    if not held.all():
+        logger.warning(
+            f"Leaving out {int((~held).sum())} genes on chromosomes that the genome "
+            f"does not hold: {quoted_examples(sorted(set(chromosomes[~held])))}"
+        )
+    kept = genes.loc[held.to_numpy()]
+    chroms = chromosomes[held].tolist()
+    lengths = np.array([genome.length(chrom) for chrom in chroms])
+    sites = transcription_start_sites(kept)
+    past = np.flatnonzero(sites >= lengths)
+    if len(past):
+        first = past[0]
+        raise ValueError(
+            f"Gene {kept['gene_name'].iloc[first]!r} starts at base "
+            f"{sites[first] + 1:,} of {chroms[first]}, which has "
+            f"{lengths[first]:,} bases in the genome; the annotation and the "
+            "genome are of different assemblies"
+        )
+    starts = np.where(
+        kept["strand"].to_numpy() == "+", sites - upstream, sites - downstream + 1
+    )
+    stops = np.minimum(starts + upstream + downstream, lengths)
+    sequences = [
+        genome.encode(chrom, start, stop)
+        for chrom, start, stop in zip(
+            chroms, np.maximum(starts, 0).tolist(), stops.tolist(), strict=True
+        )
+    ]
+    frequencies = background_frequencies(background, sequences)
+    matrices = [
+        log_odds_matrix(motif.counts, frequencies, pseudocount=pseudocount)
+        for motif in motifs
+    ]
+    codes, gene_names = pd.factorize(kept["gene_name"].astype(str))
+    ranks = np.empty((len(gene_names), len(motifs)), dtype=np.int32)
+    for first in range(0, len(motifs), _MOTIFS_PER_BLOCK):
+        with numba_threads(nthreads):
+            scores = best_motif_scores(
+                sequences, matrices[first : first + _MOTIFS_PER_BLOCK]
+            )
+        by_name = np.full((len(gene_names), scores.shape[1]), -np.inf)
+        np.maximum.at(by_name, codes, scores)
+        # Rounding makes equal the scores that the order of their sums parts.
+        ranks[:, first : first + _MOTIFS_PER_BLOCK] = (
+            rankdata(-np.round(by_name, 9), axis=0) - 1
+        )
+    genes_by_motifs = map(polars.Series, map(str, gene_names), ranks)
+    frame = polars.DataFrame([*genes_by_motifs, polars.Series("motifs", motif_ids)])
+    frame.write_ipc(path, compression="zstd")
+    return RankingDatabase(path)
 
 
 def _annotation_category(description: pd.Series) -> pd.Series:
