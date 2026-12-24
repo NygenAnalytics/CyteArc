@@ -40,9 +40,9 @@ from scipy.special import digamma
 from ..storage.refs import ArtifactRef
 from ..utils.arrays import sorted_unique
 from ..utils.numba import njit
-from .groups import checked_group_names
+from .groups import CloneGroups, checked_group_names, clone_groups
 from .groups import pair_counts
-from ..utils.arguments import quoted_value
+from ..utils.arguments import quoted_value, sequence_items
 
 __all__ = [
     "LARGEST_SIZE",
@@ -56,9 +56,13 @@ __all__ = [
     "chao1",
     "chao1_bias_corrected",
     "checked_curve_arguments",
+    "compute_diversity",
+    "compute_rarefaction",
     "coverage",
+    "curve_options",
     "default_sizes",
     "diversity_at",
+    "diversity_options",
     "diversity_tables",
     "estimated_hill",
     "hill_curve",
@@ -1362,8 +1366,10 @@ class ClonalDiversity:
             its label in each key column: the ``group_by`` columns, the kind
             of the ``groups`` artifact, then the columns that the clones keep
             apart, under their own names.
-        clones: The clone artifact, such as a ``clones`` artifact.
-        group_by: The cell metadata columns of the groups.
+        clones: The clone artifact, such as a ``clones`` artifact, or None
+            for clones given as labels.
+        group_by: The cell metadata columns of the groups, or the key
+            columns of the labels given.
         groups: The label artifact of the groups, or None.
         cell_selection: The cells kept, or None for every cell.
         size: The common size in cells.
@@ -1377,7 +1383,7 @@ class ClonalDiversity:
     indices: pd.DataFrame = field(repr=False)
     hill: pd.DataFrame = field(repr=False)
     group_keys: pd.DataFrame = field(repr=False)
-    clones: ArtifactRef
+    clones: ArtifactRef | None
     group_by: tuple[str, ...]
     groups: ArtifactRef | None
     cell_selection: ArtifactRef | None
@@ -1401,8 +1407,10 @@ class Rarefaction:
         group_keys: One row per group, indexed by its name, ``group``, with
             its label in each key column, as :class:`ClonalDiversity` holds
             them.
-        clones: The clone artifact, such as a ``clones`` artifact.
-        group_by: The cell metadata columns of the groups.
+        clones: The clone artifact, such as a ``clones`` artifact, or None
+            for clones given as labels.
+        group_by: The cell metadata columns of the groups, or the key
+            columns of the labels given.
         groups: The label artifact of the groups, or None.
         cell_selection: The cells kept, or None for every cell.
         orders: The orders of the curves.
@@ -1414,7 +1422,7 @@ class Rarefaction:
 
     curves: pd.DataFrame = field(repr=False)
     group_keys: pd.DataFrame = field(repr=False)
-    clones: ArtifactRef
+    clones: ArtifactRef | None
     group_by: tuple[str, ...]
     groups: ArtifactRef | None
     cell_selection: ArtifactRef | None
@@ -1622,3 +1630,208 @@ def rarefaction_curves(
     table["diversity"] = diversity
     table["coverage"] = covered
     return table
+
+
+def diversity_options(size: Any, coverage: Any) -> None:
+    """Check the common size and coverage of a diversity, None for the defaults.
+
+    Raises:
+        TypeError: If ``size`` is not an integer or ``coverage`` not a number.
+        ValueError: If ``size`` is not positive, or ``coverage`` is not
+            between 0 and 1.
+    """
+    if size is not None:
+        if isinstance(size, bool) or not isinstance(size, int | np.integer):
+            raise TypeError("size must be a positive integer or None")
+        if size < 1:
+            raise ValueError("size must be a positive integer or None")
+    if coverage is not None:
+        if isinstance(coverage, bool) or not isinstance(
+            coverage, int | float | np.integer | np.floating
+        ):
+            raise TypeError("coverage must be a number between 0 and 1, or None")
+        if not 0 < coverage < 1:
+            raise ValueError("coverage must be between 0 and 1, or None")
+
+
+def curve_options(orders: Any, sizes: Any) -> tuple[tuple[int, ...], list[Any] | None]:
+    """Check the orders and sizes of rarefaction curves.
+
+    Returns:
+        The orders, and the sizes asked for as a list, or None for each
+        group's default sizes.
+
+    Raises:
+        TypeError: If ``orders`` or ``sizes`` is not a sequence.
+        ValueError: If an order is not 0, 1 or 2 or repeats, or a size is not
+            a positive integer up to :data:`LARGEST_SIZE`.
+    """
+    listed_orders = sequence_items(orders)
+    if listed_orders is None:
+        raise TypeError("orders must be a sequence of 0, 1 and 2")
+    if (
+        not listed_orders
+        or any(
+            isinstance(order, bool) or order not in ORDERS for order in listed_orders
+        )
+        or len(set(listed_orders)) != len(listed_orders)
+    ):
+        raise ValueError("orders must hold distinct orders from 0, 1 and 2")
+    chosen = tuple(int(order) for order in listed_orders)
+    if sizes is None:
+        return chosen, None
+    listed_sizes = sequence_items(sizes)
+    if listed_sizes is None:
+        raise TypeError("sizes must be a sequence of positive integers")
+    if not listed_sizes or any(
+        isinstance(value, bool)
+        or not isinstance(value, int | np.integer)
+        or not 1 <= value <= LARGEST_SIZE
+        for value in listed_sizes
+    ):
+        raise ValueError(f"sizes must hold positive integers up to {LARGEST_SIZE}")
+    return chosen, listed_sizes
+
+
+def _clone_sizes(grouped: CloneGroups) -> GroupedCloneSizes:
+    """Each group's clone sizes, from each cell's clone and group.
+
+    Raises:
+        ValueError: If no cell has both a clone and a group.
+    """
+    counted = grouped.groups >= 0
+    pair_groups, _codes, pair_cells = pair_counts(
+        grouped.groups[counted], grouped.clones[counted]
+    )
+    sizes = GroupedCloneSizes.from_clones(pair_groups, pair_cells, len(grouped.keys))
+    if not sizes.n.any():
+        raise ValueError("No cell has both a clone and a group")
+    return sizes
+
+
+def compute_diversity(
+    clones: Any,
+    groups: Any = None,
+    *,
+    size: int | None = None,
+    coverage: float | None = None,
+) -> ClonalDiversity:
+    """Measure the diversity of the clones of groups of cells, without a store.
+
+    The diversity is that of ``ds.clones.diversity``, which measures it with
+    the same code: the indices of scRepertoire's ``clonalDiversity``,
+    immunarch's ``repDiversity`` and vegan's ``estimateR`` of each group's
+    clone sizes, and the Hill numbers of orders 0, 1 and 2, observed,
+    estimated, and rarefied or extrapolated to a common ``size`` and a common
+    sample ``coverage``, as iNEXT's ``estimateD`` does (Chao et al. 2014):
+    by default the smallest of the groups' doubled sizes and the lowest
+    coverage of the groups at their doubled sizes. Cells without a clone or
+    a group are left out. To measure clonotypes as ``ds.clones.diversity``
+    measures them, within each receptor type, pass the cells'
+    ``receptor_type`` as the last column of ``groups``.
+
+    Args:
+        clones: Each cell's clone label, indexed by cell ID, missing for a
+            cell without one, such as the ``clonotype`` column of
+            ``compute_clonotypes``.
+        groups: A Series of labels, named by its key column, or a DataFrame
+            of key columns, matched to the cells by their index; None for one
+            group of every cell with a clone.
+        size: The common size in cells, or None for the default.
+        coverage: The common coverage, between 0 and 1, or None for the
+            default.
+
+    Returns:
+        One row of indices per group and one row per group and order of Hill
+        numbers, and the groups' labels in ``group_keys``.
+
+    Raises:
+        TypeError: If an argument has the wrong type.
+        ValueError: If no cell has both a clone and a group, ``size`` is not
+            positive, ``coverage`` is not between 0 and 1, a column of the
+            groups is named twice, an index repeats a cell, or two groups get
+            one name.
+    """
+    diversity_options(size, coverage)
+    grouped = clone_groups(clones, groups)
+    table, hill, common, level = diversity_tables(
+        _clone_sizes(grouped), grouped.keys.index, size=size, coverage=coverage
+    )
+    return ClonalDiversity(
+        indices=table,
+        hill=hill,
+        group_keys=grouped.keys,
+        clones=None,
+        group_by=grouped.key_columns,
+        groups=None,
+        cell_selection=None,
+        size=common,
+        coverage=level,
+        diagnostics=grouped.diagnostics,
+    )
+
+
+def compute_rarefaction(
+    clones: Any,
+    groups: Any = None,
+    *,
+    orders: Sequence[int] = ORDERS,
+    sizes: Sequence[int] | None = None,
+    endpoint: int | None = None,
+    knots: int = 40,
+) -> Rarefaction:
+    """Rarefy and extrapolate the Hill numbers of groups of cells, without a store.
+
+    The curves are those of ``ds.clones.rarefaction``, which computes them
+    with the same code, as iNEXT's ``iNEXT`` does (Chao et al. 2014, 2023):
+    each group's Hill numbers at samples of more and fewer cells than it
+    holds, with the sample coverage of each size. Each group's default sizes
+    are ``knots`` sizes, half spread evenly from 1 to its size and half from
+    there to ``endpoint``, by default twice its size; ``sizes`` gives every
+    group the same sizes instead. The groups are those of
+    :func:`compute_diversity`.
+
+    Args:
+        clones: Each cell's clone label, indexed by cell ID, missing for a
+            cell without one.
+        groups: A Series of labels, named by its key column, or a DataFrame
+            of key columns, matched to the cells by their index; None for one
+            group of every cell with a clone.
+        orders: Orders of the Hill numbers, from 0, 1 and 2.
+        sizes: Sizes in cells for every group, or None for each group's
+            default sizes.
+        endpoint: The largest default size, or None for twice each group's
+            size.
+        knots: The number of default sizes.
+
+    Returns:
+        The curves, one row per group, order and size, and the groups'
+        labels in ``group_keys``.
+
+    Raises:
+        TypeError: If an argument has the wrong type.
+        ValueError: If an order, a size, ``endpoint`` or ``knots`` is
+            invalid, no cell has both a clone and a group, a column of the
+            groups is named twice, an index repeats a cell, or two groups get
+            one name.
+    """
+    chosen, listed_sizes = curve_options(orders, sizes)
+    endpoint, knots = checked_curve_arguments(endpoint, knots)
+    grouped = clone_groups(clones, groups)
+    return Rarefaction(
+        curves=rarefaction_curves(
+            _clone_sizes(grouped),
+            grouped.keys.index,
+            chosen,
+            sizes=listed_sizes,
+            endpoint=endpoint,
+            knots=knots,
+        ),
+        group_keys=grouped.keys,
+        clones=None,
+        group_by=grouped.key_columns,
+        groups=None,
+        cell_selection=None,
+        orders=chosen,
+        diagnostics=grouped.diagnostics,
+    )

@@ -546,7 +546,9 @@ def test_datastore_plot_namespace_defers_plotting_imports(fresh_import_errors):
 
 def test_algorithm_domains_do_not_import_orchestration_or_io():
     # storage.refs holds the artifact reference value type and reads no store,
-    # so results that a caller persists may name it. Imported-embedding
+    # so results that a caller persists may name it. storage.budget reads the
+    # default memory budget from the environment and the machine, and no
+    # store, so functions without a store refuse what a store refuses. Imported-embedding
     # persistence is the one honest embeddings-to-storage adapter. Trajectory
     # artifact contracts are the corresponding narrow persistence adapter for
     # validating domain payloads without moving their semantics into DataStore.
@@ -566,7 +568,7 @@ def test_algorithm_domains_do_not_import_orchestration_or_io():
         storage_edges = _upward_imports(
             package_name,
             {"storage"},
-            frozenset({"storage.refs"}),
+            frozenset({"storage.refs", "storage.budget"}),
         )
         assert {path for path, _target in storage_edges} == allowed_storage_importers
     assert {path for path, _target in _upward_imports("clustering", {"storage"})} == {
@@ -1107,6 +1109,7 @@ def test_reader_implementations_are_runtime_isolated():
         "mito_afm.py",
         "mtx.py",
         "phylogeny.py",
+        "receptors.py",
         "recorder_alleles.py",
         "seurat.py",
         "tapestri.py",
@@ -1119,6 +1122,9 @@ def test_reader_implementations_are_runtime_isolated():
     ) == {"_facade"}
 
     forbidden_roots = {"datastore", "merge", "plotting", "storage", "writers"}
+    # The default memory budget reads the environment and the machine, and no
+    # store, so a reader without a store refuses what a store refuses.
+    allowed_storage = {"storage.budget"}
     format_modules = {
         "readers.airr",
         "readers.cellranger",
@@ -1133,6 +1139,7 @@ def test_reader_implementations_are_runtime_isolated():
         "readers.mito_afm",
         "readers.mtx",
         "readers.phylogeny",
+        "readers.receptors",
         "readers.recorder_alleles",
         "readers.tapestri",
         "readers.vartrix",
@@ -1190,6 +1197,8 @@ def test_reader_implementations_are_runtime_isolated():
     reader_edges = {
         "readers.lineage_barcodes": {"readers.cellranger"},
         "readers.mtx": {"readers.cellranger"},
+        # Receptors are read from either format's contig files.
+        "readers.receptors": {"readers.airr", "readers.cellranger"},
         # TapestriReader is a CrReader, which CrToZarr writes.
         "readers.tapestri": {"readers.cellranger"},
         "readers.seurat": {
@@ -1218,6 +1227,7 @@ def test_reader_implementations_are_runtime_isolated():
             module_name
             for module_name in runtime_imports
             if module_name.split(".", 1)[0] in forbidden_roots
+            and module_name not in allowed_storage
         }
 
         current_module = f"readers.{path.stem}"
@@ -1470,7 +1480,6 @@ def test_datastore_operation_mixins_are_runtime_isolated():
         "datastore.mapping_datastore",
     }
     allowed_operation_helpers = {
-        "datastore._operations.cell_barcodes",
         "datastore._operations.cell_groups",
         "datastore._operations.cell_samples",
         "datastore._operations.clone_artifacts",

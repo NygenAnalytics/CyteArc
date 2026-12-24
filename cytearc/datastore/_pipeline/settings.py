@@ -43,7 +43,7 @@ from ...quality_control.doublets import doublet_settings
 from ...quality_control.hto import demultiplexing_settings
 from ...utils.arguments import bool_argument, integer_argument
 from ...utils.logging import logger
-from .._operations.cell_barcodes import barcode_pattern as checked_barcode_pattern
+from ...metadata.cell_barcodes import barcode_pattern as checked_barcode_pattern
 from .._operations.cell_calling import _CellCallingOperationsMixin
 from .._operations.clustering import _ClusteringOperationsMixin
 from .._operations.embeddings import _EmbeddingOperationsMixin

@@ -73,7 +73,7 @@ On the public 10x Genomics run "Human PBMC from a Healthy Donor, 10k cells (v2)"
 
 ## Read and plot receptors
 
-`load_receptors` returns an {class}`~cytearc.repertoire.ImmuneReceptors` record. Its `cells` table holds one row per cell: the three labels, `multichain`, `n_vj`, `n_vdj` and `n_contigs`, and the locus, gene calls, junction, junction amino-acid sequence, UMI count and read count of each slot side by side, such as `VDJ_1_junction_aa`, missing for an empty slot. Its `chains` table holds one row per contig: the cell's `ids`, the contig's `slot` (`""` for a contig in no slot), `chain` (whether it counts as a chain) and its fields. `fields=[...]` loads only those fields, into `chains` and into the slots of `cells`, which matters for files with full sequences and alignments; `fields=[]` loads each cell's labels and chain counts alone.
+`load_receptors` returns an {class}`~cytearc.repertoire.ImmuneReceptors` record. Its `cells` table holds one row per cell: the three labels, `multichain`, `n_vj`, `n_vdj` and `n_contigs`, and the locus, gene calls, junction, junction amino-acid sequence, UMI count and read count of each slot side by side, such as `VDJ_1_junction_aa`, missing for an empty slot. The labels are categoricals of their categories in display order, and each slot's text is a categorical whose categories are the field's values that some slot holds, in code point order, shared by the field's slots, so a code names one value in every slot; the table of 527,400 cells takes 105 MB this way, where text takes 914 MB. `groupby` orders the groups of a categorical as its categories are ordered, so the receptor types come in display order, TCR before BCR, and under pandas 2 it lists every category, even one that no cell holds, unless it is given `observed=True`, which pandas 3 makes the default. Its `chains` table holds one row per contig: the cell's `ids`, the contig's `slot` (`""` for a contig in no slot), `chain` (whether it counts as a chain) and its fields. `fields=[...]` loads only those fields, into `chains` and into the slots of `cells`, which matters for files with full sequences and alignments; `fields=[]` loads each cell's labels and chain counts alone.
 
 `ds.plots.receptor_qc` draws cells by receptor type, cells by chain pairing, and cells by their number of chains of each arm, the two arms side by side and three or more chains sharing the last bar, in three panels that stand in one column. Many `"orphan VDJ"` or `"orphan VJ"` cells point to chains lost in capture, and many `"multichain"` or `"ambiguous"` cells to doublets. `group_by` names cell metadata columns, one or several, such as the sample, and `groups` a cell-label artifact, such as a clustering, which may hold fewer cells than the receptors; the groups are the combinations of their labels, as the clone summaries group cells, and each draws one bar stacked by category, the first on top as the legend lists them, of the fraction of its cells unless `normalize=False`. Its tables are `receptor_type` and `chain_pairing`, one row per group and category, zeros included, with `group`, the category and `n_cells`, every cell in the group `"all cells"` without a grouping, so a group may take any name; and `chains_per_cell`, the cells of each number of chains of each arm.
 
@@ -198,6 +198,53 @@ Read the file without quoting, as the format writes it: pandas reads every value
 On one thread, the export of 200,000 simulated T cells, whose 372,948 contigs were imported from a Cell Ranger CSV, writes a 59 MB file in 0.9 s, or 1.9 s when it first compiles its kernels, and that of 100,000 simulated B cells, whose 199,975 contigs were imported from an AIRR file with full sequences and alignments, a 325 MB file in 2.0 to 2.3 s, about 0.6 s of which go to checking each byte of their 300 MB of sequences and alignments before the file is opened. Compression takes most of a `.gz` export's time where the text compresses poorly: the B cells' file takes 34 to 35 s at level 6.
 
 In the file's order, on a Mac with 8 cores and on 4 threads, the export of 100,000 simulated B cells, 250,117 contigs with sequences and alignments in a 286 MB file, took 1.5 s against 1.2 s in store order, through 291 MB of temporary files, and held 28 MiB more at its peak. That of 200,000 simulated T cells, 499,754 contigs from a Cell Ranger CSV in a 98 MB file, took 1.0 s against 0.8 s, through 108 MB, and held 36 MiB more.
+
+(receptors_without_a_store)=
+## Receptors without a store
+
+A package that keeps its own cells can read their receptors and define their clonotypes without a store: {py:func}`cytearc.readers.read_receptors` takes the contig files and the cells' IDs, and {py:func}`cytearc.repertoire.compute_clonotypes`, {py:func}`cytearc.repertoire.compute_gene_usage` and {py:func}`cytearc.repertoire.compute_spectratype` take the table of cells that it returns. `import_receptors` with `load_receptors`, `clonotypes`, `gene_usage` and `spectratype` run the same code, so each function gives what its method gives for the same files, cells and options. The clone summaries take each cell's clonotype label in the same way ({ref}`clone summaries of labels <clone_summaries_of_labels>`).
+
+```python
+from cytearc.readers import read_receptors
+from cytearc.repertoire import compute_clonotypes, compute_gene_usage
+
+receptors = read_receptors(["t_contigs.csv", "b_contigs.csv"], cell_ids)
+donors = cell_metadata["donor"]  # each cell's donor, indexed by cell ID
+clonotypes = compute_clonotypes(receptors, within=donors)
+usage = compute_gene_usage(
+    receptors, donors, count="clonotypes", clonotypes=clonotypes.cells["clonotype"]
+)
+```
+
+`read_receptors` reads the files of `import_receptors`, with the same formats, barcode options and ranking, and returns their {class}`~cytearc.repertoire.ImmuneReceptors` record: the table of cells, in the order of `cell_ids`, the table of contigs, the `diagnostics` that an import saves, and `sources`, each file's format, SHA-256 and barcode options, ordered by SHA-256, so equal sources mean that the same files were read alike, whatever their paths. A barcode that matches no cell ID gives a `DiagnosticWarning` whose `diagnostic` is `"unmatchedBarcodes"`, showing some of the barcodes beside a cell ID, so the two forms can be compared, and a file without a contig gives another. A file that joins a sample's TCR and BCR contigs repeats their IDs, `<barcode>_contig_1` and so on, and is refused with a `ValueError` that names the cause; pass the two files as they are. Only the fields that ranking the chains reads and those of `fields` are parsed, by default `SLOT_FIELDS`, and `fields=list(cytearc.repertoire.FIELDS)` reads every field.
+
+`read_receptors` and `compute_clonotypes` charge what the store's methods charge against the default memory budget, `CYTEARC_MEM_BUDGET` or 75% of the machine's memory, as a store opened without `mem_budget` does, so they refuse the runs that such a store refuses, such as a loose cluster rule whose pairs of near chains would not fit. A refusal is a `MemoryBudgetError` that names the step, the bytes it needs and the budget, and says to raise `CYTEARC_MEM_BUDGET` or, for clusters, to require the same V and J genes or lower `max_distance`. The other functions take tables that the caller holds already and count what grows with them.
+
+The table of cells holds categoricals, as `load_receptors` gives it. A package that stores the table can keep, for each text field, its codes in the four slots and its values, and rebuild each column with `pd.Categorical.from_codes(codes, categories=values)`. `compute_clonotypes` compares such columns by their codes, decoding only the junctions that a distance metric compares, and codes other text columns among their values first, so a table of text gives the same clonotypes. `within` and the groups of `compute_gene_usage` and `compute_spectratype` are labels: a Series named by its key column, such as the donor, or a DataFrame of key columns, matched to the cells by their index and numbered as a store's groups are, in the natural order of their labels. Every cell with a receptor needs a `within` label, and receptor types always keep clonotypes apart. `count="clonotypes"` takes each cell's clonotype, the `clonotype` column of the table of cells that `compute_clonotypes` returns.
+
+To write an AIRR file with each cell's clonotype, read every field, give each contig its cell's clonotype, and write the contigs with {py:func}`cytearc.writers.write_airr_rearrangements`, which gives a repeated `sequence_id` the suffix that `export_airr` gives it and warns:
+
+```python
+from cytearc.repertoire import FIELDS
+from cytearc.writers import write_airr_rearrangements
+
+receptors = read_receptors(paths, cell_ids, fields=list(FIELDS))
+contigs = receptors.chains.drop(columns=["slot", "chain"]).rename(columns={"ids": "cell_id"})
+contigs["clone_id"] = clonotypes.cells["clonotype"].reindex(contigs["cell_id"]).to_numpy()
+write_airr_rearrangements(contigs, "repertoire.tsv.gz")
+```
+
+On "Human PBMC from a Healthy Donor, 10k cells (v2)", with the TCR and BCR files read together, each function gives what its method gives, table for table: the receptors of the Cell Ranger and the AIRR files with every field, the slot fields, one field and none; the clonotypes of 53 sets of options, with and without `within`; and the gene usage and junction lengths of every gene field, level and count, alone and by sample. The contigs that `read_receptors` reads, written with each cell's clonotype, give the bytes of the file that `export_airr` writes with `cell_order="stored"`, 12,843 contigs with 172 IDs renamed.
+
+```{eval-rst}
+.. autofunction:: cytearc.readers.read_receptors
+
+.. autofunction:: cytearc.repertoire.compute_clonotypes
+
+.. autofunction:: cytearc.repertoire.compute_gene_usage
+
+.. autofunction:: cytearc.repertoire.compute_spectratype
+```
 
 ## Immune receptors
 

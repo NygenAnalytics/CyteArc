@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from cytearc.datastore._operations.cell_barcodes import (
+from cytearc.metadata.cell_barcodes import (
     BarcodeFile,
     CellBarcodeJoin,
     barcode_example,
@@ -1179,7 +1179,7 @@ def test_only_a_selection_of_some_cells_reserves_the_pass_over_the_stores_ids(
 ) -> None:
     import zarr
 
-    from cytearc.datastore._operations.cell_barcodes import store_pass_bytes
+    from cytearc.metadata.cell_barcodes import store_pass_bytes
 
     group = zarr.open_group(tmp_path / "ids.zarr", mode="w")
     stores = {}
@@ -1527,8 +1527,8 @@ def _join_ledger(budget: int | None, held: int = 0) -> MemoryLedger:
 
 
 def test_the_join_refuses_repeated_cell_ids_and_budgets_too_small() -> None:
-    with pytest.raises(ValueError, match="cells' IDs repeat"):
-        _join(np.asarray(["a", "a"]), _join_ledger(None))
+    with pytest.raises(ValueError, match="The cell ID 'b' repeats"):
+        _join(np.asarray(["a", "b", "c", "b"]), _join_ledger(None))
     # A budget that the caller's 300 bytes fill leaves no room for the IDs.
     with pytest.raises(
         MemoryError,

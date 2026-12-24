@@ -104,13 +104,13 @@ from ...utils.memory_budget import (
     python_text_bytes,
 )
 from ...utils.numba import numba_threads
-from .cell_barcodes import (
+from ...metadata.cell_barcodes import (
     BarcodeFile,
     CellBarcodeJoin,
     barcode_files,
     join_bytes,
 )
-from .cell_barcodes import barcode_pattern as checked_barcode_pattern
+from ...metadata.cell_barcodes import barcode_pattern as checked_barcode_pattern
 from .cell_samples import CellSamples, read_cell_samples, require_cell_column
 from .perturbation_store import (
     _count_stream,

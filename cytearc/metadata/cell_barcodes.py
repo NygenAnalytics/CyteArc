@@ -22,25 +22,24 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ...metadata.rows import row_read_bytes
-from ...storage.async_execution import zarr_decoding_threads
-from ...storage.diagnostics import EXAMPLES, DiagnosticRule
-from ...storage.geometry import (
+from .rows import row_read_bytes
+from ..storage.async_execution import zarr_decoding_threads
+from ..storage.diagnostics import EXAMPLES, DiagnosticRule
+from ..storage.geometry import (
     ArrayGeometry,
     TextExtent,
     array_geometry,
     text_extent,
 )
-from ...utils.arrays import union_sorted
-from ...utils.digest import file_sha256
-from ...utils.memory_budget import (
+from ..utils.arrays import union_sorted
+from ..utils.digest import file_sha256
+from ..utils.memory_budget import (
     MemoryLedger,
     hash_table_bytes,
     object_array_bytes,
     python_text_bytes,
 )
-from ...utils.arguments import quoted_value
-from .clone_steps import files_text
+from ..utils.arguments import quoted_value
 
 __all__ = [
     "LOOKUP_BYTES_PER_CELL",
@@ -52,6 +51,7 @@ __all__ = [
     "derived_id_bytes",
     "empty_files_rule",
     "file_names",
+    "files_text",
     "files_with_rows",
     "id_hashing_bytes",
     "join_bytes",
@@ -589,27 +589,36 @@ class CellBarcodeJoin:
         ledger: The memory ledger of the import.
         store_ids: The IDs of every cell of the store, as fixed-width or
             variable-width text, such as the store's stored array of them,
-            read in blocks.
+            read in blocks; or None for cell IDs given without a store, which
+            are every cell, so a barcode that matches none of them is
+            unmatched.
 
     Raises:
         MemoryBudgetError: If the lookup does not fit the ledger's budget.
         TypeError: If the IDs are neither text nor an object array, or the
             store's IDs are not text.
-        ValueError: If a cell ID repeats.
+        ValueError: If a cell ID repeats, which the error names.
     """
 
     def __init__(
-        self, cell_ids: np.ndarray, *, ledger: MemoryLedger, store_ids: Any
+        self, cell_ids: np.ndarray, *, ledger: MemoryLedger, store_ids: Any = None
     ) -> None:
         given = np.asarray(cell_ids)
         n_cells = len(given)
         self._ledger = ledger
-        if np.dtype(store_ids.dtype).kind not in "UT" or len(store_ids.shape) != 1:
+        if store_ids is not None and (
+            np.dtype(store_ids.dtype).kind not in "UT" or len(store_ids.shape) != 1
+        ):
             raise TypeError(
                 "The store's cell IDs must be one-dimensional text, not "
                 f"{store_ids.dtype}"
             )
         self._store_ids = store_ids
+        smaller = (
+            "pass fewer cell IDs"
+            if store_ids is None
+            else "pass a smaller cell_selection"
+        )
         if given.dtype.kind in "UT":
             # The lookup keeps each ID as the Python string it becomes, which
             # is measured from each ID's length; variable-width text, which
@@ -625,7 +634,7 @@ class CellBarcodeJoin:
                 "the selected cells' IDs as text",
                 object_array_bytes(n_cells)
                 + python_text_bytes(n_cells, characters, widest=widest),
-                remedy="pass a smaller cell_selection",
+                remedy=smaller,
             )
         elif given.dtype != object:
             raise TypeError(f"The selected cells' IDs must be text, not {given.dtype}")
@@ -633,22 +642,24 @@ class CellBarcodeJoin:
         ledger.hold(
             "the join's lookup of the selected cells' IDs",
             lookup_bytes(n_cells),
-            remedy="pass a smaller cell_selection",
+            remedy=smaller,
         )
         # An object index keeps the IDs as the Python strings counted above;
         # with pyarrow installed, pandas would otherwise copy them to Arrow.
         self._lookup = pd.Index(ids, dtype=object)
         if not self._lookup.is_unique:
+            repeated = self._lookup[self._lookup.duplicated()][0]
             raise ValueError(
-                "The selected cells' IDs repeat, so barcodes cannot name them"
+                f"The cell ID {quoted_value(str(repeated))} repeats, so a barcode "
+                "cannot name one cell by it; give each cell its own ID"
             )
-        # A selection of every cell of the store leaves none outside it.
-        # Otherwise what the pass over the store's IDs will hold is charged
+        # A selection of every cell of the store leaves none outside it, and
+        # neither do IDs given without a store. Otherwise what the pass over the store's IDs will hold is charged
         # now, so that what the import sizes from the ledger's room leaves
         # room for it, and the pass runs once a barcode needs it.
         self._store_hashes: np.ndarray | None = None
         self._reserved = 0
-        if n_cells == int(store_ids.shape[0]):
+        if store_ids is None or n_cells == int(store_ids.shape[0]):
             self._store_hashes = np.empty(0, dtype=np.uint64)
         else:
             self._reserved = ledger.hold(
@@ -884,23 +895,35 @@ class CellBarcodeJoin:
         }
 
 
-def unmatched_barcodes_message(diagnostics: Mapping[str, Any], files: str) -> str:
+def unmatched_barcodes_message(
+    diagnostics: Mapping[str, Any], files: str, cell_id: str | None = None
+) -> str:
     """Name the barcodes of the files that match no cell of the store.
 
     Args:
         diagnostics: The join's diagnostics, as an importer saved them.
         files: The files, such as ``"the clone file"``.
+        cell_id: For cell IDs given without a store, one of them, which the
+            message shows beside the barcodes so that the two can be
+            compared; None names the store's cells.
     """
-    return (
+    counted = (
         f"{int(diagnostics['unmatchedBarcodes'])} of "
-        f"{int(diagnostics['fileBarcodes'])} barcodes of {files} match no cell of "
-        "the store, for example "
-        + ", ".join(
-            quoted_value(str(value))
-            for value in diagnostics["unmatchedBarcodeExamples"]
+        f"{int(diagnostics['fileBarcodes'])} barcodes of {files}"
+    )
+    examples = ", ".join(
+        quoted_value(str(value)) for value in diagnostics["unmatchedBarcodeExamples"]
+    )
+    if cell_id is None:
+        return (
+            f"{counted} match no cell of the store, for example {examples}. Check "
+            "barcode_prefix, barcode_suffix and barcode_pattern against the "
+            "store's cell IDs."
         )
-        + ". Check barcode_prefix, barcode_suffix and barcode_pattern against the "
-        "store's cell IDs."
+    return (
+        f"{counted} match no cell ID, for example {examples}, and a cell ID is "
+        f"{quoted_value(cell_id)}. Check barcode_prefix, barcode_suffix and "
+        "barcode_pattern against the cell IDs."
     )
 
 
@@ -913,19 +936,30 @@ def selected_cells_named(diagnostics: Mapping[str, Any]) -> int:
     )
 
 
-def unmatched_barcode_rules(files: str) -> tuple[DiagnosticRule, ...]:
+def unmatched_barcode_rules(
+    files: str, cell_id: str | None = None
+) -> tuple[DiagnosticRule, ...]:
     """Return the join's warning: barcodes of the files that match no cell of the store.
 
     Barcodes of cells outside the selection give no warning. ``files`` names
-    the files, such as ``"the clone files"``.
+    the files, such as ``"the clone files"``, and ``cell_id`` is one of the
+    cell IDs given without a store, as :func:`unmatched_barcodes_message`
+    shows it.
     """
     return (
         DiagnosticRule(
             "unmatchedBarcodes",
             applies=lambda diagnostics: int(diagnostics["unmatchedBarcodes"]) > 0,
-            message=lambda diagnostics: unmatched_barcodes_message(diagnostics, files),
+            message=lambda diagnostics: unmatched_barcodes_message(
+                diagnostics, files, cell_id
+            ),
         ),
     )
+
+
+def files_text(noun: str, n_files: int) -> str:
+    """The words for the files of an import in its messages, such as "the clone files"."""
+    return f"the {noun} file" if n_files == 1 else f"the {noun} files"
 
 
 def file_names(files: Sequence[BarcodeFile]) -> str:

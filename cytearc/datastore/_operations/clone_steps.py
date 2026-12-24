@@ -4,7 +4,7 @@ Clone import, the clone summaries, lineage barcodes, recorder alleles,
 phylogenies and receptors read the same kinds of stored arrays and name their
 files and clones alike: integer codes read whole as int64, the IDs of a
 cell-aligned artifact's cells, the labels of clones ranked by size, the
-words for the files and the cells of an import, and whether a lineage
+words for the cells of an import, and whether a lineage
 barcode import's rows of selected cells hold no barcode. Operation modules
 may not import each other, so each step lives here once.
 """
@@ -31,7 +31,6 @@ __all__ = [
     "REPRESENTATIVES_WITHIN_TYPE",
     "artifact_cell_ids",
     "exported_cell_positions",
-    "files_text",
     "hold_ranked_clone_labels",
     "holds_no_barcode",
     "measured_within_types",
@@ -53,11 +52,6 @@ CODES_WITHIN_TYPE = "codes_within_type"
 #: representative cell of each clonotype within a receptor type, by its code,
 #: as ``within_receptor_type=True`` chooses it, which names it in figures.
 REPRESENTATIVES_WITHIN_TYPE = "representatives_within_type"
-
-
-def files_text(noun: str, n_files: int) -> str:
-    """The words for the files of an import in its messages, such as "the clone files"."""
-    return f"the {noun} file" if n_files == 1 else f"the {noun} files"
 
 
 def selected_cells_text(n_cells: int) -> tuple[str, str]:

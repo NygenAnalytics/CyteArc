@@ -29,7 +29,7 @@ from cytearc import (
     PipelineExecutionError,
     PipelineRun,
 )
-from cytearc.datastore._operations.cell_barcodes import barcode_files
+from cytearc.metadata.cell_barcodes import barcode_files
 from cytearc.datastore._pipeline import summaries
 from cytearc.datastore._pipeline.executor import RecipePlan
 from cytearc.datastore._pipeline.recipes.common import require_labeled_cells

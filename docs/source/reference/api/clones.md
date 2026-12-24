@@ -642,6 +642,32 @@ The first five count clones and grow with the cells of both groups, since larger
 
 The indices were validated on the clonotypes of the two 10x runs above. On the four pseudo samples of CD8+ donor 1, which share about 500 clonotypes per pair and whose expanded clones give a Morisita-Horn index of 0.994 to 0.997, and on PBMC 10k with clonotypes equal to scRepertoire's `CTstrict` and `CTaa`, every index equals immunarch 0.10.3's `repOverlap` and scRepertoire 2.8.0's `clonalOverlap` within 5e-14, for every pair. scRepertoire's help page gives abundance-weighted formulas for its `overlap`, `raw` and `cosine`, but its outputs follow the presence formulas above, which CyteArc reproduces. On the same million simulated cells in eight samples, `overlap` takes about 0.5 s and `track` 0.6 s. Split into 2,000 groups of samples by clusters, the cells take 1.9 s and 480 MiB for `overlap`, which compares 2 million pairs, and 1.1 s and 145 MiB for following the largest clone of each group, 546,000 rows.
 
+(clone_summaries_of_labels)=
+## Summaries of clones given as labels
+
+A package that keeps its own cells can summarize their clones without a store: {py:func}`cytearc.clones.compute_expansion`, {py:func}`cytearc.clones.compute_diversity`, {py:func}`cytearc.clones.compute_rarefaction` and {py:func}`cytearc.clones.compute_overlap` take each cell's clone label, a Series indexed by cell ID and missing for a cell without a clone, and its groups, a Series named by its key column or a DataFrame of key columns, matched to the cells by their index. They return the records of `load_expansion`, `diversity`, `rarefaction` and `overlap`, whose methods run the same code, so a function gives what its method gives for the same clones and groups. The clones and the groups are coded in the natural order of their labels, as a store's are, and a record's `group_by` names every key column given.
+
+```python
+from cytearc.clones import compute_diversity, compute_overlap
+
+clonotype = clonotypes.cells["clonotype"]  # from compute_clonotypes
+labels = pd.concat([samples, receptors.cells["receptor_type"]], axis=1)
+compute_diversity(clonotype, labels).hill
+compute_overlap(clonotype, labels, strata="receptor_type").pairs
+```
+
+A store's summaries of clonotypes keep receptor types apart, as the last key column, so pass the cells' `receptor_type` as the last column of the groups to measure clonotypes alike, and name it in `strata` to compare only groups of one receptor type. Figures draw a store's summaries and refuse a record computed without one.
+
+```{eval-rst}
+.. autofunction:: cytearc.clones.compute_expansion
+
+.. autofunction:: cytearc.clones.compute_diversity
+
+.. autofunction:: cytearc.clones.compute_rarefaction
+
+.. autofunction:: cytearc.clones.compute_overlap
+```
+
 ## Measure fate coupling
 
 Cell types whose cells often share a clone descend from common progenitors, so the clones that two groups share measure how closely their fates are coupled. How much two groups share also grows with their sizes and with how far their clones expanded, so a coupling is read against the coupling that the same cells give when clone and fate are independent. {meth}`ds.clones.coupling <cytearc.datastore.namespaces.ClonesAccessor.coupling>` measures every pair of groups, the combinations of the labels of `group_by` columns and of a `groups` label artifact among the cells of `cell_selection`, such as the cell types of one time point, and returns a {class}`~cytearc.clones.CloneCoupling` record. Cells without a clone or a label are left out, at least two groups must hold a cell with a clone, and nothing is saved.

@@ -104,8 +104,8 @@ CyteBase, the catalog of public datasets stored as cloud-hosted CyteArc DataStor
 - [Import and export](api/import_export.html): readers, writers, dataset merging, and storage controls
 - [Regulons](api/regulons.html): GRNBoost2 networks, cisTarget motif pruning, chromVAR motif activity, motif and CUT&RUN cistromes, region-to-gene links, and co-regulated gene programs
 - [Perturbation](api/perturbation.html): guide calls, perturbation labels, efficiency, E-distances, Mixscape, association tests, and perturbation profiles and clusters of pooled CRISPR screens, with their records
-- [Clones](api/clones.html): import clones, lineage barcodes, recorder alleles and cell phylogenies, call clones from barcodes, rare alleles or tree cuts, and measure clonal expansion, diversity, overlap, fate coupling and fate bias
-- [Repertoire](api/repertoire.html): import TCR and BCR contigs, rank each cell's chains, group cells into clonotypes or clonotype clusters, count gene usage and junction lengths, and export AIRR Rearrangement files
+- [Clones](api/clones.html): import clones, lineage barcodes, recorder alleles and cell phylogenies, call clones from barcodes, rare alleles or tree cuts, and measure clonal expansion, diversity, overlap, fate coupling and fate bias, also of clone labels given without a store
+- [Repertoire](api/repertoire.html): import TCR and BCR contigs, rank each cell's chains, group cells into clonotypes or clonotype clusters, count gene usage and junction lengths, and export AIRR Rearrangement files; `read_receptors` and the `compute_*` functions do the same for cells given by ID, without a store
 - [Variants](api/variants.html): import per-cell allele counts from mgatk and other tools, select informative mitochondrial variants, call clones from allele frequencies, and call genotypes at targeted sites
 - [Plotting](api/plotting.html): embeddings, expression, clusters, trajectories, and diagnostics
 - [Example datasets](api/datasets.html): list and download the public example datasets that the tutorials use

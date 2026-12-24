@@ -12,7 +12,7 @@ the same when they hold the fields that an import needs.
 """
 
 import os
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 
 import numpy as np
 import pandas as pd
@@ -80,6 +80,7 @@ def iter_airr_rearrangements(
     path: str | os.PathLike[str],
     *,
     chunk_rows: int = 50_000,
+    fields: Collection[str] | None = None,
 ) -> Iterator[tuple[np.ndarray, pd.DataFrame]]:
     """Parse an AIRR Rearrangement file in chunks of rows.
 
@@ -88,11 +89,14 @@ def iter_airr_rearrangements(
     outside ``FIELDS`` are not kept, blank lines hold no rearrangement, and a
     row of fewer or more fields than the header is refused. A file without
     ``locus`` has each contig's locus inferred from its gene calls
-    (:func:`cytearc.repertoire.chains.infer_loci`).
+    (:func:`cytearc.repertoire.chains.infer_loci`), which are read for it
+    whether ``fields`` names them or not.
 
     Args:
         path: The AIRR Rearrangement file.
         chunk_rows: The most rows to parse at once.
+        fields: The fields of ``FIELDS`` to parse beside ``cell_id``, or None
+            for every one that the file holds; the other columns are not read.
 
     Yields:
         The file line of each rearrangement of a chunk and the chunk's parsed
@@ -131,10 +135,14 @@ def iter_airr_rearrangements(
             + ", with locus inferred from v_call, d_call, j_call or c_call when "
             "the file has none"
         )
-    kept = ("cell_id", *FIELDS)
+    wanted = [name for name in FIELDS if fields is None or name in fields]
+    infer_locus = infer_locus and "locus" in wanted
+    # Inferring the locus reads the gene calls, which are let go unless asked.
+    calls = [name for name in _GENE_CALLS if infer_locus and name not in wanted]
+    kept = ("cell_id", *(name for name in FIELDS if name in wanted or name in calls))
     # The AIRR file format quotes no value, so a quote is part of its value,
     # also at the start of one.
-    yield from contig_chunks(
+    chunks = contig_chunks(
         path,
         what="an AIRR Rearrangement file",
         columns={name: name for name in kept},
@@ -142,3 +150,8 @@ def iter_airr_rearrangements(
         chunk_rows=chunk_rows,
         infer_locus=infer_locus,
     )
+    if not calls:
+        yield from chunks
+        return
+    for lines, chunk in chunks:
+        yield lines, chunk.drop(columns=calls, errors="ignore")

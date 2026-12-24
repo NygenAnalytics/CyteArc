@@ -23,6 +23,7 @@ from cytearc.storage.artifacts import artifact_group, inspect_artifact
 from cytearc.storage.cell_order import shuffled_order, write_shuffled_cell_order
 from cytearc.storage.refs import ArtifactRef
 from cytearc.utils.logging import collect_warnings
+from cytearc.readers import read_receptors
 from cytearc.writers import SparseToZarr, to_h5ad, write_airr_rearrangements
 from cytearc.writers.airr import (
     AIRR_REQUIRED_FIELDS,
@@ -255,6 +256,35 @@ def test_the_writer_puts_required_fields_first_and_renders_values(tmp_path) -> N
         write_airr_rearrangements(table.drop(columns="sequence_id"), path)
     with pytest.raises(ValueError, match="have no column"):
         write_airr_rearrangements(table, path, columns=["c_call"])
+
+
+def test_the_writer_names_repeated_ids_as_the_export_does(tmp_path) -> None:
+    # The edge files read without a store, written as the export writes them:
+    # X repeats three times and Z twice, and the TCR file already names X_2.
+    receptors = read_receptors(
+        _edge_files(tmp_path),
+        [f"cell{index}" for index in range(N_RECEPTOR_CELLS)],
+        fields=["sequence_id", *EDGE_FIELDS],
+    )
+    table = receptors.chains.drop(columns=["slot", "chain"]).rename(
+        columns={"ids": "cell_id"}
+    )
+    path = tmp_path / "plain.tsv"
+    with collect_warnings() as messages:
+        summary = write_airr_rearrangements(
+            table,
+            path,
+            columns=["cell_id", "c_call", "umi_count", "v_identity", "d_identity"]
+            + ["j_identity", "raw_clonotype_id"],
+        )
+    assert _text(path) == EXPECTED_EDGE
+    assert summary.diagnostics["renamedContigIds"] == 3
+    assert (
+        "3 contig IDs repeat; their later occurrences are written with a suffix "
+        "such as _2"
+    ) in messages
+    # The table keeps its own IDs.
+    assert table["sequence_id"].tolist().count("X") == 3
 
 
 def test_the_writer_reads_logical_text_and_whole_counts(tmp_path) -> None:
@@ -1940,8 +1970,11 @@ def test_tables_and_columns_are_checked_before_writing(tmp_path) -> None:
         write_airr_rearrangements(table, path, columns="umi_count")
     with pytest.raises(ValueError, match=r"name \['umi_count'\] more than once"):
         write_airr_rearrangements(table, path, columns=["umi_count", "umi_count"])
-    with pytest.raises(ValueError, match="sequence_id 'a' repeats"):
-        write_airr_rearrangements(pd.DataFrame({"sequence_id": ["a", "b", "a"]}), path)
+    # A repeated ID gets a suffix, but IDs missing in two rows are refused.
+    with pytest.raises(ValueError, match="sequence_id is missing in 2 rows"):
+        write_airr_rearrangements(
+            pd.DataFrame({"sequence_id": ["a", None, None]}), path
+        )
     # A table whose columns repeat a label, sequence_id too, is refused by name.
     for labels in (["sequence_id", "v_call", "v_call"], ["sequence_id", "sequence_id"]):
         repeated = pd.DataFrame([["a"] * len(labels)], columns=labels)

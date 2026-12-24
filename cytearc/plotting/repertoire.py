@@ -13,7 +13,7 @@ from ..storage.refs import ArtifactRef
 from ..utils.arguments import bool_argument, integer_argument, optional_bool_argument
 from ..utils.arrays import sort_categories
 from ._charts import capped_counts, draw_bars, draw_lines, draw_matrix
-from ._clone_names import clone_names
+from ._clone_names import WITHOUT_STORE, clone_names
 from ._contracts import CategoricalScale, ColorScale
 from ._data import store_method
 from ._figure import (
@@ -335,8 +335,14 @@ def _locus_panels(table: pd.DataFrame, what: str) -> list[str]:
     return [str(locus) for locus in sort_categories(pd.unique(table["locus"]))]
 
 
-def _counted(store: Any, source: ArtifactRef, count: str) -> str:
-    """What the counts count, as figures name them: cells, clonotypes or clusters."""
+def _counted(store: Any, source: ArtifactRef | None, count: str) -> str:
+    """What the counts count, as figures name them: cells, clonotypes or clusters.
+
+    Raises:
+        ValueError: If the counts were computed without a store.
+    """
+    if source is None:
+        raise ValueError(WITHOUT_STORE)
     if count != "clonotypes":
         return "cells"
     return clone_names(store, source).plural

@@ -64,6 +64,7 @@ __all__ = [
     "chain_arms",
     "index_chains",
     "infer_loci",
+    "rank_receptors",
     "receptor_quality",
 ]
 
@@ -459,3 +460,27 @@ def receptor_quality(index: ChainIndex, locus: EncodedText) -> ReceptorQuality:
         receptor_subtype=receptor_subtype,
         chain_pairing=chain_pairing,
     )
+
+
+def rank_receptors(
+    table: RecordTable, n_cells: int, *, productive_only: bool
+) -> tuple[ChainIndex, ReceptorQuality]:
+    """Rank the chains of encoded contigs and classify each cell's receptor.
+
+    Args:
+        table: The encoded contigs, ordered by cell.
+        n_cells: The number of cells.
+        productive_only: Count only productive contigs as chains.
+
+    Returns:
+        The slots and chain counts of each cell, as :func:`index_chains`
+        gives them, and its receptor type, subtype and chain pairing.
+    """
+    # Files without a contig row give no locus field and no contig.
+    locus = (
+        table.text["locus"]
+        if "locus" in table.text
+        else EncodedText.from_categories(np.empty(0, dtype=np.int32), [])
+    )
+    index = index_chains(table, n_cells, locus=locus, productive_only=productive_only)
+    return index, receptor_quality(index, locus)

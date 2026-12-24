@@ -498,6 +498,7 @@ The receptor import, the clonotypes, the gene usage and junction lengths, and th
 | Validation | Source | License or terms |
 | --- | --- | --- |
 | Receptor import, clonotypes, gene usage and junction lengths, AIRR export | "Human PBMC from a Healthy Donor, 10k cells (v2)", Single Cell Immune Profiling, the TCR and BCR contig annotations of Cell Ranger 5.0.0, and for the import also those of Cell Ranger 4.0.0, 10x Genomics, <https://www.10xgenomics.com/datasets> | CC BY 4.0 |
+| Receptors, clonotypes, gene usage, junction lengths and clone summaries without a store, against those of the store | The same run's filtered feature-barcode matrix, and the TCR and BCR contig annotations and AIRR Rearrangement files of Cell Ranger 5.0.0 | CC BY 4.0 |
 | Receptor import and clonotypes | "CD8+ T cells of Healthy Donor 1", Single Cell Immune Profiling, the contig annotations of Cell Ranger 3.0.2, 10x Genomics, <https://www.10xgenomics.com/datasets> | CC BY 4.0 |
 
 ## Data that validated allele clones

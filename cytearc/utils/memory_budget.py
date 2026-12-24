@@ -271,6 +271,9 @@ class MemoryLedger:
         codec_threads: The threads of Zarr's codec pool that the call's reads
             decode on: the store's ``nthreads``, whatever the machine, as
             ``storage.async_execution.zarr_decoding_threads`` gives them.
+        setting: The setting that refusals say to raise, as
+            :class:`MemoryBudgetError` names it: ``"mem_budget"``, or
+            ``"CYTEARC_MEM_BUDGET"`` for a call without a store.
         charged: The bytes held by charges not released.
     """
 
@@ -281,6 +284,7 @@ class MemoryLedger:
         *,
         remedy: str | None = None,
         codec_threads: int = 1,
+        setting: str = "mem_budget",
     ) -> None:
         if budget is not None and (
             isinstance(budget, bool) or not isinstance(budget, int) or budget < 0
@@ -300,6 +304,7 @@ class MemoryLedger:
         self.doing = doing
         self.remedy = remedy
         self.codec_threads = codec_threads
+        self.setting = setting
         self.charged = 0
 
     @property
@@ -323,6 +328,7 @@ class MemoryLedger:
                 needed,
                 self.budget,
                 remedy=self.remedy if remedy is None else remedy,
+                setting=self.setting,
             )
 
     def hold(self, item: str, nbytes: int, *, remedy: str | None = None) -> int:

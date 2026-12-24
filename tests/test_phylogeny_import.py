@@ -758,7 +758,7 @@ def test_a_zarr_store_is_identified_by_every_file_and_path(tmp_path) -> None:
     # What identifies a store, its files' paths and bytes, is utils.digest's
     # directory_sha256, which its tests pin; the tree import takes it for a
     # Zarr store and the SHA-256 of a file's bytes otherwise.
-    from cytearc.datastore._operations.cell_barcodes import barcode_files
+    from cytearc.metadata.cell_barcodes import barcode_files
     from cytearc.datastore._operations.phylogeny import _tree_path_sha256
     from cytearc.utils.digest import directory_sha256
 

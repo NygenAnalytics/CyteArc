@@ -1,6 +1,7 @@
 import math
 from collections.abc import Sequence
 from numbers import Real
+from typing import Any
 
 import numpy as np
 
@@ -323,3 +324,12 @@ def integer_argument(
     if maximum is not None and resolved > maximum:
         raise ValueError(f"{name} must be at most {maximum}")
     return resolved
+
+
+def sequence_items(values: Any) -> list[Any] | None:
+    """The items of a sequence or a one-dimensional array, or None for anything else."""
+    if isinstance(values, np.ndarray):
+        return values.tolist() if values.ndim == 1 else None
+    if isinstance(values, str | bytes) or not isinstance(values, Sequence):
+        return None
+    return list(values)

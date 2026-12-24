@@ -21,18 +21,32 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ..clones.groups import checked_group_names
+from ..clones.groups import (
+    checked_group_names,
+    clone_codes,
+    group_key_table,
+    label_groups,
+)
 from ..storage.refs import ArtifactRef
-from ..utils.arrays import sorted_unique, unique_rows
+from ..utils.arrays import code_ranks, sorted_unique, unique_rows
+from .chains import SLOTS
+from .clonotypes import SEQUENCES
+from .receptors import receptor_cells, slot_codes
 
 __all__ = [
+    "COUNTS",
     "GENE_FIELDS",
     "GENE_LEVELS",
     "GeneUsage",
     "Spectratype",
+    "compute_gene_usage",
+    "compute_spectratype",
     "count_chains",
+    "counted_genes",
+    "counted_slots",
     "gene_codes",
     "gene_names",
+    "shares_an_arm",
     "text_lengths",
 ]
 
@@ -40,8 +54,53 @@ __all__ = [
 GENE_FIELDS = ("v_call", "d_call", "j_call", "c_call")
 #: The levels at which gene calls are named.
 GENE_LEVELS = ("allele", "gene", "family")
+#: What usage counts: each cell's chains, or each clonotype once.
+COUNTS = ("cells", "clonotypes")
 # A V, D or J gene's family: its locus, segment and first number.
 _FAMILY = re.compile(r"^([A-Z]+[VDJ]\d+)")
+
+
+def counted_slots(slots: Any) -> tuple[str, ...]:
+    """Check the chain slots that a summary counts and return them as a tuple.
+
+    Raises:
+        TypeError: If ``slots`` is not a slot name or a sequence of them.
+        ValueError: If a slot is unknown or named twice.
+    """
+    if isinstance(slots, str):
+        slots = (slots,)
+    if not isinstance(slots, tuple | list) or not slots:
+        raise TypeError("slots must be a slot name or a sequence of slot names")
+    chosen = tuple(slots)
+    if any(slot not in SLOTS for slot in chosen) or len(set(chosen)) != len(chosen):
+        raise ValueError(f"slots must hold distinct slots from {', '.join(SLOTS)}")
+    return chosen
+
+
+def counted_genes(genes: Any) -> tuple[str, ...]:
+    """Check the gene fields that gene usage counts and return them as a tuple.
+
+    Raises:
+        TypeError: If ``genes`` is not a gene field or a sequence of them.
+        ValueError: If a field is not a gene field or is named twice.
+    """
+    fields = (genes,) if isinstance(genes, str) else genes
+    if not isinstance(fields, tuple | list) or not fields:
+        raise TypeError("genes must be a gene field or a sequence of gene fields")
+    fields = tuple(fields)
+    if any(name not in GENE_FIELDS for name in fields) or len(set(fields)) != len(
+        fields
+    ):
+        raise ValueError(
+            f"genes must hold distinct fields from {', '.join(GENE_FIELDS)}"
+        )
+    return fields
+
+
+def shares_an_arm(slots: tuple[str, ...]) -> bool:
+    """Whether two of the slots hold chains of one arm, which may share values."""
+    chosen = set(slots)
+    return {"VJ_1", "VJ_2"} <= chosen or {"VDJ_1", "VDJ_2"} <= chosen
 
 
 def gene_names(calls: Any, level: str) -> np.ndarray:
@@ -295,12 +354,14 @@ class GeneUsage:
         group_keys: One row per group, indexed by its name, ``group``, with
             its label in each key column, the ``group_by`` columns and the
             kind of the ``groups`` artifact, under their own names.
-        source: The ``immune_receptors`` or ``clonotypes`` artifact.
+        source: The ``immune_receptors`` or ``clonotypes`` artifact, or None
+            for receptors given as a table.
         genes: The gene fields, such as ``("v_call", "j_call")``.
         level: ``"allele"``, ``"gene"`` or ``"family"``.
         slots: The chain slots counted.
         count: ``"cells"`` or ``"clonotypes"``.
-        group_by: The cell metadata columns of the groups.
+        group_by: The cell metadata columns of the groups, or the key
+            columns of the labels given.
         groups: The label artifact of the groups, or None.
         cell_selection: The cells kept, or None for every cell.
         n_cells: The cells with a counted chain.
@@ -314,7 +375,7 @@ class GeneUsage:
 
     table: pd.DataFrame = field(repr=False)
     group_keys: pd.DataFrame = field(repr=False)
-    source: ArtifactRef
+    source: ArtifactRef | None
     genes: tuple[str, ...]
     level: str
     slots: tuple[str, ...]
@@ -343,11 +404,13 @@ class Spectratype:
         group_keys: One row per group, indexed by its name, ``group``, with
             its label in each key column, the ``group_by`` columns and the
             kind of the ``groups`` artifact, under their own names.
-        source: The ``immune_receptors`` or ``clonotypes`` artifact.
+        source: The ``immune_receptors`` or ``clonotypes`` artifact, or None
+            for receptors given as a table.
         sequence: ``"aa"`` for residues or ``"nt"`` for nucleotides.
         slots: The chain slots counted.
         count: ``"cells"`` or ``"clonotypes"``.
-        group_by: The cell metadata columns of the groups.
+        group_by: The cell metadata columns of the groups, or the key
+            columns of the labels given.
         groups: The label artifact of the groups, or None.
         cell_selection: The cells kept, or None for every cell.
         n_cells: The cells with a counted chain.
@@ -361,7 +424,7 @@ class Spectratype:
 
     table: pd.DataFrame = field(repr=False)
     group_keys: pd.DataFrame = field(repr=False)
-    source: ArtifactRef
+    source: ArtifactRef | None
     sequence: str
     slots: tuple[str, ...]
     count: str
@@ -370,3 +433,261 @@ class Spectratype:
     cell_selection: ArtifactRef | None
     n_cells: int
     diagnostics: dict[str, Any]
+
+
+def _field_codes(
+    cells: pd.DataFrame, name: str, slots: tuple[str, ...]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Each cell's code of a field in the chosen slots, and the field's values.
+
+    The VJ slots hold no ``d_call``, so their D calls are missing.
+    """
+    held = [slot for slot in slots if not (name == "d_call" and slot.startswith("VJ"))]
+    codes = np.full((len(cells), len(slots)), -1, dtype=np.int64)
+    if not held:
+        return codes, np.empty(0, dtype=object)
+    found, values = slot_codes(cells, name, held)
+    codes[:, [slots.index(slot) for slot in held]] = found
+    return codes, values
+
+
+def _counted_chains(
+    receptors: Any,
+    fields: tuple[str, ...],
+    *,
+    slots: Any,
+    count: Any,
+    groups: Any,
+    clonotypes: Any,
+) -> tuple[
+    pd.DataFrame, dict[str, Any], tuple[str, ...], dict[str, int], tuple[str, ...]
+]:
+    """Each counted chain of the chosen slots, with its group, cell and fields.
+
+    A slot holds a chain where it has a locus. With ``clonotypes``, only the
+    cells with a clonotype count, each clonotype once with
+    ``count="clonotypes"``.
+
+    Returns:
+        The groups' keys; for each chain, ``group``, ``cell``, ``locus`` and
+        each field as its code among the values that the chains hold with
+        those values, and ``clonotype`` with clonotypes; the slots; the
+        grouping's diagnostics, as the store's summaries count them; and the
+        groups' key columns.
+    """
+    chosen = counted_slots(slots)
+    if count not in COUNTS:
+        raise ValueError("count must be 'cells' or 'clonotypes'")
+    if count == "clonotypes" and clonotypes is None:
+        raise ValueError(
+            "count='clonotypes' needs each cell's clonotype, from compute_clonotypes"
+        )
+    cells = receptor_cells(receptors)
+    locus = _field_codes(cells, "locus", chosen)
+    present = locus[0] >= 0
+    rows = present.any(axis=1)
+    clonotype = None
+    if clonotypes is not None:
+        clonotype = clone_codes(clonotypes, cells.index, what="clonotypes")[0]
+        rows &= clonotype >= 0
+    grouped = label_groups(groups, cells.index, rows)
+    counted = (grouped.codes >= 0)[:, None] & present
+    cell_rows, positions = np.nonzero(counted)
+    units: dict[str, Any] = {"group": grouped.codes[cell_rows], "cell": cell_rows}
+    for name in ("locus", *fields):
+        codes, values = locus if name == "locus" else _field_codes(cells, name, chosen)
+        local, needed = code_ranks(codes[cell_rows, positions], len(values))
+        units[name] = (local, values[needed])
+    if clonotype is not None:
+        units["clonotype"] = clonotype[cell_rows]
+    diagnostics = {
+        "cellsWithoutClone": int(np.count_nonzero(~rows)),
+        "cellsWithoutGroup": grouped.n_without_group,
+        "groups": len(grouped.keys),
+    }
+    keys = group_key_table(grouped.key_columns, grouped.keys)
+    return keys, units, chosen, diagnostics, grouped.key_columns
+
+
+def compute_gene_usage(
+    receptors: Any,
+    groups: Any = None,
+    *,
+    genes: str | Sequence[str] = "v_call",
+    level: str = "gene",
+    slots: str | Sequence[str] = ("VJ_1", "VDJ_1"),
+    count: str = "cells",
+    clonotypes: Any = None,
+) -> GeneUsage:
+    """Count the genes of the chains of groups of cells, without a store.
+
+    The usage is that of ``ds.repertoire.gene_usage``, which counts it with
+    the same code: each cell counts by its chains in ``slots``, by default
+    its primary chain of each arm, within each chain's locus; ``genes``
+    names one gene field or several, such as ``("v_call", "j_call")`` for
+    the V-J pairs of each chain, and ``level`` names calls as called
+    (``"allele"``), as genes (``"gene"``) or as families (``"family"``).
+    With ``clonotypes``, only the cells with a clonotype count, and
+    ``count="clonotypes"`` counts each clonotype once per group and gene
+    instead of each cell.
+
+    Args:
+        receptors: An ``ImmuneReceptors`` record, or its table of cells, with
+            the ``locus`` and gene columns of the slots counted.
+        groups: A Series of labels, named by its key column, or a DataFrame
+            of key columns, matched to the cells by their index; None for one
+            group of every cell.
+        genes: One gene field or several, from ``v_call``, ``d_call``,
+            ``j_call`` and ``c_call``.
+        level: ``"allele"``, ``"gene"`` or ``"family"``.
+        slots: The chain slots to count.
+        count: ``"cells"`` or ``"clonotypes"``.
+        clonotypes: Each cell's clonotype, indexed by cell ID, such as the
+            ``clonotype`` column of ``compute_clonotypes``, or None.
+
+    Returns:
+        One row per group, locus and gene, or gene combination, and the
+        groups' labels in ``group_keys``.
+
+    Raises:
+        TypeError: If an argument has the wrong type, or a slot column holds
+            values other than text.
+        ValueError: If an option is unknown, the table lacks a counted
+            column, ``count="clonotypes"`` has no clonotypes, a column of the
+            groups is named twice, an index repeats a cell, or two groups get
+            one name.
+    """
+    fields = counted_genes(genes)
+    gene_names(np.asarray([], dtype=object), level)
+    keys, units, chosen, grouping, key_columns = _counted_chains(
+        receptors,
+        fields,
+        slots=slots,
+        count=count,
+        groups=groups,
+        clonotypes=clonotypes,
+    )
+    named = {}
+    for name in fields:
+        codes, calls = units.pop(name)
+        named[name] = gene_codes(codes, calls, level)
+    without_value = np.zeros(len(units["cell"]), dtype=bool)
+    for codes, _names in named.values():
+        without_value |= codes < 0
+    table, n_cells = count_chains(
+        keys.index,
+        units["group"],
+        units["cell"],
+        units.pop("locus"),
+        named,
+        count,
+        clonotypes=units.get("clonotype"),
+        once_per_cell=count == "cells" and shares_an_arm(chosen),
+    )
+    return GeneUsage(
+        table=table,
+        group_keys=keys,
+        source=None,
+        genes=fields,
+        level=level,
+        slots=chosen,
+        count=count,
+        group_by=key_columns,
+        groups=None,
+        cell_selection=None,
+        n_cells=n_cells,
+        diagnostics={
+            **grouping,
+            "chainsWithoutValue": int(np.count_nonzero(without_value)),
+        },
+    )
+
+
+def compute_spectratype(
+    receptors: Any,
+    groups: Any = None,
+    *,
+    sequence: str = "aa",
+    slots: str | Sequence[str] = ("VJ_1", "VDJ_1"),
+    count: str = "cells",
+    clonotypes: Any = None,
+) -> Spectratype:
+    """Count the junction lengths of the chains of groups of cells, without a store.
+
+    The spectratype is that of ``ds.repertoire.spectratype``, which counts it
+    with the same code: the distribution of the junction lengths of each
+    group's chains, in residues (``sequence="aa"``) or nucleotides
+    (``"nt"``), as scirpy's ``spectratype`` counts them. Cells, slots, counts
+    and groups are those of :func:`compute_gene_usage`.
+
+    Args:
+        receptors: An ``ImmuneReceptors`` record, or its table of cells, with
+            the ``locus`` and junction columns of the slots counted.
+        groups: A Series of labels, named by its key column, or a DataFrame
+            of key columns, matched to the cells by their index; None for one
+            group of every cell.
+        sequence: ``"aa"`` or ``"nt"``.
+        slots: The chain slots to count.
+        count: ``"cells"`` or ``"clonotypes"``.
+        clonotypes: Each cell's clonotype, indexed by cell ID, such as the
+            ``clonotype`` column of ``compute_clonotypes``, or None.
+
+    Returns:
+        One row per group, locus and length, and the groups' labels in
+        ``group_keys``.
+
+    Raises:
+        TypeError: If an argument has the wrong type, or a slot column holds
+            values other than text.
+        ValueError: If an option is unknown, the table lacks a counted
+            column, ``count="clonotypes"`` has no clonotypes, a column of the
+            groups is named twice, an index repeats a cell, or two groups get
+            one name.
+    """
+    if sequence not in SEQUENCES:
+        raise ValueError(f"sequence must be one of {', '.join(SEQUENCES)}")
+    field_name = "junction_aa" if sequence == "aa" else "junction"
+    keys, units, chosen, grouping, key_columns = _counted_chains(
+        receptors,
+        (field_name,),
+        slots=slots,
+        count=count,
+        groups=groups,
+        clonotypes=clonotypes,
+    )
+    local, values = units.pop(field_name)
+    lengths = np.asarray([len(value) for value in values.tolist()], dtype=np.int64)
+    measured = np.where(local >= 0, lengths[np.maximum(local, 0)], -1)
+    table, n_cells = count_chains(
+        keys.index,
+        units["group"],
+        units["cell"],
+        units.pop("locus"),
+        {
+            "length": (
+                measured,
+                np.arange(int(lengths.max(initial=-1)) + 1, dtype=np.int64),
+            )
+        },
+        count,
+        clonotypes=units.get("clonotype"),
+        by_count=False,
+        once_per_cell=count == "cells" and shares_an_arm(chosen),
+    )
+    table["length"] = table["length"].astype(np.int64)
+    return Spectratype(
+        table=table,
+        group_keys=keys,
+        source=None,
+        sequence=sequence,
+        slots=chosen,
+        count=count,
+        group_by=key_columns,
+        groups=None,
+        cell_selection=None,
+        n_cells=n_cells,
+        diagnostics={
+            **grouping,
+            "chainsWithoutValue": int(np.count_nonzero(measured < 0)),
+        },
+    )

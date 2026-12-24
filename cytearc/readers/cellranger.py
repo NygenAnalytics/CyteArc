@@ -1,7 +1,7 @@
 import os
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Collection, Generator, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1380,6 +1380,7 @@ def iter_vdj_contigs(
     path: str | os.PathLike[str],
     *,
     chunk_rows: int = 50_000,
+    fields: Collection[str] | None = None,
 ) -> Iterator[tuple[np.ndarray, pd.DataFrame]]:
     """Parse Cell Ranger's contig annotations in chunks of rows.
 
@@ -1403,6 +1404,8 @@ def iter_vdj_contigs(
         path: ``filtered_contig_annotations.csv`` or
             ``all_contig_annotations.csv``.
         chunk_rows: The most rows to parse at once.
+        fields: The AIRR fields to parse beside ``cell_id``, or None for
+            every field that the file holds; the other columns are not read.
 
     Yields:
         The file line of each contig of a chunk and the chunk's parsed fields:
@@ -1431,7 +1434,11 @@ def iter_vdj_contigs(
     yield from contig_chunks(
         path,
         what="a contig annotation file",
-        columns=_VDJ_COLUMNS,
+        columns={
+            column: name
+            for column, name in _VDJ_COLUMNS.items()
+            if fields is None or name == "cell_id" or name in fields
+        },
         quoted=True,
         chunk_rows=chunk_rows,
         infer_locus=False,

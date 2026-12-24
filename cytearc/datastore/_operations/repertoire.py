@@ -23,7 +23,6 @@ from ...metadata.records import (
     RAGGED,
     TEXT,
     EncodedText,
-    RecordTable,
     decode_ragged,
     pack_text,
     take_text,
@@ -49,39 +48,40 @@ from ...repertoire.chains import (
     RECEPTOR_SUBTYPES,
     RECEPTOR_TYPES,
     SLOTS,
-    index_chains,
-    receptor_quality,
+    rank_receptors,
 )
 from ...repertoire.clonotypes import (
+    CLONOTYPE_BYTES_PER_CELL,
     CLUSTER_SEARCH_BYTES,
-    DUAL_IR,
-    METRICS,
-    RECEPTOR_ARMS,
     REPRESENTATIVE_FIELDS,
     SEQUENCES,
     ClonotypeAssignment,
     Clonotypes,
-    assign_clonotype_clusters,
-    assign_clonotypes,
     clonotype_frames,
     clonotype_labels,
     clonotype_nouns,
+    clonotype_options,
+    define_clonotypes,
     representative_cells,
 )
-from ...repertoire.contigs import FIELDS, contig_encoder
+from ...repertoire.contigs import FIELDS
 from ...repertoire.receptors import (
     SLOT_FIELDS,
     ImmuneReceptors,
     contig_frame,
     receptor_cell_frame,
+    receptor_table_bytes,
 )
 from ...repertoire.usage import (
-    GENE_FIELDS,
+    COUNTS,
     GeneUsage,
     Spectratype,
     count_chains,
+    counted_genes,
+    counted_slots,
     gene_codes,
     gene_names,
+    shares_an_arm,
     text_lengths,
 )
 from ...storage.artifacts import (
@@ -97,7 +97,8 @@ from ...storage.diagnostics import ExportSummary, export_summary, warn_diagnosti
 from ...storage.geometry import ROW_INDEX_BYTES, array_geometry
 from ...storage.types import as_zarr_array, read_array
 from ...storage.validation_scope import validation_scoped
-from ...utils.arguments import bool_argument, integer_argument, quoted_value
+from ...utils.arguments import bool_argument, quoted_value
+from ...utils.arrays import code_ranks
 from ...utils.logging import logger
 from ...utils.memory_budget import (
     MemoryLedger,
@@ -106,11 +107,9 @@ from ...utils.memory_budget import (
     python_text_bytes,
     sort_bytes,
 )
-from .cell_barcodes import (
-    BarcodeFile,
+from ...metadata.cell_barcodes import (
     CellBarcodeJoin,
-    barcode_files,
-    empty_files_rule,
+    files_text,
     unmatched_barcode_rules,
 )
 from .cell_groups import cell_groups, group_columns, grouping_artifact, within_groups
@@ -120,7 +119,6 @@ from .clone_steps import (
     REPRESENTATIVES_WITHIN_TYPE,
     artifact_cell_ids,
     exported_cell_positions,
-    files_text,
     measured_within_types,
     plan_artifact_cells,
 )
@@ -128,6 +126,7 @@ from .record_tables import (
     record_arrays,
     record_chunk_lengths,
     stored_column,
+    stored_records,
 )
 
 if TYPE_CHECKING:
@@ -136,48 +135,11 @@ if TYPE_CHECKING:
 else:
     _RepertoireOperationsBase = object
 
-# The per-cell arrays of an immune_receptors artifact, besides chain_slots.
-_CELL_ARRAYS = (
-    "values",
-    "receptor_subtype",
-    "chain_pairing",
-    "multichain",
-    "n_vj",
-    "n_vdj",
-    "n_contigs",
-)
 # The attributes that an import saves and that reusing it requires: the
 # stored fields.
 _IMPORT_ATTRIBUTES = ("fields",)
-# At its peak, while it orders the contigs, ranks the chains and writes the
-# artifact, an import holds up to three times the bytes of its encoded
-# contigs beside what it holds for each selected cell.
-_PEAK_PER_ENCODED_BYTE = 3
-# Parsing a chunk of a contig file holds its raw text, its split fields and
-# the parsed table, about 64 bytes for each field of a row. Chunks hold
-# 1,000 to 50,000 rows.
-_PARSE_BYTES_PER_FIELD = 64
-_LEAST_PARSED_ROWS = 1_000
-_MOST_PARSED_ROWS = 50_000
-# Bytes that an import holds for each selected cell beside the join's lookup
-# of cell IDs and their text, which the join counts, the read of the IDs,
-# which text_read_bytes counts, and what writing the cells' arrays holds,
-# which _receptor_write_bytes counts: the selection, and each cell's chain
-# slots, counts and labels, about 70 bytes as their arrays add up.
-_IMPORT_BYTES_PER_CELL = 100
-# Bytes that a decoded contig field takes in a table, per contig, besides the
-# text of ragged fields.
-_TABLE_BYTES_PER_FIELD = 64
-# Bytes per cell of the table of cells without its slot fields: the cell IDs,
-# the labels and chain counts as read and as table columns, and the slots.
-_CELL_TABLE_BYTES_PER_CELL = 700
 # The prefix of the stored contig arrays, such as contig_cells.
 _CONTIGS = "contig"
-# Defining clonotypes holds the chains of every slot, their distinct
-# configurations and keys, and the labels. Cells with more chains give more
-# keys, so the definition reserves 1,000 bytes per cell, beside the stored
-# code and its int64 copy of each contig's compared field.
-_CLONOTYPE_BYTES_PER_CELL = 1_000
 # Loading clonotypes holds, beside the cells' IDs as text, up to 300 bytes per
 # cell: each cell's codes and sizes as read and in the table, and the
 # receptors' slots and types that the representatives are taken from.
@@ -240,149 +202,6 @@ _RANK_BYTES_PER_VALUE = 17
 # count of its continuation bytes, as int32, for each byte of the chunk read.
 _LENGTH_BYTES_PER_VALUE = 48
 _CONTINUED_BYTES_PER_BYTE = 5
-
-
-@dataclass(frozen=True, slots=True)
-class _ContigSource:
-    """One contig file of an import, its format and the columns of its header."""
-
-    file: BarcodeFile
-    format: str
-    n_columns: int
-
-    def record(self) -> dict[str, Any]:
-        """Return the file's identity: its format, bytes and barcode options."""
-        return {"format": self.format, **self.file.record()}
-
-
-def _contig_sources(
-    paths: Any,
-    *,
-    barcode_prefix: Any,
-    barcode_suffix: Any,
-    barcode_pattern: Any,
-    format: Any,
-) -> tuple[_ContigSource, ...]:
-    """Check the files of an import and their options, in canonical order.
-
-    Each file's format is ``format``, or is read from its header when
-    ``format`` is None.
-    """
-    from ...readers.airr import AIRR_FORMAT, airr_columns, contig_file_format
-    from ...readers.cellranger import CELLRANGER_VDJ_FORMAT, vdj_contig_columns
-
-    formats = (CELLRANGER_VDJ_FORMAT, AIRR_FORMAT)
-    if format is not None and not isinstance(format, str):
-        raise TypeError("format must be a format name or None")
-    if format is not None and format not in formats:
-        raise ValueError(
-            "format must be "
-            + " or ".join(quoted_value(name) for name in formats)
-            + f", or None to read each file's format from its header, not {quoted_value(format)}"
-        )
-    files = barcode_files(
-        paths,
-        barcode_prefix=barcode_prefix,
-        barcode_suffix=barcode_suffix,
-        barcode_pattern=barcode_pattern,
-        what="contig file",
-    )
-    sources = []
-    for file in files:
-        file_format = format or contig_file_format(file.path)
-        header = (
-            vdj_contig_columns(file.path)
-            if file_format == CELLRANGER_VDJ_FORMAT
-            else airr_columns(file.path)
-        )
-        sources.append(
-            _ContigSource(file=file, format=file_format, n_columns=len(header))
-        )
-    return tuple(sources)
-
-
-def _iter_source(
-    source: _ContigSource, chunk_rows: int
-) -> Iterator[tuple[np.ndarray, pd.DataFrame]]:
-    from ...readers.cellranger import CELLRANGER_VDJ_FORMAT, iter_vdj_contigs
-
-    if source.format == CELLRANGER_VDJ_FORMAT:
-        return iter_vdj_contigs(source.file.path, chunk_rows=chunk_rows)
-    from ...readers.airr import iter_airr_rearrangements
-
-    return iter_airr_rearrangements(source.file.path, chunk_rows=chunk_rows)
-
-
-def _encode_contigs(
-    sources: Sequence[_ContigSource], join: CellBarcodeJoin, ledger: MemoryLedger
-) -> RecordTable:
-    """Read the contig files and encode the contigs of the selected cells.
-
-    Each contig joins the selected cell that its barcode names, through
-    ``join``, which counts the contigs and barcodes of the files and those
-    that match no selected cell. Each file is parsed in chunks of as many
-    rows as half the ledger's room holds, from 1,000 to 50,000, so that the
-    encoded contigs keep the other half; a chunk's parse is charged beside
-    the contigs encoded so far before the file is read and held until it is
-    read, since the reader keeps each chunk's text until it parses the next,
-    and after each chunk, the peak that the encoded contigs reach while the
-    import orders them, ranks the chains and writes the artifact.
-
-    Raises:
-        MemoryBudgetError: If a chunk's parse or the import's peak would pass
-            the ledger's budget.
-        ValueError: If a contig of a selected cell has no ID, or an ID repeats
-            among the contigs of selected cells within one file.
-    """
-    encoder = contig_encoder(ledger)
-    for position, source in enumerate(sources):
-        per_row = _PARSE_BYTES_PER_FIELD * source.n_columns
-        # The encoder holds the contigs encoded so far, which the room leaves
-        # out; a chunk takes half of what the room and they leave together.
-        # The store's budget always gives the ledger room.
-        room = ledger.room
-        assert room is not None
-        fitting = (room - encoder.nbytes) // 2 // per_row
-        chunk_rows = min(_MOST_PARSED_ROWS, max(_LEAST_PARSED_ROWS, fitting))
-        chunks = _iter_source(source, chunk_rows)
-        # The reader keeps a chunk's text until it parses the next, so a
-        # chunk's parse stays charged until the file is read.
-        parsing = chunk_rows * per_row
-        ledger.hold(f"a chunk of {chunk_rows} contig rows as parsed", parsing)
-        while True:
-            parsed = next(chunks, None)
-            if parsed is None:
-                break
-            chunk = parsed[1]
-            rows = join.cells(source.file, chunk["cell_id"].to_numpy(dtype=object))
-            matched = rows >= 0
-            encoder.add(
-                chunk.loc[matched].drop(columns="cell_id"), rows[matched], position
-            )
-            del chunk, parsed, rows, matched
-            # Beside the contigs encoded, which the encoder holds; the parse is
-            # let go before the import's peak, so only what the copies of the
-            # contigs take beyond it counts beside what is held now.
-            ledger.peak(
-                f"the {encoder.n_records} contigs of the selected cells at the "
-                "import's peak",
-                max(0, (_PEAK_PER_ENCODED_BYTE - 1) * encoder.nbytes - parsing),
-            )
-        ledger.release(parsing)
-    if encoder.missing_ids:
-        raise ValueError(
-            f"{encoder.missing_ids} contigs of the selected cells have no "
-            "sequence_id (contig_id in Cell Ranger's files)"
-        )
-    repeated = encoder.repeated_ids()
-    if repeated:
-        position, name = repeated[0]
-        raise ValueError(
-            f"Contig ID {quoted_value(name)} repeats in "
-            f"{quoted_value(os.fspath(sources[position].file.path))}; each contig of a file "
-            "needs its own ID"
-        )
-    return encoder.finish()
 
 
 def _receptor_write_bytes(n_cells: int) -> int:
@@ -642,33 +461,6 @@ def _byte_ranges(array: Any, starts: np.ndarray, ends: np.ndarray) -> np.ndarray
     return joined
 
 
-def _shares_an_arm(slots: tuple[str, ...]) -> bool:
-    """Whether two of the slots hold chains of one arm, which may share values."""
-    chosen = set(slots)
-    return {"VJ_1", "VJ_2"} <= chosen or {"VDJ_1", "VDJ_2"} <= chosen
-
-
-def _value_ranks(codes: np.ndarray, n_values: int) -> tuple[np.ndarray, np.ndarray]:
-    """The distinct stored values that some codes name, and each code's rank.
-
-    Args:
-        codes: Codes of a contig text field, -1 for none.
-        n_values: The values that the field stores.
-
-    Returns:
-        Each code's position among the distinct codes, -1 for none, and the
-        distinct codes in ascending order.
-    """
-    known = codes >= 0
-    present = np.zeros(n_values, dtype=bool)
-    present[codes[known]] = True
-    needed = np.flatnonzero(present)
-    rank = np.cumsum(present, dtype=np.int64) - 1
-    local = np.full(len(codes), -1, dtype=np.int64)
-    local[known] = rank[codes[known]]
-    return local, needed
-
-
 def _value_lengths(
     ledger: MemoryLedger, group: zarr.Group, name: str, codes: np.ndarray
 ) -> np.ndarray:
@@ -862,11 +654,20 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
                 contigs, 400 bytes per selected cell and each cell's ID as
                 text, and reading the IDs decodes a stored chunk of them.
         """
+        from ...readers.receptors import (
+            IMPORT_BYTES_PER_CELL,
+            PEAK_PER_ENCODED_BYTE,
+            contig_sources,
+            empty_contig_files_rule,
+            encode_contigs,
+            import_diagnostics,
+        )
+
         productive_only = bool_argument(productive_only, "productive_only")
         invalidate_cache = bool_argument(invalidate_cache, "invalidate_cache")
         if not isinstance(cell_selection, ArtifactRef):
             raise TypeError("cell_selection must be an ArtifactRef")
-        sources = _contig_sources(
+        sources = contig_sources(
             paths,
             barcode_prefix=barcode_prefix,
             barcode_suffix=barcode_suffix,
@@ -920,19 +721,7 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
         )
         warnings = (
             *unmatched_barcode_rules(files_text("contig", len(sources))),
-            empty_files_rule(
-                "contigsPerFile",
-                "contig",
-                [source.file for source in sources],
-                kind="contig",
-                item="a receptor",
-                remedy=(
-                    "Pass a file that holds the V(D)J library's contigs, such as "
-                    "Cell Ranger's filtered_contig_annotations.csv.",
-                    "Pass files that hold the V(D)J library's contigs, such as "
-                    "Cell Ranger's filtered_contig_annotations.csv.",
-                ),
-            ),
+            empty_contig_files_rule(sources),
         )
         if planned.reused:
             # Saved receptors warn as they did when they were imported.
@@ -952,7 +741,7 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
         # charged before the IDs are read.
         ledger.hold(
             "each selected cell's chain slots, counts and labels",
-            _IMPORT_BYTES_PER_CELL * n_cells,
+            IMPORT_BYTES_PER_CELL * n_cells,
         )
         ledger.hold(
             "writing each cell's labels and counts", _receptor_write_bytes(n_cells)
@@ -972,7 +761,7 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
         join = CellBarcodeJoin(
             cell_ids, ledger=ledger, store_ids=self.cells._get_array("ids")
         )
-        table = _encode_contigs(sources, join, ledger)
+        table = encode_contigs(sources, join, ledger)
         contigs = record_arrays(table, _CONTIGS)
         # Ordering the contigs, ranking the chains and writing the artifact
         # hold, beside the table that the ledger holds, the copies of the
@@ -981,7 +770,7 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
         ledger.peak(
             f"ordering and writing the {table.n_records} contigs",
             max(
-                (_PEAK_PER_ENCODED_BYTE - 1) * table.nbytes,
+                (PEAK_PER_ENCODED_BYTE - 1) * table.nbytes,
                 cell_data_write_bytes(
                     {
                         name: (values.shape, values.dtype)
@@ -991,16 +780,7 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
                 ),
             ),
         )
-        # Files without a contig row give no locus field and no contig.
-        locus = (
-            table.text["locus"]
-            if "locus" in table.text
-            else EncodedText.from_categories(np.empty(0, dtype=np.int32), [])
-        )
-        index = index_chains(
-            table, n_cells, locus=locus, productive_only=productive_only
-        )
-        quality = receptor_quality(index, locus)
+        index, quality = rank_receptors(table, n_cells, productive_only=productive_only)
         n_contigs = np.bincount(table.cells, minlength=n_cells).astype(np.int32)
         contig_arrays = {"contig_chain": index.eligible, **contigs}
         attributes = {"fields": list(table.fields)}
@@ -1020,13 +800,7 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
             },
             chunk_lengths=record_chunk_lengths(contig_arrays),
             attributes=attributes,
-            diagnostics={
-                **join.diagnostics(),
-                "fileContigs": join.n_rows,
-                "contigsPerFile": join.file_rows([source.file for source in sources]),
-                "unmatchedContigs": join.n_unmatched_rows,
-                "cellsWithChain": int(np.count_nonzero(index.has_receptor)),
-            },
+            diagnostics=import_diagnostics(join, sources, index),
         )
         warn_diagnostics(
             arguments, inspect_artifact(self.zw, planned.ref).diagnostics, warnings
@@ -1087,62 +861,61 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
                     + ", ".join(stored)
                 )
             chosen = tuple(name for name in stored if name in set(fields))
-        contig_cells = read_array(group, "contig_cells")
-        n_contigs = len(contig_cells)
+        n_contigs = _n_contigs(group)
         n_cells = int(as_zarr_array(group["values"], name="values").shape[0])
-        sequence_bytes = sum(
+        ragged_bytes = sum(
             int(as_zarr_array(group[f"contig_{name}"], name=name).shape[0])
             for name in chosen
             if FIELDS[name] == RAGGED
-        )
-        slot_columns = 4 * sum(name in SLOT_FIELDS for name in chosen)
-        resident = (
-            _TABLE_BYTES_PER_FIELD * n_contigs * (len(chosen) + 3)
-            + 2 * sequence_bytes
-            + (_CELL_TABLE_BYTES_PER_CELL + _TABLE_BYTES_PER_FIELD * slot_columns)
-            * n_cells
         )
         MemoryLedger(
             self.memoryBytes,
             f"Loading the receptors of {n_cells} cells and {n_contigs} contigs "
             f"with {len(chosen)} fields",
             remedy="pass fields= with fewer fields",
-        ).peak("the tables of the cells and the contigs", resident)
+        ).peak(
+            "the tables of the cells and the contigs",
+            receptor_table_bytes(n_cells, n_contigs, chosen, ragged_bytes),
+        )
         # The canonical values come with the cell IDs; the other per-cell
         # arrays are aligned to the same cells.
         loaded = self._artifacts_load_values(receptors)
         cell_ids = loaded.cell_ids
         assert cell_ids is not None
-        arrays = {name: read_array(group, name) for name in _CELL_ARRAYS[1:]}
         slots = read_array(group, "chain_slots")
-        columns = {
-            name: stored_column(group, _CONTIGS, name, FIELDS[name]) for name in chosen
-        }
-        chains = contig_frame(
-            cell_ids,
-            contig_cells=contig_cells,
-            slots=slots,
-            eligible=read_array(group, "contig_chain").astype(bool),
-            columns={name: columns[name] for name in chosen},
-        )
+        # The slot fields are read as stored, coded; the table of contigs
+        # decodes the fields one at a time.
+        slot_fields = {name: FIELDS[name] for name in chosen if name in SLOT_FIELDS}
+        slot_contigs = stored_records(group, _CONTIGS, slot_fields)
         cells = receptor_cell_frame(
             cell_ids,
+            slot_contigs,
             receptor_type=np.asarray(loaded.values),
-            receptor_subtype=arrays["receptor_subtype"],
-            chain_pairing=arrays["chain_pairing"],
-            n_vj=arrays["n_vj"],
-            n_vdj=arrays["n_vdj"],
-            n_contigs=arrays["n_contigs"],
+            receptor_subtype=read_array(group, "receptor_subtype"),
+            chain_pairing=read_array(group, "chain_pairing"),
+            n_vj=read_array(group, "n_vj"),
+            n_vdj=read_array(group, "n_vdj"),
             slots=slots,
-            columns=columns,
             fields=chosen,
         )
-        parameters = inspect_artifact(self.zw, receptors).parameters or {}
+        chains = contig_frame(
+            cell_ids,
+            contig_cells=slot_contigs.cells,
+            slots=slots,
+            eligible=read_array(group, "contig_chain").astype(bool),
+            columns=(
+                (name, stored_column(group, _CONTIGS, name, FIELDS[name]))
+                for name in chosen
+            ),
+        )
+        status = inspect_artifact(self.zw, receptors)
         return ImmuneReceptors(
             cells=cells,
             chains=chains,
             fields=stored,
-            productive_only=bool(parameters["productive_only"]),
+            productive_only=bool((status.parameters or {})["productive_only"]),
+            diagnostics=status.diagnostics,
+            sources=tuple(dict(record) for record in (status.inputs or {})["sources"]),
         )
 
     def _receptor_group(
@@ -1326,36 +1099,10 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
         )
         invalidate_cache = bool_argument(invalidate_cache, "invalidate_cache")
         group, fields = self._receptor_group(receptors)
-        if sequence not in SEQUENCES:
-            raise ValueError(f"sequence must be one of {', '.join(SEQUENCES)}")
-        if receptor_arms not in RECEPTOR_ARMS:
-            raise ValueError(f"receptor_arms must be one of {', '.join(RECEPTOR_ARMS)}")
-        if dual_ir not in DUAL_IR:
-            raise ValueError(f"dual_ir must be one of {', '.join(DUAL_IR)}")
         columns = group_columns(within, "within")
-        if metric not in METRICS:
-            raise ValueError(f"metric must be one of {', '.join(METRICS)}")
-        if metric == "identity":
-            # Only the 0 that the artifact records stands for no distance.
-            if max_distance is not None and (
-                isinstance(max_distance, bool | np.bool_)
-                or not isinstance(max_distance, int | np.integer)
-                or max_distance != 0
-            ):
-                raise ValueError("metric='identity' takes no max_distance")
-            limit = 0
-        else:
-            if max_distance is None:
-                raise ValueError(
-                    f"metric={quoted_value(metric)} needs a max_distance, such as 1 or 2 "
-                    "substitutions or edits, or 15 percent"
-                )
-            limit = integer_argument(max_distance, "max_distance", minimum=0)
-            if metric == "normalized_hamming" and limit > 100:
-                raise ValueError(
-                    "A normalized_hamming max_distance is a percentage of the "
-                    "length, at most 100"
-                )
+        limit = clonotype_options(
+            sequence, receptor_arms, dual_ir, metric, max_distance
+        )
         self._require_file_contigs(receptors, group)
         field_name = "junction" if sequence == "nt" else "junction_aa"
         if field_name not in fields:
@@ -1468,7 +1215,7 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
         )
         ledger.hold(
             "the chains and clonotypes of each cell",
-            _CLONOTYPE_BYTES_PER_CELL * n_cells,
+            CLONOTYPE_BYTES_PER_CELL * n_cells,
         )
         if metric != "identity":
             # A cluster search holds its encoded junctions, one pass of keys
@@ -1480,6 +1227,7 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
         compared = _slot_codes(ledger, group, field_name, slots)
         v_genes = _slot_codes(ledger, group, "v_call", slots) if same_v_gene else None
         j_genes = _slot_codes(ledger, group, "j_call", slots) if same_j_gene else None
+        texts = None
         if metric != "identity":
             # Only the junctions that the slots compare are decoded, so the
             # contigs that no slot holds, such as non-productive ones, cost
@@ -1492,16 +1240,7 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
             texts = _decoded_values(ledger, group, field_name, compared_codes)
 
         def assigned(grouping: np.ndarray) -> ClonotypeAssignment:
-            if metric == "identity":
-                return assign_clonotypes(
-                    compared,
-                    groups=grouping,
-                    v_genes=v_genes,
-                    j_genes=j_genes,
-                    receptor_arms=receptor_arms,
-                    dual_ir=dual_ir,
-                )
-            return assign_clonotype_clusters(
+            return define_clonotypes(
                 compared,
                 texts,
                 groups=grouping,
@@ -1868,14 +1607,8 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
             ``cellsWithoutClone`` counts the cells kept without a chain in
             the slots, or without a clonotype.
         """
-        if isinstance(slots, str):
-            slots = (slots,)
-        if not isinstance(slots, tuple | list) or not slots:
-            raise TypeError("slots must be a slot name or a sequence of slot names")
-        chosen = tuple(slots)
-        if any(slot not in SLOTS for slot in chosen) or len(set(chosen)) != len(chosen):
-            raise ValueError(f"slots must hold distinct slots from {', '.join(SLOTS)}")
-        if count not in ("cells", "clonotypes"):
+        chosen = counted_slots(slots)
+        if count not in COUNTS:
             raise ValueError("count must be 'cells' or 'clonotypes'")
         if not isinstance(source, ArtifactRef):
             raise TypeError("source must be an ArtifactRef")
@@ -2019,7 +1752,7 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
         offsets = as_zarr_array(group[f"contig_{name}_offsets"], name=name)
         n_values = int(offsets.shape[0]) - 1
         ledger.peak(f"ranking the {name} values", _RANK_BYTES_PER_VALUE * n_values)
-        local, needed = _value_ranks(codes, n_values)
+        local, needed = code_ranks(codes, n_values)
         if not len(needed):
             return local, np.empty(0, dtype=object)
         return local, _decoded_values(ledger, group, name, needed)
@@ -2039,7 +1772,7 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
         offsets = as_zarr_array(group[f"contig_{name}_offsets"], name=name)
         n_values = int(offsets.shape[0]) - 1
         ledger.peak(f"ranking the {name} values", _RANK_BYTES_PER_VALUE * n_values)
-        local, needed = _value_ranks(codes, n_values)
+        local, needed = code_ranks(codes, n_values)
         lengths = _value_lengths(ledger, group, name, needed)
         measured = np.full(len(local), -1, dtype=np.int64)
         known = local >= 0
@@ -2142,16 +1875,7 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
                 calls does not fit the memory budget.
         """
         groups = grouping_artifact(groups)
-        fields = (genes,) if isinstance(genes, str) else genes
-        if not isinstance(fields, tuple | list) or not fields:
-            raise TypeError("genes must be a gene field or a sequence of gene fields")
-        fields = tuple(fields)
-        if any(name not in GENE_FIELDS for name in fields) or len(set(fields)) != len(
-            fields
-        ):
-            raise ValueError(
-                f"genes must hold distinct fields from {', '.join(GENE_FIELDS)}"
-            )
+        fields = counted_genes(genes)
         gene_names(np.asarray([], dtype=object), level)
         keys, units, chosen, group, ledger, grouping = self._slot_units(
             source,
@@ -2180,7 +1904,7 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
         n_without_value = int(np.count_nonzero(without_value))
         del without_value
         loci = self._value_names(ledger, group, "locus", units.pop("locus"))
-        once_per_cell = count == "cells" and _shares_an_arm(chosen)
+        once_per_cell = count == "cells" and shares_an_arm(chosen)
         self._check_count_budget(
             ledger,
             keys,
@@ -2294,7 +2018,7 @@ class _RepertoireOperationsMixin(_RepertoireOperationsBase):
         ledger.peak("finding the chains without a junction", len(measured))
         n_without_value = int(np.count_nonzero(measured < 0))
         loci = self._value_names(ledger, group, "locus", units.pop("locus"))
-        once_per_cell = count == "cells" and _shares_an_arm(chosen)
+        once_per_cell = count == "cells" and shares_an_arm(chosen)
         self._check_count_budget(
             ledger,
             keys,
