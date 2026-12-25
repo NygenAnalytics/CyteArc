@@ -164,7 +164,11 @@ def test_sampler_without_proc_samples_cpu_and_names_what_it_cannot_read(
         trace = observed.trace
         assert (trace.rss_bytes, trace.threads) == (None, None)
         assert (trace.network_rx_bytes, trace.network_tx_bytes) == (None, None)
-    assert final.cpu_seconds >= 0.05
+    # Where the process clock counts 10 ms ticks, the burn can span exactly
+    # 0.05 s, and the difference of two readings rounds just below it: to
+    # 0.04999999999999982 early in a run, or 0.04999999999995 once the worker's
+    # CPU time and its ended children's reach hundreds of seconds.
+    assert final.cpu_seconds >= 0.05 - 1e-9
     assert len(final.trace.seconds) >= 2
     assert final.trace.cpu_seconds[-1] == round(final.cpu_seconds, 3)
 
