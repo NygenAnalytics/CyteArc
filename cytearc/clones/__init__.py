@@ -13,8 +13,13 @@ if TYPE_CHECKING:
         ORDERS as ORDERS,
         ClonalDiversity as ClonalDiversity,
         Rarefaction as Rarefaction,
+        compute_diversity as compute_diversity,
+        compute_rarefaction as compute_rarefaction,
     )
-    from .expansion import ClonalExpansion as ClonalExpansion
+    from .expansion import (
+        ClonalExpansion as ClonalExpansion,
+        compute_expansion as compute_expansion,
+    )
     from .fate import (
         COUPLING_METHODS as COUPLING_METHODS,
         CloneCoupling as CloneCoupling,
@@ -24,6 +29,7 @@ if TYPE_CHECKING:
         OVERLAP_INDICES as OVERLAP_INDICES,
         CloneOverlap as CloneOverlap,
         CloneTracking as CloneTracking,
+        compute_overlap as compute_overlap,
     )
     from .phylogeny import CellPhylogeny as CellPhylogeny
     from .recorders import LineageAlleles as LineageAlleles
@@ -45,6 +51,10 @@ __all__ = [
     "LineageAlleles",
     "LineageBarcodes",
     "Rarefaction",
+    "compute_diversity",
+    "compute_expansion",
+    "compute_overlap",
+    "compute_rarefaction",
 ]
 
 __getattr__, __dir__ = _lazy_facade(
@@ -66,5 +76,9 @@ __getattr__, __dir__ = _lazy_facade(
         "LineageAlleles": ".recorders",
         "LineageBarcodes": ".barcodes",
         "Rarefaction": ".diversity",
+        "compute_diversity": ".diversity",
+        "compute_expansion": ".expansion",
+        "compute_overlap": ".overlap",
+        "compute_rarefaction": ".diversity",
     },
 )

@@ -7,7 +7,6 @@ CYTEARC_ROOT = Path(__file__).resolve().parents[1] / "cytearc"
 # packages.
 STACK_PACKAGES = ("clones", "repertoire", "variants")
 STACK_MODULES = (
-    "datastore/_operations/cell_barcodes.py",
     "datastore/_operations/cell_groups.py",
     "datastore/_operations/clone_artifacts.py",
     "datastore/_operations/clones.py",
@@ -17,6 +16,7 @@ STACK_MODULES = (
     "datastore/_operations/recorder_alleles.py",
     "datastore/_operations/repertoire.py",
     "datastore/_operations/variants.py",
+    "metadata/cell_barcodes.py",
     "metadata/records.py",
     "plotting/_charts.py",
     "plotting/_clone_names.py",

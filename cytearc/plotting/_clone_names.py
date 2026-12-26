@@ -52,16 +52,27 @@ class CloneNames:
         )
 
 
-def clone_names(store: Any, clones: ArtifactRef) -> CloneNames:
+#: Why a figure refuses a summary that its record computed without a store.
+WITHOUT_STORE = (
+    "The summary was computed without a store, from tables of cells, and "
+    "figures name clones and groups as a store does; draw the summaries of "
+    "ds.repertoire and ds.clones instead"
+)
+
+
+def clone_names(store: Any, clones: ArtifactRef | None) -> CloneNames:
     """Return what figures call the clones of ``clones``, from the store.
 
     Raises:
         TypeError: If the store does not say what figures call clones, or
             ``clones`` is not an ArtifactRef.
-        ValueError: If ``clones`` is not a clone artifact.
+        ValueError: If ``clones`` is None, as a summary computed without a
+            store holds it, or is not a clone artifact.
         KeyError: If the store holds no such artifact.
         RuntimeError: If the artifact is incomplete.
     """
+    if clones is None:
+        raise ValueError(WITHOUT_STORE)
     plural, singular = store_method(
         store, "_clone_figure_nouns", "what figures call clones"
     )(clones)

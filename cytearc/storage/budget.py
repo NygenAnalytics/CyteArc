@@ -6,6 +6,10 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..utils.memory_budget import MemoryLedger
+
+#: The environment variable that sets the default memory budget.
+MEMORY_BUDGET_VARIABLE = "CYTEARC_MEM_BUDGET"
 _SUFFIXES = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
 _MIN_RAW_BYTES = 1024 * 1024
 _CGROUP_UNLIMITED_THRESHOLD = 1 << 60
@@ -302,7 +306,7 @@ def resolve_budget(
             and neither physical memory nor a cgroup limit can be read.
     """
     if memory is None:
-        env_mem = os.environ.get("CYTEARC_MEM_BUDGET")
+        env_mem = os.environ.get(MEMORY_BUDGET_VARIABLE)
         if env_mem:
             memory_bytes = _parse_memory_spec(env_mem)
         else:
@@ -331,6 +335,31 @@ def resolve_budget(
             raise ValueError(f"The worker count must be at least 1, got {workers!r}.")
 
     return ResourceBudget(memoryBytes=max(1, memory_bytes), workers=worker_count)
+
+
+def default_ledger(doing: str, *, remedy: str | None = None) -> MemoryLedger:
+    """Return a memory ledger of the default budget, for a call without a store.
+
+    The budget is that of a store opened without ``mem_budget``:
+    ``CYTEARC_MEM_BUDGET``, or 75% of the machine's memory or of a lower
+    container limit, so a call without a store refuses what such a store
+    refuses, and its refusals say to raise ``CYTEARC_MEM_BUDGET``.
+
+    Args:
+        doing: What the call does, as its refusals name it.
+        remedy: Another way to fit the budget that refusals name, or None.
+
+    Raises:
+        ValueError: If ``CYTEARC_MEM_BUDGET`` is not a positive finite size.
+        RuntimeError: If the machine's memory cannot be read and no budget is
+            set.
+    """
+    return MemoryLedger(
+        resolve_budget().memoryBytes,
+        doing,
+        remedy=remedy,
+        setting=MEMORY_BUDGET_VARIABLE,
+    )
 
 
 DEFAULT_READ_AHEAD_BLOCKS = 2

@@ -944,8 +944,12 @@ def write_airr_rearrangements(
     ``columns`` when given. Values are written as they are, unquoted. A value
     that holds a tab, a newline or a carriage return, which the AIRR format
     forbids, is refused before the file is opened, as is a logical field's
-    value that is not logical, so a refused table leaves no file. A path
-    ending in ``.gz`` is gzip-compressed.
+    value that is not logical, so a refused table leaves no file. A
+    ``sequence_id`` that repeats, such as ``<barcode>_contig_1`` of the TCR
+    and the BCR contigs of one cell, gets ``_2``, ``_3`` and so on from its
+    second occurrence, in the order of the table's rows, as
+    ``ds.repertoire.export_airr`` names them, since the schema requires
+    unique identifiers. A path ending in ``.gz`` is gzip-compressed.
 
     Args:
         table: One row per contig, its columns AIRR field names.
@@ -956,14 +960,14 @@ def write_airr_rearrangements(
     Returns:
         The file written, its ``rows``, the contigs written, and its
         ``diagnostics``, named in ``AIRR_EXPORT_DIAGNOSTICS``, from which it
-        warns of values that start with a double quote or hold characters
-        that the format advises against.
+        warns of repeated contig IDs, values that start with a double quote,
+        and values that hold characters that the format advises against.
 
     Raises:
         TypeError: If ``table`` is not a DataFrame, ``path`` is not a path, or
             ``columns`` is not a sequence of column names.
         ValueError: If ``table`` repeats a column's label, holds no
-            ``sequence_id`` or a ``sequence_id`` more than once, which the
+            ``sequence_id`` or lacks one in more than one row, which the
             schema forbids, a value or a column's name holds a tab, a newline
             or a carriage return, a logical field holds a value that is not
             logical, or ``columns`` names a column more than once or one that
@@ -977,12 +981,23 @@ def write_airr_rearrangements(
     if "sequence_id" not in table.columns:
         raise ValueError("The contigs need a sequence_id")
     ids = table["sequence_id"]
-    if not ids.is_unique:
-        repeated = ids[ids.duplicated()].iloc[0]
+    missing = ids.isna().to_numpy()
+    if np.count_nonzero(missing) > 1:
         raise ValueError(
-            f"sequence_id {quoted_value(repeated)} repeats, but the schema requires each "
-            "contig's ID to be unique"
+            f"sequence_id is missing in {int(np.count_nonzero(missing))} rows, but "
+            "the schema requires each contig's ID to be unique"
         )
+    # The later occurrences of a repeated ID get suffixes, as an export
+    # names them.
+    present = np.flatnonzero(~missing)
+    values = ids.to_numpy(dtype=object)[present]
+    rows, renamed = suffix_repeated_ids(
+        sequence_id_hashes(values), lambda positions: values[positions]
+    )
+    if len(rows):
+        named = ids.to_numpy(dtype=object).copy()
+        named[present[rows]] = renamed
+        table = table.assign(sequence_id=named)
     names = list(table.columns) if columns is None else list(_column_names(columns))
     rest = [column for column in names if column not in AIRR_REQUIRED_FIELDS]
     missing = [column for column in rest if column not in table.columns]
@@ -1006,12 +1021,11 @@ def write_airr_rearrangements(
     with AirrRearrangementWriter(path, rest, whole=whole) as writer:
         for start in range(0, len(table), _CHUNK_ROWS):
             writer.write(table.iloc[start : start + _CHUNK_ROWS])
-    # The table's IDs are unique, so none is renamed.
     return export_summary(
         "write_airr_rearrangements",
         path,
         writer.n_rows,
-        {**writer.diagnostics, "renamedContigIds": 0},
+        {**writer.diagnostics, "renamedContigIds": len(rows)},
         AIRR_EXPORT_DIAGNOSTICS,
         AIRR_EXPORT_RULES,
     )

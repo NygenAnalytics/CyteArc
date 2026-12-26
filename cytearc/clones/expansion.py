@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 from ..storage.refs import ArtifactRef
-from .groups import checked_group_names
+from .groups import checked_group_names, clone_groups
 
 __all__ = [
     "DEFAULT_BREAKPOINTS",
@@ -34,6 +34,8 @@ __all__ = [
     "ClonalExpansion",
     "breakpoint_labels",
     "checked_bounds",
+    "compute_expansion",
+    "expansion_bounds",
     "expansion_categories",
     "expansion_tables",
     "frequency_labels",
@@ -314,16 +316,19 @@ class ClonalExpansion:
             its label in each key column: the ``group_by`` columns, the kind
             of the ``groups`` artifact, then the columns that the clones keep
             apart, under their own names.
-        clones: The clone artifact, such as a ``clones`` artifact.
+        clones: The clone artifact, such as a ``clones`` artifact, or None
+            for clones given as labels.
         labels: The categories, smallest clones first.
         breakpoints: The bounds in cells, or None with frequency bounds.
         frequency_breakpoints: The frequency bounds, or None with bounds in
             cells.
         splits: The last rank of each window but the last.
-        group_by: The cell metadata columns of the groups.
+        group_by: The cell metadata columns of the groups, or the key
+            columns of the labels given.
         groups: The label artifact of the groups, or None.
         cell_selection: The cells measured, which the artifact labels: the
-            selection given, or the clones' cells.
+            selection given, or the clones' cells; None for clones given as
+            labels.
         diagnostics: The cells that the expansion leaves out, by name, as
             the artifact saved them: ``cellsWithoutClone``, the measured
             cells without a clone, ``cellsWithoutGroup``, those with a clone
@@ -334,14 +339,14 @@ class ClonalExpansion:
     categories: pd.DataFrame = field(repr=False)
     rank_windows: pd.DataFrame = field(repr=False)
     group_keys: pd.DataFrame = field(repr=False)
-    clones: ArtifactRef
+    clones: ArtifactRef | None
     labels: tuple[str, ...]
     breakpoints: tuple[int, ...] | None
     frequency_breakpoints: tuple[float, ...] | None
     splits: tuple[int, ...]
     group_by: tuple[str, ...]
     groups: ArtifactRef | None
-    cell_selection: ArtifactRef
+    cell_selection: ArtifactRef | None
     diagnostics: dict[str, Any]
 
 
@@ -443,3 +448,123 @@ def expansion_tables(
         }
     )
     return cells, table, ranks
+
+
+def expansion_bounds(
+    breakpoints: Any, frequency_breakpoints: Any
+) -> tuple[tuple[int, ...] | None, tuple[float, ...] | None]:
+    """Check the bounds of the expansion categories, in cells or as frequencies.
+
+    Without either, the bounds are ``DEFAULT_BREAKPOINTS`` in cells.
+
+    Returns:
+        The bounds in cells, or None, and the frequency bounds, or None.
+
+    Raises:
+        ValueError: If both are given, or the bounds are invalid.
+    """
+    if breakpoints is not None and frequency_breakpoints is not None:
+        raise ValueError("Pass breakpoints or frequency_breakpoints, not both")
+    if frequency_breakpoints is None:
+        counts = checked_bounds(
+            DEFAULT_BREAKPOINTS if breakpoints is None else breakpoints,
+            "breakpoints",
+            whole=True,
+        )
+        return counts, None
+    frequencies = checked_bounds(
+        frequency_breakpoints, "frequency_breakpoints", whole=False
+    )
+    # Naming the bins checks that the last bound is 1.
+    frequency_labels(frequencies)
+    return None, frequencies
+
+
+def compute_expansion(
+    clones: Any,
+    groups: Any = None,
+    *,
+    breakpoints: Sequence[int] | None = None,
+    frequency_breakpoints: Sequence[float] | None = None,
+    splits: Sequence[int] = DEFAULT_RANK_SPLITS,
+) -> ClonalExpansion:
+    """Place each cell in an expansion category by its clone's size in its group, without a store.
+
+    The expansion is that of ``ds.clones.expansion`` and
+    ``ds.clones.load_expansion``, which measure it with the same code: a
+    clone's size counts its cells within each group of ``groups``, or in
+    every cell without groups; ``breakpoints`` sort the cells by their
+    clone's size, as scirpy's ``clonal_expansion`` does, and
+    ``frequency_breakpoints`` by its share of the group's cells with a
+    clone, as scRepertoire's ``clonalHomeostasis`` does; and each group's
+    clones, ranked by their cells, count the cells of each window of ranks,
+    as scRepertoire's ``clonalProportion`` does. Cells without a clone or a
+    group are counted in no group. To measure clonotypes as
+    ``ds.clones.expansion`` measures them, within each receptor type, pass
+    the cells' ``receptor_type`` as the last column of ``groups``.
+
+    Args:
+        clones: Each cell's clone label, indexed by cell ID, missing for a
+            cell without one, such as the ``clonotype`` column of
+            ``compute_clonotypes``.
+        groups: A Series of labels, named by its key column, or a DataFrame
+            of key columns, matched to the cells by their index; None for one
+            group of every cell with a clone.
+        breakpoints: Strictly increasing bounds in cells, or None.
+        frequency_breakpoints: Strictly increasing frequency bounds, the last
+            1, or None. Pass at most one of the two bounds; without either,
+            ``breakpoints`` are ``(1, 2, 5, 20, 100)``.
+        splits: The last rank of each window but the last, strictly
+            increasing.
+
+    Returns:
+        The clonal expansion, with one row per cell, one per group and
+        category, and one per group and rank window, each naming its group,
+        and the groups' labels in ``group_keys``.
+
+    Raises:
+        TypeError: If an argument has the wrong type.
+        ValueError: If both bounds are given, the bounds or splits are
+            invalid, no cell has both a clone and a group, a column of the
+            groups is named twice, an index repeats a cell, or two groups get
+            one name.
+    """
+    counts, frequencies = expansion_bounds(breakpoints, frequency_breakpoints)
+    bounds = checked_bounds(splits, "splits", whole=True)
+    grouped = clone_groups(clones, groups)
+    if not len(grouped.keys):
+        raise ValueError("No cell has both a clone and a group")
+    sizes, clone_frequencies = group_clone_sizes(grouped.clones, grouped.groups)
+    categories, labels = expansion_categories(
+        sizes,
+        clone_frequencies,
+        breakpoints=counts,
+        frequency_breakpoints=frequencies,
+    )
+    cells, table, ranks = expansion_tables(
+        grouped.cells.to_numpy(),
+        categories=categories,
+        labels=labels,
+        clones=grouped.clones,
+        clone_ids=grouped.clone_names,
+        groups=grouped.groups,
+        group_names=grouped.keys.index.tolist(),
+        sizes=sizes,
+        frequencies=clone_frequencies,
+        splits=bounds,
+    )
+    return ClonalExpansion(
+        cells=cells,
+        categories=table,
+        rank_windows=ranks,
+        group_keys=grouped.keys,
+        clones=None,
+        labels=tuple(labels),
+        breakpoints=counts,
+        frequency_breakpoints=frequencies,
+        splits=bounds,
+        group_by=grouped.key_columns,
+        groups=None,
+        cell_selection=None,
+        diagnostics=grouped.diagnostics,
+    )

@@ -72,17 +72,17 @@ from ...utils.digest import file_sha256, path_sha256
 from ...utils.logging import logger
 from ...utils.memory_budget import MemoryLedger
 from .cell_groups import group_columns, within_groups
-from .cell_barcodes import (
+from ...metadata.cell_barcodes import (
     BarcodeFile,
     CellBarcodeJoin,
     barcode_files,
     empty_files_rule,
+    files_text,
     unmatched_barcode_rules,
 )
 from .clone_artifacts import plan_clones, write_clones
 from .clone_steps import (
     exported_cell_positions,
-    files_text,
     hold_ranked_clone_labels,
 )
 from .record_tables import (

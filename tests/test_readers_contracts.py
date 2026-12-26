@@ -142,6 +142,7 @@ def test_readers_facade_surface_is_stable():
         "inspect_seurat",
         "CSVReader",
         "TapestriReader",
+        "read_receptors",
     ]
     expected = {
         "CSVReader",
@@ -158,6 +159,7 @@ def test_readers_facade_surface_is_stable():
         "inspect_mtx",
         "inspect_seurat",
         "TapestriReader",
+        "read_receptors",
     }
     assert expected.issubset(dir(readers_module))
     assert not hasattr(readers_module, "get_file_handle")
@@ -176,6 +178,7 @@ def test_readers_facade_loads_format_modules_lazily():
                 "assert 'cytearc.readers.h5ad' not in sys.modules; "
                 "assert 'cytearc.readers.mtx' not in sys.modules; "
                 "assert 'cytearc.readers.seurat' not in sys.modules; "
+                "assert 'cytearc.readers.receptors' not in sys.modules; "
                 "assert 'h5py' not in sys.modules; "
                 "assert 'pandas' not in sys.modules; "
                 "assert 'scipy' not in sys.modules; "

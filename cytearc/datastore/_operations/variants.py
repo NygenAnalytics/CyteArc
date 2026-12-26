@@ -116,7 +116,7 @@ from ...variants.statistics import (
     resolve_thresholds,
     variant_selection_frame,
 )
-from .cell_barcodes import (
+from ...metadata.cell_barcodes import (
     LOOKUP_BYTES_PER_CELL,
     BarcodeFile,
     CellBarcodeJoin,

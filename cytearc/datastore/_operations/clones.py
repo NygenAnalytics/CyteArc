@@ -22,23 +22,23 @@ from ...clones.assignments import (
     clone_label_texts,
 )
 from ...clones.diversity import (
-    LARGEST_SIZE,
     ORDERS,
     ClonalDiversity,
     GroupedCloneSizes,
     Rarefaction,
     checked_curve_arguments,
+    curve_options,
+    diversity_options,
     diversity_tables,
     rarefaction_curves,
 )
 from ...clones.expansion import (
-    DEFAULT_BREAKPOINTS,
     DEFAULT_RANK_SPLITS,
     ClonalExpansion,
     checked_bounds,
+    expansion_bounds,
     expansion_categories,
     expansion_tables,
-    frequency_labels,
     group_clone_sizes,
 )
 from ...clones.fate import (
@@ -55,6 +55,7 @@ from ...clones.groups import group_key_table, pair_count_bytes, pair_counts
 from ...clones.overlap import (
     CloneOverlap,
     CloneTracking,
+    group_clone_counts,
     overlap_extent,
     overlap_pairs,
     top_clones,
@@ -111,7 +112,7 @@ from ...storage.diagnostics import (
 from ...storage.selections import validate_cell_selection
 from ...storage.types import as_zarr_array, read_array
 from ...storage.validation_scope import validation_scoped
-from ...utils.arguments import bool_argument, quoted_value
+from ...utils.arguments import bool_argument, quoted_value, sequence_items
 from ...utils.arrays import sorted_unique
 from ...utils.digest import file_sha256
 from ...utils.logging import logger
@@ -121,13 +122,14 @@ from ...utils.memory_budget import (
     object_array_bytes,
     python_text_bytes,
 )
-from .cell_barcodes import (
+from ...metadata.cell_barcodes import (
     BarcodeFile,
     CellBarcodeJoin,
     barcode_files,
     derived_id_bytes,
     empty_files_rule,
     file_names,
+    files_text,
     files_with_rows,
     selected_cells_named,
     unmatched_barcode_rules,
@@ -150,7 +152,6 @@ from .clone_steps import (
     CODES_WITHIN_TYPE,
     artifact_cell_ids,
     exported_cell_positions,
-    files_text,
     holds_no_barcode,
     measured_within_types,
     no_barcode_cause,
@@ -2119,22 +2120,7 @@ class _CloneOperationsMixin(_CloneOperationsBase):
         """
         groups = grouping_artifact(groups)
         invalidate_cache = bool_argument(invalidate_cache, "invalidate_cache")
-        if breakpoints is not None and frequency_breakpoints is not None:
-            raise ValueError("Pass breakpoints or frequency_breakpoints, not both")
-        counts: tuple[int, ...] | None = None
-        frequencies: tuple[float, ...] | None = None
-        if frequency_breakpoints is None:
-            counts = checked_bounds(
-                DEFAULT_BREAKPOINTS if breakpoints is None else breakpoints,
-                "breakpoints",
-                whole=True,
-            )
-        else:
-            frequencies = checked_bounds(
-                frequency_breakpoints, "frequency_breakpoints", whole=False
-            )
-            # Naming the bins checks that the last bound is 1.
-            frequency_labels(frequencies)
+        counts, frequencies = expansion_bounds(breakpoints, frequency_breakpoints)
         self._clone_group(clones)
         self._plan_measured_cells(clones, cell_selection)
         ledger = self._clone_ledger(clones, "Measuring the clonal expansion")
@@ -2486,18 +2472,7 @@ class _CloneOperationsMixin(_CloneOperationsBase):
                 fit the memory budget.
         """
         groups = grouping_artifact(groups)
-        if size is not None:
-            if isinstance(size, bool) or not isinstance(size, int | np.integer):
-                raise TypeError("size must be a positive integer or None")
-            if size < 1:
-                raise ValueError("size must be a positive integer or None")
-        if coverage is not None:
-            if isinstance(coverage, bool) or not isinstance(
-                coverage, int | float | np.integer | np.floating
-            ):
-                raise TypeError("coverage must be a number between 0 and 1, or None")
-            if not 0 < coverage < 1:
-                raise ValueError("coverage must be between 0 and 1, or None")
+        diversity_options(size, coverage)
         keys, clone_sizes, grouping, ledger = self._grouped_clone_sizes(
             clones,
             group_by=group_by,
@@ -2582,32 +2557,7 @@ class _CloneOperationsMixin(_CloneOperationsBase):
                 curves do not fit the memory budget.
         """
         groups = grouping_artifact(groups)
-        listed_orders = _listed(orders)
-        if listed_orders is None:
-            raise TypeError("orders must be a sequence of 0, 1 and 2")
-        if (
-            not listed_orders
-            or any(
-                isinstance(order, bool) or order not in ORDERS
-                for order in listed_orders
-            )
-            or len(set(listed_orders)) != len(listed_orders)
-        ):
-            raise ValueError("orders must hold distinct orders from 0, 1 and 2")
-        chosen = tuple(int(order) for order in listed_orders)
-        listed_sizes = None if sizes is None else _listed(sizes)
-        if sizes is not None:
-            if listed_sizes is None:
-                raise TypeError("sizes must be a sequence of positive integers")
-            if not listed_sizes or any(
-                isinstance(value, bool)
-                or not isinstance(value, int | np.integer)
-                or not 1 <= value <= LARGEST_SIZE
-                for value in listed_sizes
-            ):
-                raise ValueError(
-                    f"sizes must hold positive integers up to {LARGEST_SIZE}"
-                )
+        chosen, listed_sizes = curve_options(orders, sizes)
         # The defaults' arguments are checked once, before any group is read.
         endpoint, knots = checked_curve_arguments(endpoint, knots)
         ledger = self._clone_ledger(clones, "Rarefying the clone sizes")
@@ -2752,7 +2702,7 @@ class _CloneOperationsMixin(_CloneOperationsBase):
         pairs.insert(0, "group_1", names[pairs.pop("first").to_numpy()])
         pairs.insert(1, "group_2", names[pairs.pop("second").to_numpy()])
         return CloneOverlap(
-            group_sizes=_group_sizes(keys, pair_groups, pair_cells),
+            group_sizes=group_clone_counts(keys, pair_groups, pair_cells),
             pairs=pairs,
             group_keys=keys,
             clones=clones,
@@ -2829,7 +2779,7 @@ class _CloneOperationsMixin(_CloneOperationsBase):
         if top_n < 1:
             raise ValueError("top_n must be a positive integer")
         if labels is not None:
-            listed = _listed(labels)
+            listed = sequence_items(labels)
             if listed is None or not all(isinstance(label, str) for label in listed):
                 raise TypeError("labels must be a sequence of clone labels or None")
             if not listed:
@@ -2923,7 +2873,7 @@ class _CloneOperationsMixin(_CloneOperationsBase):
         # Without rows, the table keeps its columns and their types; clone
         # labels are text of the groups' names' type, which pandas 3 stores
         # as its string type and pandas 2 as Python objects, never fixed-width.
-        sizes = _group_sizes(keys, pair_groups, pair_cells)
+        sizes = group_clone_counts(keys, pair_groups, pair_cells)
         named = keys.index.take(rows)
         table = pd.DataFrame(
             {
@@ -3126,7 +3076,7 @@ class _CloneOperationsMixin(_CloneOperationsBase):
             f"threads, {batch} at once, holding about {resident} bytes"
         )
         return CloneCoupling(
-            group_sizes=_group_sizes(keys, pair_groups, pair_cells),
+            group_sizes=group_clone_counts(keys, pair_groups, pair_cells),
             pairs=pairs,
             order=tuple(str(name) for name in names[leaves_list(tree)].tolist()),
             linkage=tree,
@@ -3625,22 +3575,6 @@ class _CloneOperationsMixin(_CloneOperationsBase):
         )
 
 
-def _group_sizes(
-    keys: pd.DataFrame, pair_groups: np.ndarray, pair_cells: np.ndarray
-) -> pd.DataFrame:
-    """One row per group of ``keys``: its name, cells with a clone and clones."""
-    n_groups = len(keys)
-    return pd.DataFrame(
-        {
-            "group": keys.index,
-            "n_cells": np.bincount(
-                pair_groups, weights=pair_cells, minlength=n_groups
-            ).astype(np.int64),
-            "n_clones": np.bincount(pair_groups, minlength=n_groups),
-        }
-    )
-
-
 def _kept_apart(source: _CloneInput) -> list[str]:
     return [name for name, _labels in source.kept_apart]
 
@@ -3743,12 +3677,3 @@ def _fallback_strata(
         ],
         dtype=np.int64,
     )
-
-
-def _listed(values: Any) -> list[Any] | None:
-    """The items of a sequence or a one-dimensional array, or None for anything else."""
-    if isinstance(values, np.ndarray):
-        return values.tolist() if values.ndim == 1 else None
-    if isinstance(values, str | bytes) or not isinstance(values, Sequence):
-        return None
-    return list(values)

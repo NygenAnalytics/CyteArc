@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 import zarr
 
-from ...clones.groups import group_names
+from ...clones.groups import combination_keys, group_names, label_combinations
 from ...metadata.rows import (
     metadata_missing_mask,
     read_categorical_rows,
@@ -41,7 +41,6 @@ from ...storage.artifacts import (
 from ...storage.categorical import CategoricalColumn
 from ...storage.refs import ArtifactRef
 from ...storage.validation_scope import validation_scope
-from ...utils.arrays import unique_rows
 from ...utils.arguments import quoted_value
 from ...utils.memory_budget import (
     MemoryBudgetError,
@@ -484,27 +483,20 @@ def cell_groups(
             "the combinations of the cells' labels",
             _combining_bytes(n_grouped, n_columns),
         )
-        stacked = np.column_stack([codes for codes, _names in coded])
-        keep = (stacked >= 0).all(axis=1)
+        keep, combinations, group_codes = label_combinations(
+            [codes for codes, _names in coded]
+        )
         # The grouped cells without a label in some column have no group.
         n_without_group = n_grouped - int(np.count_nonzero(keep))
-        combinations, group_codes = unique_rows(stacked[keep])
-        del stacked
         combined = keep.nbytes + combinations.nbytes + group_codes.nbytes
         ledger.hold("the combinations of the cells' labels", combined)
         # Each group's labels and name are Python objects, built once the groups
         # are counted from the combinations as lists, and named once.
         keys_bytes = _keys_bytes(len(combinations), n_columns)
         ledger.hold("each group's labels and name", keys_bytes)
-        keys = [
-            {
-                column: names[code]
-                for column, (_codes, names), code in zip(
-                    key_columns, coded, row, strict=True
-                )
-            }
-            for row in combinations.tolist()
-        ]
+        keys = combination_keys(
+            key_columns, [names for _codes, names in coded], combinations
+        )
         # The grouped cells' positions, and those with a label in every column.
         ledger.peak("each cell's group", 16 * n_grouped)
         selected_cells = np.flatnonzero(has)

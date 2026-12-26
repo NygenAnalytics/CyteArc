@@ -17,14 +17,20 @@ if TYPE_CHECKING:
         DUAL_IR as DUAL_IR,
         RECEPTOR_ARMS as RECEPTOR_ARMS,
         Clonotypes as Clonotypes,
+        compute_clonotypes as compute_clonotypes,
     )
     from .contigs import FIELDS as FIELDS
-    from .receptors import ImmuneReceptors as ImmuneReceptors
+    from .receptors import (
+        SLOT_FIELDS as SLOT_FIELDS,
+        ImmuneReceptors as ImmuneReceptors,
+    )
     from .usage import (
         GENE_FIELDS as GENE_FIELDS,
         GENE_LEVELS as GENE_LEVELS,
         GeneUsage as GeneUsage,
         Spectratype as Spectratype,
+        compute_gene_usage as compute_gene_usage,
+        compute_spectratype as compute_spectratype,
     )
 
 __all__ = [
@@ -39,12 +45,16 @@ __all__ = [
     "RECEPTOR_SUBTYPES",
     "RECEPTOR_TYPES",
     "SLOTS",
+    "SLOT_FIELDS",
     "VDJ_LOCI",
     "VJ_LOCI",
     "Clonotypes",
     "GeneUsage",
     "ImmuneReceptors",
     "Spectratype",
+    "compute_clonotypes",
+    "compute_gene_usage",
+    "compute_spectratype",
 ]
 
 __getattr__, __dir__ = _lazy_facade(
@@ -61,11 +71,15 @@ __getattr__, __dir__ = _lazy_facade(
         "RECEPTOR_SUBTYPES": ".chains",
         "RECEPTOR_TYPES": ".chains",
         "SLOTS": ".chains",
+        "SLOT_FIELDS": ".receptors",
         "VDJ_LOCI": ".chains",
         "VJ_LOCI": ".chains",
         "Clonotypes": ".clonotypes",
         "GeneUsage": ".usage",
         "ImmuneReceptors": ".receptors",
         "Spectratype": ".usage",
+        "compute_clonotypes": ".clonotypes",
+        "compute_gene_usage": ".usage",
+        "compute_spectratype": ".usage",
     },
 )

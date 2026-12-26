@@ -163,6 +163,31 @@ def unique_inverse(values: Any) -> tuple[np.ndarray, np.ndarray]:
     return ordered[starts], inverse
 
 
+def code_ranks(codes: Any, n_codes: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return the codes that some values hold, and each value's rank among them.
+
+    The codes are ranked without sorting the values: a flag for each code
+    marks those held, and a running count of the flags ranks them.
+
+    Args:
+        codes: Integer codes from 0 to ``n_codes - 1``, -1 for none, of any
+            shape.
+        n_codes: The number of codes.
+
+    Returns:
+        Each value's position among the codes held, -1 for none, in the shape
+        of ``codes``, and the codes held, ascending.
+    """
+    codes = np.asarray(codes)
+    known = codes >= 0
+    held = np.zeros(int(n_codes), dtype=bool)
+    held[codes[known]] = True
+    rank = np.cumsum(held, dtype=np.int64) - 1
+    ranks = np.full(codes.shape, -1, dtype=np.int64)
+    ranks[known] = rank[codes[known]]
+    return ranks, np.flatnonzero(held)
+
+
 def unique_rows(rows: Any) -> tuple[np.ndarray, np.ndarray]:
     """Return the distinct rows of an integer matrix and each row's position.
 

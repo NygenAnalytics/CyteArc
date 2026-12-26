@@ -47,14 +47,19 @@ import pandas as pd
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
+from ..clones.groups import group_key_table, label_groups
 from ..clones.sequences import DISTANCE_METRICS, neighbor_pairs
+from ..storage.budget import default_ledger
 from ..storage.refs import ArtifactRef
+from ..utils.arguments import bool_argument, integer_argument, quoted_value
 from ..utils.arrays import unique_inverse, unique_rows
 from ..utils.memory_budget import MemoryLedger
 from ..utils.numba import njit
-from .chains import SLOTS
+from .chains import NO_RECEPTOR, SLOTS
+from .receptors import receptor_cells, slot_codes, text_codes
 
 __all__ = [
+    "CLONOTYPE_BYTES_PER_CELL",
     "CLUSTER_SEARCH_BYTES",
     "DUAL_IR",
     "METRICS",
@@ -68,6 +73,9 @@ __all__ = [
     "clonotype_frames",
     "clonotype_labels",
     "clonotype_nouns",
+    "clonotype_options",
+    "compute_clonotypes",
+    "define_clonotypes",
     "representative_cells",
     "shared_text",
     "within_type_parts",
@@ -876,6 +884,11 @@ _NONE = np.iinfo(np.int64).max
 #: variant keys with the pairs within the distance that it finds, and one
 #: chunk of candidate pairs of cells.
 CLUSTER_SEARCH_BYTES = 512 * 2**20
+#: The bytes that defining clonotypes holds for each cell: the chains of every
+#: slot, their distinct configurations and keys, and the labels. Cells with
+#: more chains give more keys, so the definition reserves 1,000 bytes per
+#: cell, beside the codes of each compared field.
+CLONOTYPE_BYTES_PER_CELL = 1_000
 # The bytes that each pair of chains within max_distance holds while the cells
 # are linked: its two codes, and its codes in both directions among those
 # that tell whether two chains are near.
@@ -912,6 +925,7 @@ def _search_ledger(ledger: MemoryLedger | None) -> MemoryLedger | None:
         ledger.doing,
         remedy=ledger.remedy,
         codec_threads=ledger.codec_threads,
+        setting=ledger.setting,
     )
     if beside > 0:
         search.hold("what clustering holds beside the search", beside)
@@ -1264,13 +1278,15 @@ class Clonotypes:
             column's own name, so ``clonotypes.join(group_keys, on="group")``
             gives each clonotype its labels; one group without labels,
             ``"all cells"``, without ``within``.
-        receptors: The ``immune_receptors`` artifact that the clonotypes group.
+        receptors: The ``immune_receptors`` artifact that the clonotypes
+            group, or None for receptors given as a table.
         sequence: ``"nt"`` or ``"aa"``.
         receptor_arms: The arms that had to agree.
         dual_ir: The chains of an arm that had to agree.
         same_v_gene: Whether matched chains had to share their V gene call.
         same_j_gene: Whether matched chains had to share their J gene call.
-        within: The cell metadata columns that kept clonotypes apart.
+        within: The columns whose labels kept clonotypes apart: cell
+            metadata columns, or the key columns of the labels given.
         within_receptor_type: Whether receptor types kept clonotypes apart.
         metric: ``"identity"`` or the distance that linked similar chains.
         max_distance: The largest distance of linked chains, 0 for identity.
@@ -1279,7 +1295,7 @@ class Clonotypes:
     cells: pd.DataFrame = field(repr=False)
     clonotypes: pd.DataFrame = field(repr=False)
     group_keys: pd.DataFrame = field(repr=False)
-    receptors: ArtifactRef
+    receptors: ArtifactRef | None
     sequence: str
     receptor_arms: str
     dual_ir: str
@@ -1374,3 +1390,293 @@ def shared_text(values: Any) -> np.ndarray:
         return np.asarray(array, dtype=object)
     distinct, inverse = np.unique(array, return_inverse=True)
     return np.asarray(distinct.tolist(), dtype=object)[inverse.reshape(array.shape)]
+
+
+def clonotype_options(
+    sequence: Any,
+    receptor_arms: Any,
+    dual_ir: Any,
+    metric: Any,
+    max_distance: Any,
+) -> int:
+    """Check the options of a clonotype definition and return its ``max_distance``.
+
+    Returns:
+        The largest distance of linked chains, 0 for ``metric="identity"``.
+
+    Raises:
+        ValueError: If an option is unknown, ``"identity"`` has a
+            ``max_distance`` other than 0, a distance metric has none, or a
+            ``"normalized_hamming"`` distance is beyond 100 percent.
+        TypeError: If ``max_distance`` is not a whole number.
+    """
+    if sequence not in SEQUENCES:
+        raise ValueError(f"sequence must be one of {', '.join(SEQUENCES)}")
+    if receptor_arms not in RECEPTOR_ARMS:
+        raise ValueError(f"receptor_arms must be one of {', '.join(RECEPTOR_ARMS)}")
+    if dual_ir not in DUAL_IR:
+        raise ValueError(f"dual_ir must be one of {', '.join(DUAL_IR)}")
+    if metric not in METRICS:
+        raise ValueError(f"metric must be one of {', '.join(METRICS)}")
+    if metric == "identity":
+        # Only the 0 that a definition records stands for no distance.
+        if max_distance is not None and (
+            isinstance(max_distance, bool | np.bool_)
+            or not isinstance(max_distance, int | np.integer)
+            or max_distance != 0
+        ):
+            raise ValueError("metric='identity' takes no max_distance")
+        return 0
+    if max_distance is None:
+        raise ValueError(
+            f"metric={quoted_value(metric)} needs a max_distance, such as 1 or 2 "
+            "substitutions or edits, or 15 percent"
+        )
+    limit = integer_argument(max_distance, "max_distance", minimum=0)
+    if metric == "normalized_hamming" and limit > 100:
+        raise ValueError(
+            "A normalized_hamming max_distance is a percentage of the length, at most 100"
+        )
+    return limit
+
+
+def define_clonotypes(
+    sequences: np.ndarray,
+    texts: Any,
+    *,
+    groups: np.ndarray,
+    metric: str,
+    max_distance: int,
+    v_genes: np.ndarray | None,
+    j_genes: np.ndarray | None,
+    receptor_arms: str,
+    dual_ir: str,
+    ledger: MemoryLedger | None,
+) -> ClonotypeAssignment:
+    """Group cells into clonotypes by identical chains, or into clusters by near ones.
+
+    ``metric="identity"`` gives :func:`assign_clonotypes`, and a distance
+    metric :func:`assign_clonotype_clusters`, which charges ``ledger``.
+    """
+    if metric == "identity":
+        return assign_clonotypes(
+            sequences,
+            groups=groups,
+            v_genes=v_genes,
+            j_genes=j_genes,
+            receptor_arms=receptor_arms,
+            dual_ir=dual_ir,
+        )
+    return assign_clonotype_clusters(
+        sequences,
+        texts,
+        groups=groups,
+        metric=metric,
+        max_distance=max_distance,
+        v_genes=v_genes,
+        j_genes=j_genes,
+        receptor_arms=receptor_arms,
+        dual_ir=dual_ir,
+        ledger=ledger,
+    )
+
+
+def _type_codes(types: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+    """Each cell's receptor type's code among the types that cells hold, sorted, and the types.
+
+    Raises:
+        ValueError: If a cell has no receptor type.
+    """
+    raw, names = text_codes(types)
+    if (raw < 0).any():
+        raise ValueError(
+            f"receptor_type is missing for {int(np.count_nonzero(raw < 0))} cells; "
+            "every cell needs one, 'no IR' for a cell without a chain"
+        )
+    held = np.flatnonzero(np.bincount(raw, minlength=len(names)))
+    order = held[np.argsort(names[held].astype(str), kind="stable")]
+    rank = np.full(len(names), -1, dtype=np.int64)
+    rank[order] = np.arange(len(order))
+    return rank[raw], names[raw]
+
+
+def compute_clonotypes(
+    receptors: Any,
+    *,
+    within: Any = None,
+    sequence: str = "nt",
+    receptor_arms: str = "all",
+    dual_ir: str = "any",
+    same_v_gene: bool = False,
+    same_j_gene: bool = False,
+    metric: str = "identity",
+    max_distance: int | None = None,
+) -> Clonotypes:
+    """Group cells into clonotypes by their receptor chains, without a store.
+
+    The clonotypes are those of ``ds.repertoire.clonotypes``, which defines
+    them with the same code: two cells share a clonotype when the junctions
+    of their chains are identical, as scirpy's ``define_clonotypes`` decides,
+    or within ``max_distance`` by a distance ``metric``, as
+    ``define_clonotype_clusters`` decides, under the rules that
+    ``receptor_arms``, ``dual_ir``, ``same_v_gene`` and ``same_j_gene``
+    choose, and clonotypes are the connected groups that these links form.
+    Cells of different receptor types never share a clonotype, nor do cells
+    with different ``within`` labels, such as their donors. A cell without a
+    receptor, or without a compared junction among the chains that take
+    part, has none.
+
+    The receptors are a table of cells with each slot's fields, as
+    ``read_receptors`` and ``ds.repertoire.load_receptors`` give it. Slot
+    columns that are categoricals of one set of values in code point order,
+    as those tables hold them, are compared by their codes, so no junction is
+    decoded but those that a distance metric compares; other text columns
+    are coded first.
+
+    Clonotypes are numbered by size, so ``clonotype_1`` is the largest; ties
+    follow the receptor type in sorted order, then the ``within`` labels in
+    natural order, then the sorted chains, so the numbers do not depend on
+    the order of the cells.
+
+    Args:
+        receptors: An ``ImmuneReceptors`` record, or its table of cells,
+            indexed by cell ID, with ``receptor_type`` and the slot columns of
+            the compared junction, such as ``VJ_1_junction`` to
+            ``VDJ_2_junction``.
+        within: Labels that keep clonotypes apart: a Series named by its key
+            column, such as the donor, or a DataFrame of key columns, matched
+            to the cells by their index; every cell with a receptor needs a
+            label.
+        sequence: ``"nt"`` compares the junctions' nucleotides, ``"aa"``
+            their residues.
+        receptor_arms: ``"all"``, ``"any"``, ``"VJ"`` or ``"VDJ"``.
+        dual_ir: ``"any"``, ``"all"`` or ``"primary_only"``.
+        same_v_gene: Require matched chains to share their V gene call.
+        same_j_gene: Require matched chains to share their J gene call.
+        metric: ``"identity"``, ``"hamming"``, ``"normalized_hamming"`` or
+            ``"levenshtein"``.
+        max_distance: The largest distance of linked chains for the distance
+            metrics: substitutions, percent, or edits; None with
+            ``"identity"``.
+
+    Returns:
+        The clonotypes: one row per cell, in the receptors' order, with its
+        ``clonotype`` and ``clone_size``, and one row per clonotype, largest
+        first, with the chains of its representative cell and the name of
+        its ``within`` group, whose labels ``group_keys`` holds; ``receptors``
+        is None.
+
+    Raises:
+        TypeError: If an argument has the wrong type, or a slot column or
+            ``receptor_type`` holds values other than text.
+        ValueError: If an option is unknown, a distance metric has no
+            ``max_distance``, the table lacks ``receptor_type`` or a compared
+            column, a cell has no receptor type, or a cell with a receptor
+            has no ``within`` label.
+        MemoryBudgetError: If the definition would pass the default memory
+            budget, ``CYTEARC_MEM_BUDGET`` or 75% of the machine's memory, as
+            ``ds.repertoire.clonotypes`` charges it: 1,000 bytes per cell and,
+            with a distance metric, the 512 MiB of the search and 32 bytes
+            for each pair of chains within ``max_distance`` and each link.
+    """
+    same_v_gene = bool_argument(same_v_gene, "same_v_gene")
+    same_j_gene = bool_argument(same_j_gene, "same_j_gene")
+    limit = clonotype_options(sequence, receptor_arms, dual_ir, metric, max_distance)
+    cells = receptor_cells(receptors)
+    if "receptor_type" not in cells.columns:
+        raise ValueError("The receptors' table of cells has no receptor_type column")
+    n_cells = len(cells)
+    field_name = "junction" if sequence == "nt" else "junction_aa"
+    compared, texts = slot_codes(cells, field_name)
+    genes = {}
+    for name, flag, gene in (
+        ("same_v_gene", same_v_gene, "v_call"),
+        ("same_j_gene", same_j_gene, "j_call"),
+    ):
+        if flag:
+            genes[gene] = slot_codes(cells, gene)[0]
+    type_codes, types = _type_codes(cells["receptor_type"])
+    with_receptor = types != NO_RECEPTOR
+    grouped = label_groups(within, cells.index, with_receptor, what="within")
+    if grouped.n_without_group:
+        raise ValueError(
+            f"within has no label for {grouped.n_without_group} cells with a "
+            "receptor. Every cell with a receptor needs a label in within."
+        )
+    within_codes = np.maximum(grouped.codes, 0)
+    groups = np.where(
+        with_receptor, type_codes * max(1, len(grouped.keys)) + within_codes, -1
+    )
+    ledger = default_ledger(f"Defining the clonotypes of {n_cells} cells")
+    ledger.hold(
+        "the chains and clonotypes of each cell", CLONOTYPE_BYTES_PER_CELL * n_cells
+    )
+    if metric != "identity":
+        # A cluster search holds its encoded junctions, one pass of keys with
+        # their candidate pairs, and one chunk of candidate cells. Only the
+        # junctions that the slots compare are searched, coded by their
+        # position among them.
+        ledger.hold("the search for near junctions", CLUSTER_SEARCH_BYTES)
+        present = compared >= 0
+        compared_codes, local = np.unique(compared[present], return_inverse=True)
+        compared[present] = local.reshape(-1)
+        texts = texts[compared_codes]
+    assignment = define_clonotypes(
+        compared,
+        texts,
+        groups=groups,
+        metric=metric,
+        max_distance=limit,
+        v_genes=genes.get("v_call"),
+        j_genes=genes.get("j_call"),
+        receptor_arms=receptor_arms,
+        dual_ir=dual_ir,
+        ledger=ledger,
+    )
+    labels = clonotype_labels(assignment.n_clonotypes)
+    has = assignment.codes >= 0
+    sizes = np.zeros(n_cells, dtype=np.int64)
+    sizes[has] = assignment.sizes[assignment.codes[has]]
+    representatives, n_configurations = representative_cells(assignment)
+    # Without within labels, every clonotype is in one group without labels.
+    keys = group_key_table(
+        grouped.key_columns, grouped.keys if grouped.key_columns else [{}]
+    )
+    names = keys.index.to_numpy(dtype=object)
+    # Each representative's fields in its four slots, row by row; a slot
+    # without a value gives no text.
+    chains: dict[str, np.ndarray] = {}
+    for name in REPRESENTATIVE_FIELDS:
+        columns = [f"{slot}_{name}" for slot in SLOTS]
+        if all(column in cells.columns for column in columns):
+            taken = cells[columns].iloc[representatives].to_numpy(dtype=object)
+            chains[name] = np.asarray(np.where(pd.isna(taken), None, taken)).reshape(-1)
+    cell_table, table = clonotype_frames(
+        cells.index.to_numpy(),
+        codes=assignment.codes,
+        clone_size=sizes,
+        clonotype_ids=labels,
+        clonotype_sizes=assignment.sizes,
+        n_configurations=n_configurations,
+        receptor_type=types[representatives],
+        groups=names[within_codes[representatives]]
+        if grouped.key_columns
+        else np.repeat(names, assignment.n_clonotypes),
+        slots=np.arange(len(SLOTS) * assignment.n_clonotypes),
+        chains=chains,
+    )
+    return Clonotypes(
+        cells=cell_table,
+        clonotypes=table,
+        group_keys=keys,
+        receptors=None,
+        sequence=sequence,
+        receptor_arms=receptor_arms,
+        dual_ir=dual_ir,
+        same_v_gene=same_v_gene,
+        same_j_gene=same_j_gene,
+        within=grouped.key_columns,
+        within_receptor_type=True,
+        metric=metric,
+        max_distance=limit,
+    )

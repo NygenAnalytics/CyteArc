@@ -53,12 +53,13 @@ from ...utils.arguments import bool_argument, optional_bool_argument, quoted_val
 from ...utils.logging import logger
 from ...utils.memory_budget import MemoryLedger
 from .cell_groups import group_columns, within_groups
-from .cell_barcodes import (
+from ...metadata.cell_barcodes import (
     BarcodeFile,
     CellBarcodeJoin,
     barcode_files,
     empty_files_rule,
     file_names,
+    files_text,
     files_with_rows,
     selected_cells_named,
     texts_per_file,
@@ -66,7 +67,6 @@ from .cell_barcodes import (
 )
 from .clone_artifacts import plan_clones, write_clones
 from .clone_steps import (
-    files_text,
     hold_ranked_clone_labels,
     holds_no_barcode,
     no_barcode_cause,

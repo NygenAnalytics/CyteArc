@@ -33,7 +33,7 @@ from ....utils.memory_budget import (
     MemoryLedger,
     index_lookup_bytes,
 )
-from ..._operations.cell_barcodes import BarcodeFile, barcode_files, derived_id_bytes
+from ....metadata.cell_barcodes import BarcodeFile, barcode_files, derived_id_bytes
 from ..._operations.perturbation_guides import (
     _check_cell_ids,
     _guide_positions,

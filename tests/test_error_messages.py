@@ -114,7 +114,9 @@ def test_a_repeated_contig_id_of_20000_characters_is_quoted_in_80(tmp_path) -> N
     message = str(raised.value)
     shown = "'" + "c" * (HEAD - 1) + "..." + "c" * (QUOTED_LIMIT - HEAD - 4) + "'"
     assert message.startswith(f"Contig ID {shown} repeats")
-    assert len(message) < 300
+    # The ID and the file are quoted in 80 characters each, beside the sentence
+    # on the IDs that a sample's TCR and BCR files share.
+    assert len(message) < 400
 
 
 def test_the_airr_writer_quotes_a_contig_id_of_20000_characters_in_80(

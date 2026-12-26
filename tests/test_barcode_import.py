@@ -1954,7 +1954,7 @@ def test_the_join_s_unmatched_barcodes_count_beside_the_records(
     store, tmp_path, monkeypatch
 ) -> None:
     from cytearc.clones import barcodes as barcodes_module
-    from cytearc.datastore._operations import cell_barcodes
+    from cytearc.metadata import cell_barcodes
 
     counted = write_bartab_counts(BARCODES, tmp_path / "counts.tsv.gz", sample="d4")
     rows = gzip.decompress(counted.read_bytes()).decode()
@@ -2012,7 +2012,7 @@ def test_load_names_missing_and_incomplete_barcodes(store, tmp_path) -> None:
 def test_the_hashes_a_file_leaves_count_before_the_next_file_is_read(
     store, tmp_path, monkeypatch
 ) -> None:
-    from cytearc.datastore._operations import cell_barcodes
+    from cytearc.metadata import cell_barcodes
     from cytearc.readers import lineage_barcodes as reader
 
     # Each file holds 300 droplets outside the store, whose hashes are

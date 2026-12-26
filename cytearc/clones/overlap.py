@@ -20,11 +20,14 @@ from scipy import sparse
 
 from ..storage.refs import ArtifactRef
 from ..utils.arrays import sorted_unique
+from .groups import clone_groups, pair_counts
 
 __all__ = [
     "OVERLAP_INDICES",
     "CloneOverlap",
     "CloneTracking",
+    "compute_overlap",
+    "group_clone_counts",
     "group_clone_matrix",
     "overlap_extent",
     "overlap_pairs",
@@ -362,8 +365,10 @@ class CloneOverlap:
             its label in each key column: the ``group_by`` columns, the kind
             of the ``groups`` artifact, then the columns that the clones keep
             apart, under their own names.
-        clones: The clone artifact, such as a ``clones`` artifact.
-        group_by: The cell metadata columns of the groups.
+        clones: The clone artifact, such as a ``clones`` artifact, or None
+            for clones given as labels.
+        group_by: The cell metadata columns of the groups, or the key
+            columns of the labels given.
         groups: The label artifact of the groups, or None.
         cell_selection: The cells kept, or None for every cell.
         diagnostics: The cells that the summary leaves out, by name:
@@ -375,7 +380,7 @@ class CloneOverlap:
     group_sizes: pd.DataFrame = field(repr=False)
     pairs: pd.DataFrame = field(repr=False)
     group_keys: pd.DataFrame = field(repr=False)
-    clones: ArtifactRef
+    clones: ArtifactRef | None
     group_by: tuple[str, ...]
     groups: ArtifactRef | None
     cell_selection: ArtifactRef | None
@@ -415,3 +420,105 @@ class CloneTracking:
     groups: ArtifactRef | None
     cell_selection: ArtifactRef | None
     diagnostics: dict[str, Any]
+
+
+def group_clone_counts(
+    keys: pd.DataFrame, pair_groups: np.ndarray, pair_cells: np.ndarray
+) -> pd.DataFrame:
+    """One row per group of ``keys``: its name, cells with a clone and clones."""
+    n_groups = len(keys)
+    return pd.DataFrame(
+        {
+            "group": keys.index,
+            "n_cells": np.bincount(
+                pair_groups, weights=pair_cells, minlength=n_groups
+            ).astype(np.int64),
+            "n_clones": np.bincount(pair_groups, minlength=n_groups),
+        }
+    )
+
+
+def compute_overlap(clones: Any, groups: Any, *, strata: Any = None) -> CloneOverlap:
+    """Compare groups of cells by the clones they share, without a store.
+
+    The overlap is that of ``ds.clones.overlap``, which compares the groups
+    with the same code: for each pair of groups, the incidence indices,
+    which count shared clones, and the abundance indices, which weigh them
+    by their cells, as scRepertoire's ``clonalOverlap`` and immunarch's
+    ``repOverlap`` report them, and the share of each group's cells whose
+    clone the other holds. ``strata`` names key columns whose labels keep
+    groups apart, so only groups of one stratum are compared: to compare
+    clonotypes as ``ds.clones.overlap`` compares them, within each receptor
+    type, pass the cells' ``receptor_type`` as the last column of ``groups``
+    and ``strata="receptor_type"``.
+
+    Args:
+        clones: Each cell's clone label, indexed by cell ID, missing for a
+            cell without one, such as the ``clonotype`` column of
+            ``compute_clonotypes``.
+        groups: A Series of labels, named by its key column, or a DataFrame
+            of key columns, matched to the cells by their index.
+        strata: A key column of ``groups``, or several, whose labels keep
+            groups apart, or None to compare every pair of groups.
+
+    Returns:
+        Each group's cells and clones, one row per pair of groups compared,
+        and the groups' labels in ``group_keys``.
+
+    Raises:
+        TypeError: If an argument has the wrong type.
+        ValueError: If no cell has both a clone and a group, fewer than two
+            groups hold one, ``strata`` names a column that ``groups`` lacks,
+            no two groups share their strata, a column of the groups is
+            named twice, an index repeats a cell, or two groups get one name.
+    """
+    if groups is None:
+        raise TypeError("groups must be a pandas Series or DataFrame of labels")
+    columns = (strata,) if isinstance(strata, str) else strata
+    if columns is not None and (
+        not isinstance(columns, tuple | list)
+        or not all(isinstance(column, str) for column in columns)
+    ):
+        raise TypeError("strata must be a key column of groups, several, or None")
+    grouped = clone_groups(clones, groups)
+    unknown = [column for column in columns or () if column not in grouped.key_columns]
+    if unknown:
+        raise ValueError(
+            f"strata names {unknown}, which are not key columns of groups; they are "
+            f"{list(grouped.key_columns)}"
+        )
+    counted = grouped.groups >= 0
+    pair_groups, pair_codes, pair_cells = pair_counts(
+        grouped.groups[counted], grouped.clones[counted]
+    )
+    keys = grouped.keys
+    if len(pair_cells) == 0:
+        raise ValueError("No cell has both a clone and a group")
+    if len(keys) < 2:
+        raise ValueError("Overlap needs at least two groups of cells with a clone")
+    stratum_codes = (
+        np.asarray(keys.groupby(list(columns), sort=True).ngroup(), dtype=np.int64)
+        if columns
+        else None
+    )
+    if overlap_extent(len(keys), stratum_codes)[0] == 0:
+        raise ValueError(
+            f"No two groups share their labels in {list(columns or ())}, so no "
+            "pair of groups can be compared"
+        )
+    pairs = overlap_pairs(
+        pair_groups, pair_codes, pair_cells, len(keys), strata=stratum_codes
+    )
+    names = keys.index.to_numpy(dtype=object)
+    pairs.insert(0, "group_1", names[pairs.pop("first").to_numpy()])
+    pairs.insert(1, "group_2", names[pairs.pop("second").to_numpy()])
+    return CloneOverlap(
+        group_sizes=group_clone_counts(keys, pair_groups, pair_cells),
+        pairs=pairs,
+        group_keys=keys,
+        clones=None,
+        group_by=grouped.key_columns,
+        groups=None,
+        cell_selection=None,
+        diagnostics=grouped.diagnostics,
+    )

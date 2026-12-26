@@ -81,14 +81,15 @@ from ...utils.memory_budget import (
     fixed_text_bytes,
     object_array_bytes,
 )
-from .cell_barcodes import (
+from ...metadata.cell_barcodes import (
     BarcodeFile,
     CellBarcodeJoin,
     barcode_files,
+    files_text,
     unmatched_barcode_rules,
 )
 from .clone_artifacts import plan_clones, write_clones
-from .clone_steps import files_text, read_codes
+from .clone_steps import read_codes
 
 if TYPE_CHECKING:
     from ...readers.phylogeny import FileTrees, TreeFileLayout
