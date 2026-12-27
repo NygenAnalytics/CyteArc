@@ -210,6 +210,14 @@ class DataStoreMerge:
                   warning when they are fewer than a tenth of the union, and
                   refuses to merge when it keeps no feature of an assay that
                   has some.
+        require_overlap: Refuse to merge an RNA or ATAC assay, or gene
+                         activities, when no two sources share a feature of
+                         it, which usually means that they use different ID
+                         schemes for the same genes. False merges them, such
+                         as datasets of two species. Assays that measure a
+                         panel, such as antibodies, hashtags or CRISPR
+                         guides, merge either way, since two panels can
+                         share nothing.
 
     Merged counts use the common type of the source count dtypes, widened so
     that features summed by name cannot overflow it.
@@ -286,8 +294,10 @@ class DataStoreMerge:
         missing_assay_policy: MissingAssayPolicy = "zero_fill",
         feature_key: FeatureKey = "ids",
         features: FeatureSet = "union",
+        require_overlap: bool = True,
     ) -> None:
         overwrite = bool_argument(overwrite, "overwrite")
+        require_overlap = bool_argument(require_overlap, "require_overlap")
         reset_cell_filter = bool_argument(reset_cell_filter, "reset_cell_filter")
         validate_workspace_name(out_workspace)
         if len(datasets) < 2:
@@ -331,6 +341,7 @@ class DataStoreMerge:
         self.missingAssayPolicy = missing_assay_policy
         self.featureKey = feature_key
         self.features = features
+        self.requireOverlap = require_overlap
         self.policy = policy
         self.io = io
         self.resources = resolve_budget(
@@ -398,6 +409,8 @@ class DataStoreMerge:
         return [int(ds.cells.N) for ds in self.datasets]
 
     def _prepare_sources(self) -> None:
+        from ..assay.classification import is_genome_wide_assay_type
+
         if self._rowPlan is not None:
             return
         try:
@@ -441,7 +454,13 @@ class DataStoreMerge:
                         if source is not None
                     },
                 )
-                union = align_features(sources, self.names, key=self.featureKey)
+                union = align_features(
+                    sources,
+                    self.names,
+                    key=self.featureKey,
+                    require_overlap=self.requireOverlap
+                    and is_genome_wide_assay_type(self._assayTypes[assay_name]),
+                )
                 alignment = select_features(assay_name, union, self.features)
                 self._alignments[assay_name] = alignment
                 features_warning = (
