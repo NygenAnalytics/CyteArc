@@ -24,7 +24,7 @@ _PUBLIC_CLASS_METHODS = {
     ),
 }
 _PUBLIC_CLASS_SIGNATURE_DIGESTS = {
-    DataStoreMerge: "370a150c2ed417dccc3f847fbe8b55bc27895b10818e222a39d5470afca7a9ba",
+    DataStoreMerge: "d6cef80df5e3a278e136a45070925cdd56292e2873b009985bf77a010a917d06",
 }
 _FACADE_METHODS = {
     MergePlan: (),
