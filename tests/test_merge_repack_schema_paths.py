@@ -1639,20 +1639,85 @@ def test_three_panels_of_which_two_overlap_merge_with_no_antibody_in_all_three(
 
 
 @pytest.mark.parametrize("feature_key", ["ids", "names"])
-def test_merge_refuses_three_panels_that_share_no_antibody(tmp_path, feature_key):
+@pytest.mark.parametrize("panel", ["ADT", "HTO", "CRISPR", "ANTIGEN", "CUSTOM"])
+def test_merge_takes_three_panels_that_share_no_feature(tmp_path, panel, feature_key):
     panels = (["CD3", "CD4"], ["CD8"], ["CD14", "CD19"])
-    sources = [_panel_source({"RNA": _GENES, "ADT": panel}) for panel in panels]
+    sources = [_panel_source({"RNA": _GENES, panel: ids}) for ids in panels]
+    destination = str(tmp_path / "merged.zarr")
+
+    with _captured_warnings() as messages:
+        merger = DataStoreMerge(
+            sources, destination, ["a", "b", "c"], nthreads=1, feature_key=feature_key
+        )
+        plan = merger.plan()
+        merger.dump()
+    merged = next(item for item in plan.assays if item.assayName == panel)
+    assert (merged.assayType, merged.nFeatures) == (panel, 5)
+    assert merged.featureOverlapFraction == 0.0
+    assert messages == [
+        f"Assay '{panel}': 5 of the 5 merged features were not measured by every "
+        "source that holds the assay. Source 'a' lacks 3: 'CD8', 'CD14', 'CD19'. "
+        "Source 'b' lacks 4: 'CD3', 'CD4', 'CD14', 'CD19'. Source 'c' lacks 3: "
+        "'CD3', 'CD4', 'CD8'." + _record_ending("a")
+    ]
+    assert _rows_by_cell(destination, f"{panel}/counts") == {
+        "a__c0": [1, 2, 0, 0, 0],
+        "a__c1": [3, 4, 0, 0, 0],
+        "a__c2": [5, 6, 0, 0, 0],
+        "b__c0": [0, 0, 1, 0, 0],
+        "b__c1": [0, 0, 2, 0, 0],
+        "b__c2": [0, 0, 3, 0, 0],
+        "c__c0": [0, 0, 0, 1, 2],
+        "c__c1": [0, 0, 0, 3, 4],
+        "c__c2": [0, 0, 0, 5, 6],
+    }
+    record = getattr(_open(destination), panel).feats.to_pandas_dataframe(
+        ["ids", "measured_in_a", "measured_in_b", "measured_in_c"]
+    )
+    assert record.to_numpy().tolist() == [
+        ["CD3", True, False, False],
+        ["CD4", True, False, False],
+        ["CD8", False, True, False],
+        ["CD14", False, False, True],
+        ["CD19", False, False, True],
+    ]
+
+
+@pytest.mark.parametrize("feature_key", ["ids", "names"])
+@pytest.mark.parametrize("assay", ["RNA", "ATAC", "GeneActivity"])
+def test_merge_takes_sources_that_share_no_gene_or_peak_only_when_asked(
+    tmp_path, assay, feature_key
+):
+    # The sources share their antibodies, which does not make up for the genes.
+    sources = [
+        _panel_source({"RNA": _GENES, "ADT": ["CD3"], assay: ids})
+        for ids in (["human1", "human2"], ["mouse1"])
+    ]
     destination = tmp_path / "merged.zarr"
 
-    with pytest.raises(ValueError, match="No overlapping features found"):
-        DataStoreMerge(
-            sources,
-            str(destination),
-            ["a", "b", "c"],
-            nthreads=1,
-            feature_key=feature_key,
-        ).plan()
+    with pytest.raises(ValueError, match="No overlapping features found") as refused:
+        _merge(sources, str(destination), feature_key=feature_key).plan()
+    assert str(refused.value).endswith("pass require_overlap=False.")
+    assert ("feature_key='names'" in str(refused.value)) == (feature_key == "ids")
     assert not destination.exists()
+
+    _merge(
+        sources, str(destination), feature_key=feature_key, require_overlap=False
+    ).dump()
+    assert _rows_by_cell(str(destination), f"{assay}/counts") == {
+        "left__c0": [1, 2, 0],
+        "left__c1": [3, 4, 0],
+        "left__c2": [5, 6, 0],
+        "right__c0": [0, 0, 1],
+        "right__c1": [0, 0, 2],
+        "right__c2": [0, 0, 3],
+    }
+
+
+def test_merge_refuses_an_overlap_setting_that_is_no_boolean(tmp_path):
+    sources = [_panel_source({"RNA": _GENES}) for _ in range(2)]
+    with pytest.raises(TypeError, match="require_overlap"):
+        _merge(sources, str(tmp_path / "merged.zarr"), require_overlap="no")
 
 
 _MISSING_ADT = (

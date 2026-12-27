@@ -220,3 +220,13 @@ def is_rna_assay_type(name_or_type: str | type | Any) -> bool:
     if isinstance(name_or_type, type):
         return issubclass(name_or_type, RNAassay)
     return isinstance(name_or_type, RNAassay)
+
+
+def is_genome_wide_assay_type(assay_type: str) -> bool:
+    """Return True when an assay of the preset type measures genes or peaks.
+
+    Samples of one species share such features when they are annotated alike.
+    The other types measure a panel that each study chooses, such as
+    antibodies, hashtags or CRISPR guides, and two panels can share nothing.
+    """
+    return assay_type == "ATAC" or is_rna_assay_type(assay_type)

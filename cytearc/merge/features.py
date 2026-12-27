@@ -112,6 +112,10 @@ _NAME_HINT = (
     "example Ensembl IDs in one source and gene symbols in another), pass "
     "feature_key='names' to match features by name."
 )
+_OVERLAP_HINT = (
+    " To merge sources that measured different features, such as two species, pass "
+    "require_overlap=False."
+)
 
 
 def _source_keys(
@@ -166,7 +170,8 @@ def _merge_order_feats(
         and not any(count > 1 for count in source_presence.values())
     ):
         message = _NO_OVERLAP.format(kind="IDs" if key == "ids" else "names")
-        raise ValueError(message + (_NAME_HINT if key == "ids" else ""))
+        hint = _NAME_HINT if key == "ids" else ""
+        raise ValueError(message + hint + _OVERLAP_HINT)
     return ret_val
 
 
@@ -196,6 +201,7 @@ def align_features(
     ``key="ids"`` matches features by exact ID. ``key="names"`` matches them by
     name, uses each name as the merged ID, and sums features that share a name
     within one source. A missing source is ``None`` and maps no features.
+    ``require_overlap`` refuses sources of which no two share a feature.
     """
     source_present = tuple(assay is not None for assay in assays)
     with_features = [
