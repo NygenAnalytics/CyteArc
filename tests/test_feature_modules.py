@@ -361,13 +361,14 @@ def test_p_values_of_features_without_noise():
 
 
 def test_changing_profiles_controls_the_false_discovery_rate():
-    # Of four tests at 1%, the sorted p-values are held against 0.25%, 0.5%,
-    # 0.75% and 1%. The largest that passes, 0.74%, takes the smaller ones with
-    # it, 0.52% included, which its own threshold refuses.
-    p_values = np.array([0.0074, np.nan, 0.002, 0.9, 0.0052])
+    # Of five tests at 1%, the sorted p-values are held against 0.2%, 0.4%,
+    # 0.6%, 0.8% and 1%. The largest that passes, 0.58%, takes the smaller ones
+    # with it, 0.41% included, which its own threshold refuses. A rate of 5%
+    # would keep the 3% too.
+    p_values = np.array([0.0058, np.nan, 0.002, 0.9, 0.0041, 0.03])
 
     np.testing.assert_array_equal(
-        changing_profiles(p_values), [True, False, True, False, True]
+        changing_profiles(p_values), [True, False, True, False, True, False]
     )
     assert not changing_profiles(np.full(3, np.nan)).any()
 
@@ -535,7 +536,7 @@ def test_modules_of_few_or_equal_features():
     np.testing.assert_array_equal(distinct_modules(rising[None], 0.85), [1])
     # A module holds five features, however few there are.
     np.testing.assert_array_equal(
-        distinct_modules(np.array([rising, falling]), 0.85), [1, 1]
+        distinct_modules(np.repeat([rising, falling], 4, axis=0), 0.85), np.ones(8)
     )
     np.testing.assert_array_equal(
         distinct_modules(np.repeat([rising, falling], 5, axis=0), 0.85),
