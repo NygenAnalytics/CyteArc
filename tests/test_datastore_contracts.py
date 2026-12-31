@@ -179,10 +179,12 @@ _SIGNATURE_DIGESTS = {
     # pool, simulation_ratio, heterotypic_fraction, save_k, smoothing_t, and
     # normalize_scores; select_cells gained value. source_storage_options is
     # dict[str, Any] | None: a mount's source options, or a composite's by name.
-    # run_pseudotime_aggregation takes n_neighbors: int = 11 in place of
-    # n_neighbours. to_anndata gained the keyword-only cell_order: CellOrder =
+    # run_pseudotime_aggregation takes n_neighbors: int | None = None, 11 with a
+    # number of modules, in place of n_neighbours, n_clusters: int |
+    # Literal["auto"] = 10, and max_module_correlation: float | None = None.
+    # to_anndata gained the keyword-only cell_order: CellOrder =
     # "source", "source" or "stored".
-    DataStore: "55b3b942e808ec14cadda31bb0327e297c5b5968e9143cff18b256eb253e897c",
+    DataStore: "3377919db21ffeff18abbf600401b1d663242b9f3944d76653992cd223f60d53",
     # artifacts.prune_incomplete(*, dry_run: bool = True) -> list[str] was added.
     ArtifactAccessor: "6d4befabbbc91b00684038f44e0b3063905c84437587be0994c26370efa2570c",
 }

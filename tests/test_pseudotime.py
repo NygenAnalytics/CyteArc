@@ -2290,6 +2290,218 @@ def test_aggregation_min_exp_filter_failure_creates_no_artifact(
     assert _aggregation_artifacts(datastore) == before
 
 
+# The options of the aggregations that find their number of modules.
+_FOUND = {"window_size": 100, "chunk_size": 20, "n_clusters": "auto"}
+
+
+def test_aggregation_finds_modules_of_the_features_whose_profiles_repeat(
+    datastore, pseudotime_scoring, detected_features
+):
+    from scipy.stats import f as f_distribution
+    from scipy.stats import false_discovery_control
+
+    from cytearc.storage.artifacts import artifact_group
+    from cytearc.storage.selections import read_stored_selection_indices
+
+    ref = datastore.trajectory.aggregation(
+        pseudotime_scoring, features=detected_features, **_FOUND
+    )
+
+    group = artifact_group(datastore.zw, ref)
+    selected = np.asarray(group["feature_indices"][:], dtype=np.int64)
+    data = np.asarray(group["data"][:])
+    valid = np.asarray(group["valid_features"][:])
+    modules = np.asarray(group["feature_clusters"][:])
+
+    # The same test from the raw counts: each half's bins are the means of
+    # rolling means, and the noise's degrees of freedom are read off the
+    # covariance of the bins of unit noise.
+    scored = datastore.trajectory.load_pseudotime(pseudotime_scoring)
+    cells = read_stored_selection_indices(
+        datastore.zw,
+        scored.cell_selection,
+        kind="cell_selection",
+        scope="datastore",
+        assay=None,
+        table_path="cellData",
+    )[scored.valid]
+    order = np.argsort(scored.values[scored.valid], kind="stable")
+    counts = np.asarray(
+        datastore.RNA.rawData._backing.oindex[cells, selected], dtype=float
+    )[order]
+    cells = cells[order]
+    totals = np.asarray(datastore.cells.fetch_all("RNA_nCounts"), dtype=float)[cells]
+    values = float(datastore.RNA.sf) * counts / totals[:, None]
+
+    def half_profiles(matrix):
+        halves = []
+        for half in (matrix[0::2], matrix[1::2]):
+            # A centered window of an even width reaches one cell further on
+            # the right, where the window of pandas reaches it on the left.
+            smooth = (
+                pd.DataFrame(half[::-1])
+                .rolling(50, min_periods=1, center=True)
+                .mean()
+                .to_numpy()[::-1]
+            )
+            halves.append(np.stack([b.mean(0) for b in np.array_split(smooth, 20)]))
+        return halves
+
+    first, second = half_profiles(values)
+    first_unit, second_unit = half_profiles(np.eye(len(cells)))
+    noise = first_unit - second_unit
+    noise = noise - noise.mean(0)
+    spectrum = np.linalg.eigvalsh(noise @ noise.T)
+    degrees = spectrum.sum() ** 2 / np.square(spectrum).sum()
+    expressed = values.mean(0) > 1e-3
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratios = (first + second).var(0) / (first - second).var(0)
+    p_values = f_distribution.sf(ratios[expressed], degrees, degrees)
+    expected = np.zeros(len(selected), dtype=bool)
+    expected[expressed] = false_discovery_control(p_values) <= 0.01
+
+    np.testing.assert_array_equal(valid, expected)
+    assert 0 < valid.sum() < expressed.sum()
+    np.testing.assert_array_equal(data[~valid], 0.0)
+    np.testing.assert_array_equal(modules[~valid], -1)
+    count = modules.max()
+    assert count > 1
+    assert set(modules[valid]) == set(range(1, count + 1))
+    shapes = data[valid] - data[valid].mean(1, keepdims=True)
+    shapes /= shapes.std(1, keepdims=True)
+    averages = [
+        shapes[modules[valid] == number].mean(0) for number in range(1, count + 1)
+    ]
+    assert (np.corrcoef(averages) - np.eye(count)).max() <= 0.85
+
+
+def test_found_modules_are_loaded_and_grouped_without_the_features_left_out(
+    datastore, pseudotime_scoring, detected_features, tmp_path
+):
+    import shutil
+
+    from cytearc.datastore.datastore import DataStore
+    from cytearc.storage.artifacts import artifact_group
+
+    ref = datastore.trajectory.aggregation(
+        pseudotime_scoring, features=detected_features, **_FOUND
+    )
+
+    group = artifact_group(datastore.zw, ref)
+    valid = np.asarray(group["valid_features"][:])
+    loaded = datastore.trajectory.load_aggregation(ref)
+
+    assert not valid.all()
+    np.testing.assert_array_equal(
+        loaded.feature_indices, np.asarray(group["feature_indices"][:])[valid]
+    )
+    assert loaded.feature_clusters.min() == 1
+    # The other tests share the store, which must not gain an assay.
+    shutil.copytree(datastore.zarr_loc, tmp_path / "copy.zarr")
+    copied = DataStore(str(tmp_path / "copy.zarr"), default_assay="RNA")
+    copied.add_grouped_assay(ref, assay_label="FOUND_MODULES")
+    assert copied.FOUND_MODULES.feats.N == loaded.feature_clusters.max()
+
+
+def test_found_modules_are_reused_for_the_same_limit_only(
+    datastore, pseudotime_scoring, detected_features
+):
+    def aggregate(**options):
+        return datastore.trajectory.aggregation(
+            pseudotime_scoring, features=detected_features, **{**_FOUND, **options}
+        )
+
+    found = aggregate()
+
+    # The default limit is recorded by its value.
+    assert aggregate(max_module_correlation=0.85) == found
+    parameters = datastore.artifacts.inspect(found).provenance["parameters"]
+    assert parameters["max_module_correlation"] == 0.85
+    assert parameters["n_neighbours"] is None
+    finer = aggregate(max_module_correlation=0.95)
+    assert finer != found
+    assert (
+        datastore.trajectory.load_aggregation(finer).feature_clusters.max()
+        > datastore.trajectory.load_aggregation(found).feature_clusters.max()
+    )
+
+
+def test_a_number_of_modules_keeps_the_record_that_earlier_releases_saved(
+    datastore, pseudotime_scoring, few_features
+):
+    options = {"features": few_features, "window_size": 50, "chunk_size": 10}
+    default = datastore.trajectory.aggregation(
+        pseudotime_scoring, n_clusters=3, **options
+    )
+
+    assert default == datastore.trajectory.aggregation(
+        pseudotime_scoring, n_clusters=3, n_neighbors=11, **options
+    )
+    parameters = datastore.artifacts.inspect(default).provenance["parameters"]
+    assert parameters["n_neighbours"] == 11
+    assert "max_module_correlation" not in parameters
+
+
+@pytest.mark.parametrize(
+    ("options", "error", "message"),
+    [
+        ({"n_neighbors": 11}, ValueError, "n_neighbors is only valid when n_clusters"),
+        ({"ann_params": {}}, ValueError, "ann_params is only valid when n_clusters"),
+        ({"n_clusters": "best"}, ValueError, "an integer or 'auto', not 'best'"),
+        ({"n_clusters": 3.0}, TypeError, "n_clusters must be an integer or 'auto'"),
+        ({"n_clusters": True}, TypeError, "n_clusters must be an integer or 'auto'"),
+        ({"n_clusters": 0}, ValueError, "n_clusters must be at least 1"),
+        (
+            {"n_clusters": 3, "max_module_correlation": 0.85},
+            ValueError,
+            "only valid when n_clusters='auto'",
+        ),
+        ({"max_module_correlation": 1.0}, ValueError, "must be less than 1.0"),
+        ({"max_module_correlation": 0}, ValueError, "must be greater than 0.0"),
+        ({"max_module_correlation": "0.9"}, TypeError, "must be a real number"),
+        ({"nan_cluster_value": 40}, ValueError, "nan_cluster_value must be below 1"),
+        ({"chunk_size": 2}, ValueError, "at least 3 bins; chunk_size gives 2"),
+        ({"chunk_size": 450}, ValueError, "at least 900 cells for 450 bins"),
+        ({"min_exp": 1e12}, ValueError, "Only 0 of 40 selected features .* 0 of them"),
+    ],
+)
+def test_aggregation_refuses_settings_that_cannot_find_modules(
+    datastore, pseudotime_scoring, few_features, options, error, message
+):
+    before = _aggregation_artifacts(datastore)
+
+    with pytest.raises(error, match=message):
+        datastore.trajectory.aggregation(
+            pseudotime_scoring, features=few_features, **{**_FOUND, **options}
+        )
+
+    assert _aggregation_artifacts(datastore) == before
+
+
+def test_aggregation_charges_finding_modules_to_its_memory_budget(
+    datastore, pseudotime_scoring, few_features, monkeypatch
+):
+    import cytearc.datastore._operations.trajectory as operations
+    from cytearc.utils.memory_budget import MemoryBudgetError
+
+    before = _aggregation_artifacts(datastore)
+    charged = []
+
+    def modules_bytes(*args):
+        charged.append(args)
+        return 1 << 50
+
+    monkeypatch.setattr(operations, "_distinct_modules_bytes_impl", modules_bytes)
+
+    with pytest.raises(MemoryBudgetError):
+        datastore.trajectory.aggregation(
+            pseudotime_scoring, features=few_features, **_FOUND, invalidate_cache=True
+        )
+
+    assert charged == [(40, 20)]
+    assert _aggregation_artifacts(datastore) == before
+
+
 @pytest.mark.slow
 def test_aggregation_and_marker_search_complete_within_a_small_budget(tmp_path):
     from scipy.sparse import random as sparse_random

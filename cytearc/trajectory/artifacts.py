@@ -26,6 +26,7 @@ from .parameters import (
     AGGREGATION_ANN_PARAMETER_NAMES,
     AGGREGATION_ANN_STATIC_PARAMETER_NAMES,
     label_parameters,
+    module_correlation,
     real_parameter,
     require_exact_record_keys,
 )
@@ -263,22 +264,55 @@ def validate_resolved_ann_parameters(
     return validated
 
 
+def _aggregation_module_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
+    """Check the recorded settings of an aggregation's modules, a number or ``"auto"``."""
+    if parameters["n_clusters"] != "auto":
+        return {
+            "n_neighbours": integer_argument(
+                parameters["n_neighbours"],
+                "n_neighbours",
+                minimum=1,
+            ),
+            "n_clusters": integer_argument(
+                parameters["n_clusters"],
+                "n_clusters",
+                minimum=1,
+            ),
+            "ann_params": _ann_parameters(parameters["ann_params"]),
+        }
+    if parameters["n_neighbours"] is not None or parameters["ann_params"] != {}:
+        raise ValueError("n_clusters='auto' records no neighbor graph")
+    return {
+        "n_neighbours": None,
+        "n_clusters": "auto",
+        "ann_params": {},
+        "max_module_correlation": module_correlation(
+            parameters["max_module_correlation"]
+        ),
+    }
+
+
 def validate_aggregation_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
     require_exact_record_keys(
         parameters,
-        AGGREGATION_PARAMETERS,
+        AGGREGATION_PARAMETERS | {"max_module_correlation"}
+        if parameters.get("n_clusters") == "auto"
+        else AGGREGATION_PARAMETERS,
         "Pseudotime-aggregation parameters",
     )
-    n_clusters = integer_argument(
-        parameters["n_clusters"],
-        "n_clusters",
-        minimum=1,
-    )
+    modules = _aggregation_module_parameters(parameters)
+    n_clusters = modules["n_clusters"]
     nan_cluster_value = integer_argument(
         parameters["nan_cluster_value"],
         "nan_cluster_value",
     )
-    if 1 <= nan_cluster_value <= n_clusters:
+    if n_clusters == "auto":
+        if nan_cluster_value >= 1:
+            raise ValueError(
+                "nan_cluster_value must be below 1 when n_clusters='auto', which "
+                "numbers any number of modules from 1"
+            )
+    elif 1 <= nan_cluster_value <= n_clusters:
         raise ValueError("nan_cluster_value conflicts with assigned cluster labels")
     return {
         "normalization": _normalization_parameters(parameters["normalization"]),
@@ -299,13 +333,7 @@ def validate_aggregation_parameters(parameters: Mapping[str, Any]) -> dict[str, 
         ),
         "smoothen": bool_argument(parameters["smoothen"], "smoothen"),
         "z_scale": bool_argument(parameters["z_scale"], "z_scale"),
-        "n_neighbours": integer_argument(
-            parameters["n_neighbours"],
-            "n_neighbours",
-            minimum=1,
-        ),
-        "n_clusters": n_clusters,
-        "ann_params": _ann_parameters(parameters["ann_params"]),
+        **modules,
         "nan_cluster_value": nan_cluster_value,
     }
 
@@ -950,8 +978,8 @@ def aggregation_payload_is_valid(
     n_features: int,
     selected_features: np.ndarray,
     n_bins: int,
-    n_clusters: int,
-    n_neighbors: int,
+    n_clusters: int | str,
+    n_neighbors: int | None,
     nan_cluster_value: int,
     ann_params: Mapping[str, Any],
     expected_input_fingerprints: Sequence[str],
@@ -962,12 +990,14 @@ def aggregation_payload_is_valid(
     """Check a stored aggregation payload against the selected features.
 
     ``selected_features`` are the indices of a feature selection, so they
-    increase strictly and are smaller than ``n_features``.
+    increase strictly and are smaller than ``n_features``. The modules of
+    ``n_clusters="auto"`` number their labels from 1 without a gap.
     """
-    try:
-        ann_params = validate_resolved_ann_parameters(ann_params, dim=n_bins)
-    except (TypeError, ValueError):
-        return False
+    if n_clusters != "auto":
+        try:
+            ann_params = validate_resolved_ann_parameters(ann_params, dim=n_bins)
+        except (TypeError, ValueError):
+            return False
     if set(group.attrs) != _AGGREGATION_ATTRIBUTES:
         return False
     if not payload_fingerprint_matches(group, AGGREGATION_PAYLOAD):
@@ -1060,6 +1090,8 @@ def aggregation_payload_is_valid(
         for array in (data_array, indices_array, valid_array, clusters_array)
     )
     valid_count = 0
+    most_modules = n_selected if isinstance(n_clusters, str) else n_clusters
+    found: set[int] = set()
     for start in range(0, n_selected, selected_block_rows):
         stop = min(start + selected_block_rows, n_selected)
         feature_indices = np.asarray(indices_array[start:stop], dtype=np.int64)
@@ -1074,11 +1106,18 @@ def aggregation_payload_is_valid(
             or np.any(data[~valid] != 0.0)
             or np.any(clusters[~valid] != nan_cluster_value)
             or np.any(clusters[valid] < 1)
-            or np.any(clusters[valid] > n_clusters)
+            or np.any(clusters[valid] > most_modules)
         ):
             return False
-    if (
-        valid_count < 2
+        if isinstance(n_clusters, str):
+            found.update(np.unique(clusters[valid]).tolist())
+    if valid_count < 2:
+        return False
+    if isinstance(n_clusters, str):
+        if len(found) != max(found):
+            return False
+    elif (
+        n_neighbors is None
         or not 1 <= n_neighbors < valid_count
         or not 1 <= n_clusters <= valid_count
     ):

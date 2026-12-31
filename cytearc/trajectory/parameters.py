@@ -29,6 +29,11 @@ AGGREGATION_ANN_CALL_PARAMETER_NAMES = (
 AGGREGATION_ANN_PARAMETER_NAMES = (
     AGGREGATION_ANN_CALL_PARAMETER_NAMES | AGGREGATION_HNSW_PARAMETER_NAMES
 )
+# The neighbors of each feature in the graph of the feature modules, and the
+# highest correlation between the averages of two modules that
+# n_clusters="auto" finds, when a call leaves them unset.
+AGGREGATION_NEIGHBORS = 11
+MAX_MODULE_CORRELATION = 0.85
 # The potentials that a pseudotime records as its method. A record without a
 # method comes from a release before 1.4.0, which computed the truncated one.
 PSEUDOTIME_METHODS = ("untruncated", "truncated")
@@ -89,6 +94,77 @@ def resolve_aggregation_ann_params(
         raise ValueError("ann_params.dim must match the effective bin count")
     resolved["dim"] = dim
     return resolved
+
+
+def aggregation_module_settings(
+    *,
+    n_clusters: object,
+    n_neighbors: object,
+    ann_params: Mapping[str, Any] | None,
+    max_module_correlation: object,
+) -> dict[str, Any]:
+    """Return the settings of a pseudotime aggregation's modules as its record holds them.
+
+    A number of modules cuts a graph of each feature's ``n_neighbors``
+    nearest features, 11 when None, by the distance that ``ann_params``
+    names. ``"auto"`` finds the number by ``max_module_correlation``, 0.85
+    when None, and uses neither a graph nor its distance. A setting of the
+    other way is refused rather than ignored.
+
+    Raises:
+        TypeError: If ``n_clusters`` is neither an integer nor text, or
+            another setting has the wrong type.
+        ValueError: If ``n_clusters`` is text other than ``"auto"``, a setting
+            is out of range, or it belongs to the other way.
+    """
+    if not isinstance(n_clusters, str):
+        if max_module_correlation is not None:
+            raise ValueError(
+                "max_module_correlation is only valid when n_clusters='auto'"
+            )
+        if isinstance(n_clusters, bool | np.bool_) or not isinstance(
+            n_clusters, int | np.integer
+        ):
+            raise TypeError("n_clusters must be an integer or 'auto'")
+        return {
+            "n_clusters": n_clusters,
+            "n_neighbours": integer_argument(
+                AGGREGATION_NEIGHBORS if n_neighbors is None else n_neighbors,
+                "n_neighbors",
+                minimum=1,
+            ),
+            "ann_params": requested_ann_params(ann_params),
+        }
+    if n_clusters != "auto":
+        raise ValueError(f"n_clusters must be an integer or 'auto', not {n_clusters!r}")
+    for name, value in (("n_neighbors", n_neighbors), ("ann_params", ann_params)):
+        if value is not None:
+            raise ValueError(
+                f"{name} is only valid when n_clusters is a number, because "
+                "n_clusters='auto' builds no neighbor graph"
+            )
+    return {
+        "n_clusters": "auto",
+        "n_neighbours": None,
+        "ann_params": {},
+        "max_module_correlation": module_correlation(
+            MAX_MODULE_CORRELATION
+            if max_module_correlation is None
+            else max_module_correlation
+        ),
+    }
+
+
+def module_correlation(value: object) -> float:
+    """Return the highest correlation of two modules' averages, between 0 and 1."""
+    return real_parameter(
+        value,
+        "max_module_correlation",
+        minimum=0.0,
+        maximum=1.0,
+        minimum_open=True,
+        maximum_open=True,
+    )
 
 
 def require_exact_record_keys(
