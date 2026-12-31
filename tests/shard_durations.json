@@ -153,6 +153,7 @@
   "tests/test_fate_mapping.py": 2.9,
   "tests/test_feat_utils.py": 11.7,
   "tests/test_feature_mapping_metric_contracts.py": 0.0,
+  "tests/test_feature_modules.py": 46.8,
   "tests/test_feature_operation_paths.py": 5.4,
   "tests/test_feature_ops_helpers.py": 0.0,
   "tests/test_feature_selection_contract_edge_coverage.py": 0.2,
