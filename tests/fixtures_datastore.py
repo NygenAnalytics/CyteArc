@@ -380,6 +380,13 @@ def pseudotime_markers(datastore, pseudotime_scoring, detected_features):
 
 
 @pytest.fixture(scope="session")
+def pseudotime_shape_markers(datastore, pseudotime_scoring, detected_features):
+    return datastore.trajectory.markers(
+        pseudotime_scoring, features=detected_features, method="any_shape"
+    )
+
+
+@pytest.fixture(scope="session")
 def pseudotime_aggregation(datastore, pseudotime_scoring, detected_features):
     result = datastore.trajectory.aggregation(
         pseudotime_scoring,

@@ -666,13 +666,16 @@ def test_aggregation_logs_the_configured_normalizer(
     )
 
 
+@pytest.mark.parametrize("fixture", ["pseudotime_markers", "pseudotime_shape_markers"])
 def test_marker_loader_rejects_each_tampered_record(
+    request,
     datastore,
-    pseudotime_markers,
     detected_features,
+    fixture,
 ):
     from cytearc.storage.artifacts import artifact_group
 
+    pseudotime_markers = request.getfixturevalue(fixture)
     with pytest.raises(TypeError, match="ref must be an ArtifactRef"):
         datastore.trajectory.load_markers("markers")
     with pytest.raises(ValueError, match="assay-scoped pseudotime_markers"):
@@ -686,6 +689,12 @@ def test_marker_loader_rejects_each_tampered_record(
                 "parameters",
                 "min_cells",
                 0,
+                "parameters do not match the required contract",
+            ),
+            (
+                "parameters",
+                "association_method",
+                "spearman",
                 "parameters do not match the required contract",
             ),
             (

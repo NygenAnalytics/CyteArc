@@ -35,6 +35,13 @@ def lineage_markers(datastore, lineage_fate, mark_hvgs):
 
 
 @pytest.fixture(scope="session")
+def lineage_shape_markers(datastore, lineage_fate, mark_hvgs):
+    return datastore.trajectory.lineage_markers(
+        lineage_fate, features=mark_hvgs, method="any_shape"
+    )
+
+
+@pytest.fixture(scope="session")
 def lineage_drivers(datastore, lineage_fate, mark_hvgs):
     return datastore.trajectory.drivers(lineage_fate, features=mark_hvgs)
 

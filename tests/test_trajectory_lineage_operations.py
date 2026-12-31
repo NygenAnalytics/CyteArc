@@ -48,6 +48,7 @@ from cytearc.trajectory.artifacts import (
     LINEAGE_CURVE_PAYLOAD,
     LINEAGE_DRIVER_PAYLOAD,
     LINEAGE_MARKER_PAYLOAD,
+    LINEAGE_MARKER_SEARCHES,
     LINEAGE_TREE_PAYLOAD,
 )
 from cytearc.trajectory.curves import (
@@ -56,6 +57,7 @@ from cytearc.trajectory.curves import (
     project_onto_curve,
 )
 from cytearc.trajectory import build_cluster_tree
+from cytearc.trajectory.lineage_changes import lineage_noise_bytes
 from cytearc.trajectory.lineage_tree import (
     cluster_distances,
     cluster_moments,
@@ -259,10 +261,12 @@ def test_feature_analyses_charge_their_features_beside_the_graph_load(
     monkeypatch,
     pseudotime_scoring,
     pseudotime_markers,
+    pseudotime_shape_markers,
     pseudotime_aggregation,
     detected_features,
     lineage_fate,
     lineage_markers,
+    lineage_shape_markers,
     lineage_drivers,
     lineage_aggregation,
     mark_hvgs,
@@ -295,8 +299,17 @@ def test_feature_analyses_charge_their_features_beside_the_graph_load(
         "markers": lambda: trajectory.markers(
             pseudotime_scoring, features=detected_features, invalidate_cache=True
         ),
+        "shape_markers": lambda: trajectory.markers(
+            pseudotime_scoring,
+            features=detected_features,
+            method="any_shape",
+            invalidate_cache=True,
+        ),
         "lineage_markers": lambda: trajectory.lineage_markers(
             lineage_fate, features=mark_hvgs, invalidate_cache=True
+        ),
+        "lineage_shape_markers": lambda: trajectory.lineage_markers(
+            lineage_fate, features=mark_hvgs, method="any_shape", invalidate_cache=True
         ),
         "drivers": lambda: trajectory.drivers(
             lineage_fate, features=mark_hvgs, invalidate_cache=True
@@ -307,43 +320,56 @@ def test_feature_analyses_charge_their_features_beside_the_graph_load(
     }
     assert {name: refused(call).needed_bytes for name, call in computing.items()} == {
         "markers": pseudotime.needed_bytes + detected,
+        "shape_markers": pseudotime.needed_bytes + detected,
         "lineage_markers": fate.needed_bytes + hvgs,
+        "lineage_shape_markers": fate.needed_bytes + hvgs,
         "drivers": fate.needed_bytes + hvgs,
         "lineage_aggregation": fate.needed_bytes + hvgs,
     }
-    loaders = {
-        "Loading pseudotime markers": (
-            lambda: trajectory.load_markers(pseudotime_markers),
-            pseudotime_markers,
-            pseudotime.needed_bytes + detected,
-            n_detected,
+    loaders = [
+        *(
+            (
+                "Loading pseudotime markers",
+                lambda ref=ref: trajectory.load_markers(ref),
+                ref,
+                pseudotime.needed_bytes + detected,
+                n_detected,
+            )
+            for ref in (pseudotime_markers, pseudotime_shape_markers)
         ),
-        "Loading a pseudotime aggregation": (
+        (
+            "Loading a pseudotime aggregation",
             lambda: trajectory.load_aggregation(pseudotime_aggregation),
             pseudotime_aggregation,
             pseudotime.needed_bytes + detected,
             n_detected,
         ),
-        "Loading lineage markers": (
-            lambda: trajectory.load_lineage_markers(lineage_markers),
-            lineage_markers,
-            fate.needed_bytes + hvgs,
-            n_hvgs,
+        *(
+            (
+                "Loading lineage markers",
+                lambda ref=ref: trajectory.load_lineage_markers(ref),
+                ref,
+                fate.needed_bytes + hvgs,
+                n_hvgs,
+            )
+            for ref in (lineage_markers, lineage_shape_markers)
         ),
-        "Loading lineage drivers": (
+        (
+            "Loading lineage drivers",
             lambda: trajectory.load_drivers(lineage_drivers),
             lineage_drivers,
             fate.needed_bytes + hvgs,
             n_hvgs,
         ),
-        "Loading a lineage aggregation": (
+        (
+            "Loading a lineage aggregation",
             lambda: trajectory.load_lineage_aggregation(lineage_aggregation),
             lineage_aggregation,
             fate.needed_bytes + hvgs,
             n_hvgs,
         ),
-    }
-    for work, (call, ref, graph_only, n_features) in loaders.items():
+    ]
+    for work, call, ref, graph_only, n_features in loaders:
         reads.clear()
         refusal = refused(call)
         # The loader's refusal names its saved table, whose check reads the
@@ -463,24 +489,45 @@ def test_a_feature_analysis_computed_anew_is_not_refused_once_it_has_computed(
     monkeypatch.setattr(artifact_writer, "validate_artifact_payload", validated)
     fresh = {"invalidate_cache": True}
     trajectory = datastore.trajectory
-    calls = {
-        "pseudotime_markers": lambda: trajectory.markers(
-            pseudotime_scoring, features=few, **fresh
+    calls = [
+        (
+            "pseudotime_markers",
+            lambda: trajectory.markers(pseudotime_scoring, features=few, **fresh),
         ),
-        "pseudotime_aggregation": lambda: trajectory.aggregation(
-            pseudotime_scoring, features=few, n_clusters=2, n_neighbors=3, **fresh
+        (
+            "pseudotime_markers",
+            lambda: trajectory.markers(
+                pseudotime_scoring, features=few, method="any_shape", **fresh
+            ),
         ),
-        "lineage_markers": lambda: trajectory.lineage_markers(
-            lineage_fate, features=few, **fresh
+        (
+            "pseudotime_aggregation",
+            lambda: trajectory.aggregation(
+                pseudotime_scoring, features=few, n_clusters=2, n_neighbors=3, **fresh
+            ),
         ),
-        "lineage_drivers": lambda: trajectory.drivers(
-            lineage_fate, features=few, **fresh
+        (
+            "lineage_markers",
+            lambda: trajectory.lineage_markers(lineage_fate, features=few, **fresh),
         ),
-        "lineage_aggregation": lambda: trajectory.lineage_aggregation(
-            lineage_fate, features=few, n_clusters=2, n_neighbors=3, **fresh
+        (
+            "lineage_markers",
+            lambda: trajectory.lineage_markers(
+                lineage_fate, features=few, method="any_shape", **fresh
+            ),
         ),
-    }
-    for kind, call in calls.items():
+        (
+            "lineage_drivers",
+            lambda: trajectory.drivers(lineage_fate, features=few, **fresh),
+        ),
+        (
+            "lineage_aggregation",
+            lambda: trajectory.lineage_aggregation(
+                lineage_fate, features=few, n_clusters=2, n_neighbors=3, **fresh
+            ),
+        ),
+    ]
+    for kind, call in calls:
         saved = _artifacts_of(datastore, kind)
         # Each refusal names a budget, which runs the call or at which a
         # later step refuses and names more, before the call computes.
@@ -559,10 +606,12 @@ def test_feature_analysis_loaders_run_within_the_budget_they_name(
     datastore,
     pseudotime_scoring,
     pseudotime_markers,
+    pseudotime_shape_markers,
     pseudotime_aggregation,
     detected_features,
     lineage_fate,
     lineage_markers,
+    lineage_shape_markers,
     lineage_drivers,
     lineage_aggregation,
     mark_hvgs,
@@ -585,8 +634,10 @@ def test_feature_analysis_loaders_run_within_the_budget_they_name(
     store = DataStore(str(tmp_path / "store.zarr"), default_assay="RNA")
     saved = (
         pseudotime_markers,
+        pseudotime_shape_markers,
         pseudotime_aggregation,
         lineage_markers,
+        lineage_shape_markers,
         lineage_drivers,
         lineage_aggregation,
     )
@@ -603,12 +654,18 @@ def test_feature_analysis_loaders_run_within_the_budget_they_name(
     ]
     calls = {
         "load_markers": lambda: trajectory.load_markers(pseudotime_markers),
+        "load_markers in any shape": lambda: trajectory.load_markers(
+            pseudotime_shape_markers
+        ),
         "load_aggregation": lambda: trajectory.load_aggregation(pseudotime_aggregation),
         "pseudotime_heatmap": lambda: store.plots.pseudotime_heatmap(
             aggregation=pseudotime_aggregation, show=False
         ).close(),
         "load_lineage_markers": lambda: trajectory.load_lineage_markers(
             lineage_markers
+        ),
+        "load_lineage_markers in any shape": lambda: trajectory.load_lineage_markers(
+            lineage_shape_markers
         ),
         "load_drivers": lambda: trajectory.load_drivers(lineage_drivers),
         "load_lineage_aggregation": lambda: trajectory.load_lineage_aggregation(
@@ -623,6 +680,9 @@ def test_feature_analysis_loaders_run_within_the_budget_they_name(
         "reused markers": lambda: trajectory.markers(
             pseudotime_scoring, features=detected_features
         ),
+        "reused markers in any shape": lambda: trajectory.markers(
+            pseudotime_scoring, features=detected_features, method="any_shape"
+        ),
         "reused aggregation": lambda: trajectory.aggregation(
             pseudotime_scoring,
             features=detected_features,
@@ -632,6 +692,9 @@ def test_feature_analysis_loaders_run_within_the_budget_they_name(
         ),
         "reused lineage_markers": lambda: trajectory.lineage_markers(
             lineage_fate, features=mark_hvgs
+        ),
+        "reused lineage_markers in any shape": lambda: trajectory.lineage_markers(
+            lineage_fate, features=mark_hvgs, method="any_shape"
         ),
         "reused drivers": lambda: trajectory.drivers(lineage_fate, features=mark_hvgs),
         "reused lineage_aggregation": lambda: trajectory.lineage_aggregation(
@@ -689,9 +752,21 @@ def test_loaders_of_analyses_of_every_expressed_feature_run_within_the_budget_th
                 chunk_size=10,
             ),
         ),
+        "load_shape_markers": (
+            trajectory.load_markers,
+            trajectory.markers(
+                pseudotime_scoring, features=features, method="any_shape"
+            ),
+        ),
         "load_lineage_markers": (
             trajectory.load_lineage_markers,
             trajectory.lineage_markers(lineage_fate, features=features),
+        ),
+        "load_lineage_shape_markers": (
+            trajectory.load_lineage_markers,
+            trajectory.lineage_markers(
+                lineage_fate, features=features, method="any_shape"
+            ),
         ),
         "load_drivers": (
             trajectory.load_drivers,
@@ -1178,6 +1253,9 @@ def test_lineage_streams_reserve_the_arrays_their_callers_hold(
     monkeypatch.setattr(assay_type, "iter_normed_feature_wise", recording)
     # Parameters of their own make new results without touching the shared ones.
     datastore.trajectory.lineage_markers(lineage_fate, features=mark_hvgs, min_cells=9)
+    datastore.trajectory.lineage_markers(
+        lineage_fate, features=mark_hvgs, min_cells=9, method="any_shape", lineages=[3]
+    )
     datastore.trajectory.drivers(lineage_fate, features=mark_hvgs, min_cells=9)
     datastore.trajectory.lineage_aggregation(
         lineage_fate, features=mark_hvgs, n_bins=11, n_clusters=5
@@ -1186,10 +1264,16 @@ def test_lineage_streams_reserve_the_arrays_their_callers_hold(
     scored = _scored(datastore, lineage_fate)
     probabilities = scored["fate"].values.nbytes
     weights = scored["weights"].nbytes
-    markers, drivers, aggregation = reserved
+    markers, shapes, drivers, aggregation = reserved
     # The fate probabilities and the cells' weights stay allocated, and the
     # correlations also hold their regressors and a centered copy of them.
     assert markers >= probabilities + 3 * weights
+    # A test along one lineage holds the weights of all, in the order of the
+    # cells and as an operator, and what it needs of each feature.
+    features = _feature_indices(datastore, mark_hvgs)
+    assert shapes >= probabilities + weights + lineage_noise_bytes(
+        len(features), len(scored["cells"]), len(LINEAGE_SINKS), 1, 50
+    )
     assert drivers >= probabilities + weights
     assert aggregation >= probabilities + weights
 
@@ -1755,6 +1839,10 @@ def test_lineage_producers_refuse_read_only_stores(
     trajectory = read_only.trajectory
     with pytest.raises(PermissionError, match="run_lineage_marker_search"):
         trajectory.lineage_markers(lineage_fate, features=mark_hvgs, min_cells=3)
+    with pytest.raises(PermissionError, match="run_lineage_marker_search"):
+        trajectory.lineage_markers(
+            lineage_fate, features=mark_hvgs, min_cells=3, method="any_shape"
+        )
     with pytest.raises(PermissionError, match="run_lineage_driver_search"):
         trajectory.drivers(lineage_fate, features=mark_hvgs, min_cells=3)
     with pytest.raises(PermissionError, match="run_lineage_aggregation"):
@@ -1803,6 +1891,10 @@ def test_loaders_refuse_wrong_types_kinds_and_missing_artifacts(
 
 _FEATURE_LOADERS = {
     "lineage_markers": ("load_lineage_markers", LINEAGE_MARKER_PAYLOAD),
+    "lineage_shape_markers": (
+        "load_lineage_markers",
+        LINEAGE_MARKER_SEARCHES["any_shape"].payload,
+    ),
     "lineage_drivers": ("load_drivers", LINEAGE_DRIVER_PAYLOAD),
     "lineage_aggregation": ("load_lineage_aggregation", LINEAGE_AGGREGATION_PAYLOAD),
 }
@@ -1880,6 +1972,7 @@ def test_feature_loaders_report_other_failures_as_they_are(
     ("fixture", "name"),
     [
         ("lineage_markers", "r_value"),
+        ("lineage_shape_markers", "log2_fold_change"),
         ("lineage_drivers", "ci_low"),
         ("lineage_aggregation", "lineage_weight"),
     ],
@@ -1893,6 +1986,32 @@ def test_feature_loaders_refuse_changed_payloads(request, datastore, fixture, na
         getattr(datastore.trajectory, loader)(
             _forged(datastore, ref, payload=payload, arrays={name: values})
         )
+
+
+def test_the_marker_loader_refuses_a_record_of_the_other_method(
+    datastore, lineage_markers, lineage_shape_markers
+):
+    methods = {
+        lineage_markers: LINEAGE_MARKER_SEARCHES["correlation"],
+        lineage_shape_markers: LINEAGE_MARKER_SEARCHES["any_shape"],
+    }
+    for ref, other in ((lineage_markers, 1), (lineage_shape_markers, 0)):
+        # The record of one method over the arrays of the other.
+        parameters = {
+            name: value
+            for name, value in _record(datastore, ref)["parameters"].items()
+            if name not in methods[ref].methods
+        }
+        claimed = list(methods.values())[other].methods
+        with pytest.raises(ValueError, match="payload is invalid"):
+            datastore.trajectory.load_lineage_markers(
+                _forged(
+                    datastore,
+                    ref,
+                    payload=methods[ref].payload,
+                    provenance={"parameters": {**parameters, **claimed}},
+                )
+            )
 
 
 def test_driver_loader_recounts_its_cells(datastore, lineage_drivers):
