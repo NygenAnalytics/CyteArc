@@ -113,7 +113,6 @@ from ...trajectory.feature_modules import (
     distinct_modules_bytes as _distinct_modules_bytes_impl,
 )
 from ...trajectory.feature_changes import (
-    MIN_PROFILE_BINS,
     ProfileChanges,
     require_profile_bins as _require_profile_bins_impl,
 )
@@ -5668,8 +5667,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         Raises:
             UnmeasuredCellsError: If the assay did not measure a valid pseudotime cell.
             ValueError: If ``method`` is neither ``"correlation"`` nor
-                ``"any_shape"``, or ``"any_shape"`` has fewer than three
-                scored cells to compare.
+                ``"any_shape"``.
         """
         invalidate_cache = bool_argument(invalidate_cache, "invalidate_cache")
         search = _marker_search(_MARKER_SEARCHES, method)
@@ -5723,11 +5721,6 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         )
         feature_index = axes.feature_indices
         n_cells = len(axes.cell_indices)
-        if method == "any_shape" and n_cells < MIN_PROFILE_BINS:
-            raise ValueError(
-                f"method='any_shape' needs at least {MIN_PROFILE_BINS} scored cells, "
-                f"got {n_cells}"
-            )
         logger.info(
             f"Pseudotime markers: "
             f"{'correlating' if method == 'correlation' else 'testing'} features "

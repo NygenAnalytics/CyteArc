@@ -5,17 +5,23 @@ genes planted that change along one end, along both or nowhere. What they save
 is compared with what the counts of the cells give.
 """
 
+import gc
+import tracemalloc
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from cytearc.storage.artifacts import artifact_group
+from cytearc.storage.budget import ResourceBudget
 from cytearc.trajectory.feature_changes import ProfileChanges
 from cytearc.trajectory.lineage_changes import (
     lineage_profile_changes,
     lineage_weights,
     stream_lineage_noise,
 )
+from cytearc.utils.memory_budget import MemoryBudgetError
+from tests.memory_helpers import held_within_charge
 from tests.simulated_lineages import KINDS, LINEAGES, SimulatedLineages
 
 _STATISTICS = [
@@ -340,6 +346,59 @@ def test_each_method_keeps_its_own_result(simulated_lineages, lineages):
     )
     assert fresh != shape
     pd.testing.assert_frame_equal(load(fresh).table, load(shape).table)
+
+
+# What the searches refuse
+
+
+@pytest.mark.parametrize("search", ["pseudotime", "both lineages", "one lineage"])
+def test_a_search_runs_within_the_budget_that_its_refusals_name(
+    simulated_lineages, monkeypatch, search
+):
+    cells = simulated_lineages
+    store = cells.store
+    settings = {"features": cells.genes, "method": "any_shape"}
+
+    def run():
+        if search == "pseudotime":
+            return store.trajectory.markers(
+                cells.pseudotime, invalidate_cache=True, **settings
+            )
+        lineages = ["B end"] if search == "one lineage" else None
+        return store.trajectory.lineage_markers(
+            cells.fate, lineages=lineages, invalidate_cache=True, **settings
+        )
+
+    # Each refusal names a budget that runs the search, or at which a later
+    # step refuses and names more, before the search saves anything.
+    saved = store.artifacts.list(from_assay="RNA")
+    budget, refused = 1, []
+    for _ in range(5):
+        resources = ResourceBudget(budget, 1)
+        monkeypatch.setattr(store, "memoryBytes", budget)
+        monkeypatch.setattr(store, "resources", resources)
+        monkeypatch.setattr(store.RNA, "resources", resources)
+        try:
+            run()
+            break
+        except MemoryBudgetError as refusal:
+            assert store.artifacts.list(from_assay="RNA") == saved
+            assert refusal.needed_bytes > budget
+            budget = refusal.needed_bytes
+            refused.append(refusal.item)
+    assert len(store.artifacts.list(from_assay="RNA")) == len(saved) + 1
+    if search == "both lineages":
+        assert "what the test holds of the features beside the fate weights" in refused
+
+    gc.collect()
+    tracemalloc.start()
+    try:
+        before, _ = tracemalloc.get_traced_memory()
+        run()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert held_within_charge(peak - before, budget)
 
 
 @pytest.mark.parametrize("method", ["any", "Correlation", None])
