@@ -1880,10 +1880,12 @@ def _aggregation_payload(
     *,
     chunk_rows: int | None = None,
     found_modules: bool = False,
+    space: str = "l2",
 ) -> tuple[zarr.Group, Callable[[], bool]]:
     """Store features 0, 2 and 3 of four, with feature 2 excluded from modules.
 
-    With ``found_modules``, the record is of ``n_clusters="auto"``.
+    With ``found_modules``, the record is of ``n_clusters="auto"``, which has
+    no distance ``space``.
     """
     group = _payload_group(
         {
@@ -1916,7 +1918,7 @@ def _aggregation_payload(
             nan_cluster_value=-1,
             ann_params={}
             if found_modules
-            else resolve_aggregation_ann_params(None, dim=2),
+            else {**resolve_aggregation_ann_params(None, dim=2), "space": space},
             expected_input_fingerprints=["cells", "features", "ordering"],
             expected_feature_ids_fingerprint=ids,
             expected_feature_names_fingerprint=names,
@@ -1931,6 +1933,12 @@ def test_aggregation_payload_validation_spans_unselected_feature_blocks() -> Non
     _group, is_valid = _aggregation_payload(chunk_rows=1)
 
     assert is_valid()
+
+
+def test_aggregation_payload_of_an_unknown_distance_is_not_valid() -> None:
+    _group, is_valid = _aggregation_payload(space="hamming")
+
+    assert not is_valid()
 
 
 def _keep_one_valid_feature(group: zarr.Group) -> None:
