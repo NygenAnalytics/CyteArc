@@ -5,6 +5,7 @@ pseudotime. It changes when it varies more than the noise of its cells makes
 it vary, whatever its shape.
 """
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -19,13 +20,16 @@ __all__ = [
     "MIN_PROFILE_BINS",
     "ProfileChanges",
     "ProfileWeights",
+    "alike_features",
     "log2_fold_changes",
+    "noise_levels",
     "profile_changes",
     "profile_evidence",
     "profile_noise",
     "profile_noise_bytes",
     "profile_weights",
     "require_profile_bins",
+    "scatter_evidence",
 ]
 
 #: The false discovery rate among the features whose profiles change. At 5%,
@@ -379,6 +383,74 @@ def profile_noise(
         )
 
 
+def alike_features(seen: np.ndarray, features: np.ndarray) -> Iterator[np.ndarray]:
+    """Yield ``features`` in groups that are seen in about as many cells.
+
+    ``seen`` holds the number of cells of every feature. A group has at least
+    200 features, or all of fewer. Features seen in equally many cells stay
+    together, and too few that are left over join the last ones.
+    """
+    ordered = features[np.argsort(seen[features], kind="stable")]
+    counts = seen[ordered]
+    start = 0
+    while start < len(ordered):
+        last = min(start + _LEVEL_FEATURES, len(ordered)) - 1
+        stop = int(np.searchsorted(counts, counts[last], side="right"))
+        if len(ordered) - stop < _LEVEL_FEATURES:
+            stop = len(ordered)
+        yield ordered[start:stop]
+        start = stop
+
+
+def noise_levels(
+    variances: np.ndarray, values: np.ndarray, features: np.ndarray, edges: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return how noisy each stretch of cells is, and each feature's mean variance at an even value.
+
+    ``variances`` and ``values`` hold, for every feature, the sums of the
+    variances and values of its cells over each stretch, the ordered cells
+    from ``edges[s]`` to ``edges[s + 1]``. The levels follow from
+    ``features`` and average 1 over the cells.
+    """
+    levels, even = _noise_levels(
+        variances, values, features, edges, _LEVEL_TOLERANCE, _LEVEL_STEPS
+    )
+    return np.asarray(levels), np.asarray(even)
+
+
+def scatter_evidence(
+    scatter: np.ndarray,
+    expected: np.ndarray,
+    traces: tuple[float, float, float],
+    precision: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Test whether profiles scatter more about their means than noise makes them.
+
+    ``scatter`` holds the sum of the squared distances of each profile's bins
+    to their mean, and ``expected`` what noise gives on average. ``traces``
+    are those of the covariance of the bins about their mean, of its square
+    and of its cube, whatever its scale, and ``precision`` the degrees of
+    freedom to which each profile's noise is known.
+
+    The ratio of the two sums is held against an F distribution, whose
+    degrees of freedom above match the first three moments of a sum of
+    squares with that covariance.
+
+    Returns:
+        The probability of at least each scatter from noise alone, and the
+        share of the scatter that noise does not explain, 0 where it explains
+        all of it.
+    """
+    trace, square, cube = traces
+    spread = square / trace**2
+    above = spread**3 / (cube / trace**3) ** 2
+    excess = scatter / expected - 1.0
+    ratio = 1.0 + excess / np.sqrt(above * spread)
+    p_values = f_distribution.sf(np.maximum(ratio, 0.0), above, precision)
+    excess = np.maximum(excess, 0.0)
+    return np.asarray(p_values), excess / (1.0 + excess)
+
+
 def profile_evidence(
     noise: np.ndarray, weights: ProfileWeights
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -398,12 +470,10 @@ def profile_evidence(
     noise then sets the scale: its differences between neighbors, over its
     values and the levels where it has them.
 
-    With the cells' weights in the bins, this noise has a covariance, and the
-    variance of the profile over the variance that the covariance expects is
-    held against an F distribution. Its degrees of freedom above match the
-    first three moments of a sum of squares with that covariance. Those below
-    are the precision of the feature's noise, so values in a few cells leave
-    fewer of them.
+    With the cells' weights in the bins, this noise has a covariance, against
+    which :func:`scatter_evidence` holds the scatter of the profile. The
+    feature's noise is known to as many degrees of freedom as its squared
+    differences show, so values in a few cells leave fewer of them.
 
     Returns:
         For each feature the probability of at least its profile's variance
@@ -417,22 +487,9 @@ def profile_evidence(
     # Without noise all values are equal, which is no pattern.
     p_values = np.ones(len(noise), dtype=np.float64)
     patterns = np.zeros(len(noise), dtype=np.float64)
-    noisy = np.flatnonzero(totals > 0.0)
-    ordered = noisy[np.argsort(noise[noisy, 2], kind="stable")]
-    seen = noise[ordered, 2]
-    start = 0
-    while start < len(ordered):
-        # Features seen in equally many cells stay together, and too few that
-        # are left over join the last ones.
-        last = min(start + _LEVEL_FEATURES, len(ordered)) - 1
-        stop = int(np.searchsorted(seen, seen[last], side="right"))
-        if len(ordered) - stop < _LEVEL_FEATURES:
-            stop = len(ordered)
-        alike = ordered[start:stop]
-        levels, even = _noise_levels(
-            variances, values, alike, weights.edges, _LEVEL_TOLERANCE, _LEVEL_STEPS
-        )
-        trace, square, cube = _band_traces(
+    for alike in alike_features(noise[:, 2], np.flatnonzero(totals > 0.0)):
+        levels, even = noise_levels(variances, values, alike, weights.edges)
+        traces = _band_traces(
             _noise_band(
                 levels,
                 weights.edges,
@@ -442,15 +499,12 @@ def profile_evidence(
                 weights.width,
             )
         )
-        spread = square / trace**2
-        above = spread**3 / (cube / trace**3) ** 2
-        excess = noise[alike, 0] / (even * trace) - 1.0
-        ratio = 1.0 + excess / np.sqrt(above * spread)
-        below = 2.0 * totals[alike] ** 2 / noise[alike, 1]
-        p_values[alike] = f_distribution.sf(np.maximum(ratio, 0.0), above, below)
-        excess = np.maximum(excess, 0.0)
-        patterns[alike] = excess / (1.0 + excess)
-        start = stop
+        p_values[alike], patterns[alike] = scatter_evidence(
+            noise[alike, 0],
+            even * traces[0],
+            traces,
+            2.0 * totals[alike] ** 2 / noise[alike, 1],
+        )
     return p_values, patterns
 
 
@@ -483,7 +537,7 @@ def log2_fold_changes(
     highest = centers + patterns * (highs - centers)
     if log_transform:
         return np.asarray((highest - lowest) / np.log(2.0))
-    changes = np.full(len(lows), np.nan, dtype=np.float64)
+    changes = np.full(lows.shape, np.nan, dtype=np.float64)
     # A profile that reaches zero keeps a ratio while noise explains a part of it.
     positive = (lows >= 0.0) & (lowest > 0.0)
     changes[positive] = np.log2(highest[positive] / lowest[positive])
