@@ -308,8 +308,8 @@ def changing_profile_p_values(
             weights.pair_shares,
             weights.width,
         )
-    # Without any noise, any change is a pattern.
-    p_values = np.where(scatters[:, 0] > 0.0, 0.0, 1.0)
+    # Without noise all values are equal, which is no pattern.
+    p_values = np.ones(len(scatters), dtype=np.float64)
     noisy = scatters[:, 1] > 0.0
     scatter, trace, square, cube, pairs = scatters[noisy].T
     spread = square / trace**2
