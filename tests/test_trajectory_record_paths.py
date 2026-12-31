@@ -1566,6 +1566,69 @@ def test_aggregation_record_accepts_only_supported_ann_spaces() -> None:
         )
 
 
+_AUTO_AGGREGATION_RECORD = {
+    **_AGGREGATION_RECORD,
+    "n_neighbours": None,
+    "n_clusters": "auto",
+    "max_module_correlation": 0.85,
+}
+
+
+def test_aggregation_record_of_found_modules_keeps_its_limit() -> None:
+    assert (
+        validate_aggregation_parameters(_AUTO_AGGREGATION_RECORD)
+        == _AUTO_AGGREGATION_RECORD
+    )
+
+
+@pytest.mark.parametrize(
+    ("record", "changes", "message"),
+    [
+        pytest.param(
+            _AGGREGATION_RECORD,
+            {"max_module_correlation": 0.85},
+            "does not match its persisted contract",
+            id="limit-with-a-number",
+        ),
+        pytest.param(
+            _AGGREGATION_RECORD,
+            {"n_clusters": "auto", "n_neighbours": None},
+            "does not match its persisted contract",
+            id="auto-without-a-limit",
+        ),
+        pytest.param(
+            _AUTO_AGGREGATION_RECORD,
+            {"n_neighbours": 11},
+            "records no neighbor graph",
+            id="auto-with-neighbors",
+        ),
+        pytest.param(
+            _AUTO_AGGREGATION_RECORD,
+            {"ann_params": {"space": "l2"}},
+            "records no neighbor graph",
+            id="auto-with-a-distance",
+        ),
+        pytest.param(
+            _AUTO_AGGREGATION_RECORD,
+            {"nan_cluster_value": 1},
+            "nan_cluster_value must be below 1",
+            id="auto-with-a-module-as-missing",
+        ),
+        pytest.param(
+            _AUTO_AGGREGATION_RECORD,
+            {"max_module_correlation": 1.0},
+            "max_module_correlation must be less than 1.0",
+            id="limit-of-one",
+        ),
+    ],
+)
+def test_aggregation_record_rejects_settings_of_the_other_way(
+    record: dict[str, Any], changes: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        validate_aggregation_parameters({**record, **changes})
+
+
 # Stored payloads
 
 
@@ -1816,8 +1879,14 @@ def test_marker_payload_rejects_each_tampered_array(tamper: str) -> None:
 def _aggregation_payload(
     *,
     chunk_rows: int | None = None,
+    found_modules: bool = False,
+    space: str = "l2",
 ) -> tuple[zarr.Group, Callable[[], bool]]:
-    """Store features 0, 2 and 3 of four, with feature 2 excluded from modules."""
+    """Store features 0, 2 and 3 of four, with feature 2 excluded from modules.
+
+    With ``found_modules``, the record is of ``n_clusters="auto"``, which has
+    no distance ``space``.
+    """
     group = _payload_group(
         {
             "data": np.array([[0.0, 1.0], [0.0, 0.0], [1.0, 0.0]]),
@@ -1844,10 +1913,12 @@ def _aggregation_payload(
             n_features=4,
             selected_features=np.array([0, 2, 3]),
             n_bins=2,
-            n_clusters=2,
-            n_neighbors=1,
+            n_clusters="auto" if found_modules else 2,
+            n_neighbors=None if found_modules else 1,
             nan_cluster_value=-1,
-            ann_params=resolve_aggregation_ann_params(None, dim=2),
+            ann_params={}
+            if found_modules
+            else {**resolve_aggregation_ann_params(None, dim=2), "space": space},
             expected_input_fingerprints=["cells", "features", "ordering"],
             expected_feature_ids_fingerprint=ids,
             expected_feature_names_fingerprint=names,
@@ -1862,6 +1933,12 @@ def test_aggregation_payload_validation_spans_unselected_feature_blocks() -> Non
     _group, is_valid = _aggregation_payload(chunk_rows=1)
 
     assert is_valid()
+
+
+def test_aggregation_payload_of_an_unknown_distance_is_not_valid() -> None:
+    _group, is_valid = _aggregation_payload(space="hamming")
+
+    assert not is_valid()
 
 
 def _keep_one_valid_feature(group: zarr.Group) -> None:
@@ -1910,6 +1987,36 @@ def test_aggregation_payload_rejects_each_tampered_record(tamper: str) -> None:
     assert is_valid()
 
     _AGGREGATION_PAYLOAD_TAMPERS[tamper](group)
+    assert not is_valid()
+
+
+def _label_modules(group: zarr.Group, first: int, last: int) -> None:
+    group["feature_clusters"][:] = np.array([first, -1, last])
+    group["cluster_values"][:] = np.array([first, -1, -1, last])
+    _refresh_fingerprint(group, AGGREGATION_PAYLOAD)
+
+
+@pytest.mark.filterwarnings("ignore::zarr.errors.UnstableSpecificationWarning")
+@pytest.mark.parametrize("chunk_rows", [None, 1])
+def test_aggregation_payload_of_found_modules_numbers_them_without_a_gap(
+    chunk_rows: int | None,
+) -> None:
+    group, is_valid = _aggregation_payload(chunk_rows=chunk_rows, found_modules=True)
+    assert is_valid()
+
+    for first, last, valid in (
+        (2, 1, True),
+        (1, 1, True),
+        (1, 3, False),
+        (2, 2, False),
+        (1, 4, False),
+        (0, 1, False),
+    ):
+        _label_modules(group, first, last)
+        assert is_valid() is valid, (first, last)
+
+    _label_modules(group, 1, 2)
+    _keep_one_valid_feature(group)
     assert not is_valid()
 
 

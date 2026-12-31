@@ -109,8 +109,13 @@ from ...trajectory.feature_dynamics import (
     scatter_feature_clusters as _scatter_feature_clusters_impl,
     validate_pseudotime_regressor,
 )
+from ...trajectory.feature_modules import (
+    distinct_modules_bytes as _distinct_modules_bytes_impl,
+    require_profile_bins as _require_profile_bins_impl,
+)
 from ...trajectory.parameters import (
     FATE_PARAMETERS as _FATE_PARAMETERS,
+    aggregation_module_settings as _aggregation_module_settings,
     pseudotime_parameter_names as _pseudotime_parameter_names,
     requested_ann_params,
     require_exact_record_keys as _require_exact_record_keys,
@@ -518,6 +523,71 @@ def _lineage_cells_bytes(n_cells: int, n_lineages: int, n_sinks: int) -> int:
     direction's scores and components and which sink each cell holds.
     """
     return int(n_cells) * (8 * (int(n_lineages) + 3 * int(n_sinks)) + 44)
+
+
+def _feature_modules(
+    data: np.ndarray,
+    valid: np.ndarray,
+    p_values: np.ndarray | None,
+    parameters: Mapping[str, Any],
+    *,
+    ann_params: Mapping[str, Any],
+    nthreads: int,
+) -> np.ndarray:
+    """Return the module of each valid feature of a pseudotime aggregation.
+
+    With ``p_values``, that each feature's profile varies more than noise
+    makes it vary, the number of modules follows from the profiles. The
+    features whose profiles do not are then left out: ``valid`` is cleared
+    and ``data`` zeroed for them in place, as for the features that
+    ``min_exp`` leaves out.
+    """
+    min_exp = parameters["min_exp"]
+    n_selected = len(valid)
+    retained = int(np.count_nonzero(valid))
+    if p_values is None:
+        n_neighbors = parameters["n_neighbours"]
+        n_clusters = parameters["n_clusters"]
+        if retained < 2 or n_neighbors >= retained or n_clusters > retained:
+            raise ValueError(
+                f"Only {retained} of {n_selected} selected "
+                f"features have mean expression above min_exp={min_exp} and a "
+                "non-constant profile. Clustering needs at least two such "
+                f"features, more than n_neighbors={n_neighbors}, and at least "
+                f"n_clusters={n_clusters}. Lower min_exp or reduce n_neighbors "
+                "or n_clusters."
+            )
+        from ...trajectory.feature_dynamics import knn_clustering
+
+        return knn_clustering(
+            data[valid],
+            n_neighbors=n_neighbors,
+            n_clusters=n_clusters,
+            nthreads=nthreads,
+            space=str(ann_params["space"]),
+        )
+    from ...trajectory.feature_modules import changing_profiles, distinct_modules
+
+    changing = changing_profiles(p_values)
+    kept = int(np.count_nonzero(changing))
+    if kept < 2:
+        raise ValueError(
+            f"Only {retained} of {n_selected} selected features have mean "
+            f"expression above min_exp={min_exp} and a non-constant profile, and "
+            f"{kept} of them have a profile that varies more than noise. "
+            "n_clusters='auto' needs at least two. Select more features, or "
+            "pass a number as n_clusters to group features without this test."
+        )
+    valid &= changing
+    data[~valid] = 0.0
+    modules = distinct_modules(
+        data[valid], parameters["max_module_correlation"], nthreads=nthreads
+    )
+    logger.info(
+        f"Found {modules.max()} modules among {kept} features; left out "
+        f"{retained - kept} whose profiles vary no more than noise"
+    )
+    return modules
 
 
 def _saved_table_item(n_features: int) -> str:
@@ -5757,8 +5827,9 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         chunk_size: int = 50,
         smoothen: bool = True,
         z_scale: bool = True,
-        n_neighbors: int = 11,
-        n_clusters: int = 10,
+        n_neighbors: int | None = None,
+        n_clusters: int | Literal["auto"] = 10,
+        max_module_correlation: float | None = None,
         batch_size: int | None = None,
         ann_params: dict | None = None,
         nan_cluster_value: int = -1,
@@ -5775,6 +5846,26 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         profiles give the same modules on every platform. The modules are
         numbered from 1 by the median bin of their features' peaks.
 
+        ``n_clusters="auto"`` finds the number of modules from the profiles,
+        in two steps. It first leaves out features that do not change along
+        pseudotime. The differences between cells next to each other in
+        pseudotime show how noisy a feature is, and the features together
+        show which stretches of cells are noisier than others, such as those
+        with few counts. A feature is kept when its profile varies more than
+        this noise makes it vary, at a false discovery rate of 1%.
+
+        It then groups the kept features by the shape of their profiles. From
+        one module, it adds modules one at a time, each where it brings the
+        profiles closest to their modules' averages, for as long as one fits:
+        no two averages correlate above ``max_module_correlation``, and every
+        module holds at least 2% of the kept features, five at least. Of 15
+        seeded searches, the one whose modules agree best with those of the
+        others is returned, so the same features give the same modules, in any
+        order. Gene profiles often change shape gradually, without gaps
+        between groups. The modules then divide them into parts whose averages
+        differ by at least that much, and their number does not say how many
+        separate groups exist.
+
         Features that some source of a merged store's cells did not measure
         are left out, with a warning, as the DataStore API reference's
         contracts for stores merged from sources of different features say.
@@ -5787,8 +5878,16 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             chunk_size: Number of pseudotime bins to create.
             smoothen: Whether to smooth expression along pseudotime.
             z_scale: Whether to standardize each retained feature.
-            n_neighbors: Number of neighbors in the feature graph.
-            n_clusters: Number of feature modules to create.
+            n_neighbors: Number of neighbors in the feature graph, 11 when
+                None. Only valid when ``n_clusters`` is a number.
+            n_clusters: Number of feature modules to create, or ``"auto"`` to
+                find it from the profiles and leave out features that do not
+                change along pseudotime.
+            max_module_correlation: Highest Pearson correlation between the
+                averages of two modules that ``n_clusters="auto"`` finds,
+                between 0 and 1 and 0.85 when None. A lower limit gives
+                fewer, broader modules, and any limit at most 50. Only valid
+                with ``"auto"``.
             batch_size: Number of features processed per batch. When None,
                 selected features are grouped into chunk-aligned blocks that
                 fit the operation memory budget.
@@ -5796,7 +5895,8 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 the squared Euclidean distance and the default; ``"ip"``,
                 one minus the inner product; or ``"cosine"``, one minus the
                 cosine similarity. Another name, such as a setting of an
-                approximate search like ``ef``, raises ``ValueError``.
+                approximate search like ``ef``, raises ``ValueError``. Only
+                valid when ``n_clusters`` is a number.
             nan_cluster_value: Value assigned to features excluded from clustering.
             **norm_params: Extra keyword arguments forwarded to normalized expression.
 
@@ -5804,13 +5904,13 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             Reference to the immutable pseudotime-aggregation artifact.
 
         Raises:
+            ValueError: If fewer than two features can be grouped, or a
+                setting does not apply to ``n_clusters``.
             UnmeasuredCellsError: If the assay did not measure a valid pseudotime cell.
         """
         smoothen = bool_argument(smoothen, "smoothen")
         z_scale = bool_argument(z_scale, "z_scale")
         invalidate_cache = bool_argument(invalidate_cache, "invalidate_cache")
-        from ...trajectory.feature_dynamics import knn_clustering
-
         reject_unknown_normalization_params(
             norm_params,
             caller="run_pseudotime_aggregation",
@@ -5820,7 +5920,12 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             if batch_size is None
             else integer_argument(batch_size, "batch_size", minimum=1)
         )
-        n_neighbors = integer_argument(n_neighbors, "n_neighbors", minimum=1)
+        module_settings = _aggregation_module_settings(
+            n_clusters=n_clusters,
+            n_neighbors=n_neighbors,
+            ann_params=ann_params,
+            max_module_correlation=max_module_correlation,
+        )
         assay = self._pseudotime_feature_assay(pseudotime, features)
         identity = _FrozenFeatureIdentity.capture(assay)
         validated_parameters = _validate_aggregation_parameters(
@@ -5835,9 +5940,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 "chunk_size": chunk_size,
                 "smoothen": smoothen,
                 "z_scale": z_scale,
-                "n_neighbours": n_neighbors,
-                "n_clusters": n_clusters,
-                "ann_params": requested_ann_params(ann_params),
+                **module_settings,
                 "nan_cluster_value": nan_cluster_value,
             }
         )
@@ -5847,6 +5950,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         z_scale = validated_parameters["z_scale"]
         n_neighbors = validated_parameters["n_neighbours"]
         n_clusters = validated_parameters["n_clusters"]
+        max_module_correlation = validated_parameters.get("max_module_correlation")
         nan_cluster_value = validated_parameters["nan_cluster_value"]
         check_normalization = _normalization_guard(
             assay,
@@ -5872,11 +5976,11 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         )
         if len(axes.feature_indices) < 2:
             raise ValueError("At least two selected features are required")
-        if n_neighbors >= len(axes.feature_indices):
+        if n_neighbors is not None and n_neighbors >= len(axes.feature_indices):
             raise ValueError(
                 "n_neighbors must be smaller than the selected feature count"
             )
-        if n_clusters > len(axes.feature_indices):
+        if not isinstance(n_clusters, str) and n_clusters > len(axes.feature_indices):
             raise ValueError("n_clusters cannot exceed the selected feature count")
         (
             cell_ordering,
@@ -5892,10 +5996,14 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             window_size=validated_parameters["window_size"],
             chunk_size=validated_parameters["chunk_size"],
         )
-        resolved_ann_params = resolve_aggregation_ann_params(
-            validated_parameters["ann_params"],
-            dim=effective_bins,
-        )
+        if n_neighbors is None:
+            _require_profile_bins_impl(effective_bins)
+            resolved_ann_params: dict[str, Any] = {}
+        else:
+            resolved_ann_params = resolve_aggregation_ann_params(
+                validated_parameters["ann_params"],
+                dim=effective_bins,
+            )
         arguments = PseudotimeAggregationArguments(
             cell_selection=axes.pseudotime.cell_selection,
             feature_selection=axes.feature_selection,
@@ -5918,6 +6026,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             batch_size=batch_size,
             nthreads=self.nthreads,
             invalidate_cache=invalidate_cache,
+            max_module_correlation=max_module_correlation,
         )
         planned = arguments.plan(
             self.zw,
@@ -5999,18 +6108,21 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         self._require_writable("run_pseudotime_aggregation")
         logger.info("Pseudotime modules: aggregating feature profiles")
         check_normalization()
-        # Clustering holds a copy of the retained profiles and what the search
-        # for each one's nearest profiles holds beside them.
+        # Clustering holds a copy of the retained profiles and what grouping
+        # them holds beside it.
         n_features = len(feature_indices)
         clustering_bytes = n_features * effective_bins * 8
-        clustering_bytes += _nearest_feature_profiles_bytes_impl(
-            n_features,
-            effective_bins,
-            n_neighbors,
-            self.nthreads,
-            space=str(resolved_ann_params["space"]),
-        )
-        full_data, stored_feature_indices, valid_features = (
+        if n_neighbors is None:
+            clustering_bytes += _distinct_modules_bytes_impl(n_features, effective_bins)
+        else:
+            clustering_bytes += _nearest_feature_profiles_bytes_impl(
+                n_features,
+                effective_bins,
+                n_neighbors,
+                self.nthreads,
+                space=str(resolved_ann_params["space"]),
+            )
+        full_data, stored_feature_indices, valid_features, p_values = (
             assay._aggregate_ordering_profiles(
                 cell_idx=cell_indices,
                 cell_ordering=cell_ordering,
@@ -6023,26 +6135,18 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 batch_size=batch_size,
                 norm_params=resolved_norm_params,
                 held_bytes=clustering_bytes,
+                test_profiles=n_neighbors is None,
             )
         )
-        valid_count = int(np.count_nonzero(valid_features))
-        if valid_count < 2 or n_neighbors >= valid_count or n_clusters > valid_count:
-            raise ValueError(
-                f"Only {valid_count} of {len(stored_feature_indices)} selected "
-                f"features have mean expression above min_exp={min_exp} and a "
-                "non-constant profile. Clustering needs at least two such "
-                f"features, more than n_neighbors={n_neighbors}, and at least "
-                f"n_clusters={n_clusters}. Lower min_exp or reduce n_neighbors "
-                "or n_clusters."
-            )
-        valid_feature_indices = stored_feature_indices[valid_features]
-        clusts = knn_clustering(
-            full_data[valid_features],
-            n_neighbors=n_neighbors,
-            n_clusters=n_clusters,
+        clusts = _feature_modules(
+            full_data,
+            valid_features,
+            p_values,
+            validated_parameters,
+            ann_params=resolved_ann_params,
             nthreads=self.nthreads,
-            space=str(resolved_ann_params["space"]),
         )
+        valid_feature_indices = stored_feature_indices[valid_features]
         check_normalization()
         with artifact_transaction(self.zw, planned) as aggregation_group:
             assay._write_aggregated_ordering_group(
@@ -6153,15 +6257,17 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         )
         effective_window = min(parameters["window_size"], len(cell_indices))
         effective_bins = min(parameters["chunk_size"], len(cell_indices))
-        try:
-            ann_params = _validate_resolved_ann_parameters(
-                parameters["ann_params"],
-                dim=effective_bins,
-            )
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "Pseudotime-aggregation ANN parameters are malformed"
-            ) from exc
+        ann_params = parameters["ann_params"]
+        if parameters["n_clusters"] != "auto":
+            try:
+                ann_params = _validate_resolved_ann_parameters(
+                    ann_params,
+                    dim=effective_bins,
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Pseudotime-aggregation ANN parameters are malformed"
+                ) from exc
         expected_input_fingerprints = [
             array_digest(values)
             for values in (cell_indices, record.feature_indices, cell_ordering)

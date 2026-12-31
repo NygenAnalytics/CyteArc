@@ -18,6 +18,7 @@ __all__ = [
     "knn_clustering",
     "nearest_feature_profiles",
     "nearest_feature_profiles_bytes",
+    "number_modules_by_peak",
     "scatter_feature_clusters",
     "validate_pseudotime_regressor",
 ]
@@ -565,6 +566,22 @@ def nearest_feature_profiles(
     return neighbors
 
 
+def number_modules_by_peak(profiles: np.ndarray, clusters: np.ndarray) -> np.ndarray:
+    """Number modules from 1 by the median bin of their features' peaks.
+
+    ``clusters`` numbers the modules by size, so a stable sort numbers modules
+    of equal median peaks the same way on every platform, the larger first.
+    """
+    peaks = profiles.argmax(axis=1)
+    modules, positions = np.unique(clusters, return_inverse=True)
+    medians = [
+        np.median(peaks[positions == position]) for position in range(len(modules))
+    ]
+    numbers = np.empty(len(modules), dtype=np.int64)
+    numbers[np.argsort(medians, kind="stable")] = np.arange(1, len(modules) + 1)
+    return numbers[positions]
+
+
 def knn_clustering(
     profiles: np.ndarray,
     n_neighbors: int,
@@ -583,7 +600,6 @@ def knn_clustering(
     modules therefore depend only on the profiles, not on the platform or
     ``nthreads``.
     """
-    import pandas as pd
     from scipy.sparse import csr_matrix
 
     from ..clustering.paris import fit_paris_hierarchy, fixed_cut
@@ -633,27 +649,4 @@ def knn_clustering(
             f"components, which cannot form n_clusters={n_clusters} modules. "
             "Increase n_neighbors or n_clusters."
         )
-    clusters = fixed_cut(hierarchy, n_clusters)
-
-    # The cut labels its clusters by size, so a stable sort numbers modules of
-    # equal median peaks the same way on every platform.
-    peaks = profiles.argmax(axis=1)
-    cluster_medians = (
-        pd.DataFrame([peaks, clusters])
-        .T.groupby(1)
-        .median()[0]
-        .sort_values(kind="stable")
-    )
-    return np.asarray(
-        pd.Series(clusters)
-        .replace(
-            dict(
-                zip(
-                    cluster_medians.index,
-                    range(1, 1 + len(cluster_medians)),
-                    strict=True,
-                )
-            )
-        )
-        .values
-    )
+    return number_modules_by_peak(profiles, fixed_cut(hierarchy, n_clusters))

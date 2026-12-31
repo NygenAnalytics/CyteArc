@@ -744,6 +744,8 @@ when too few features pass `min_exp` or when `n_clusters` is greater than one bu
 number of disconnected components of the feature neighbor graph. Modules tied at the cut height are merged so that exactly
 `n_clusters` modules are returned.
 
+`n_clusters="auto"` finds the number of modules from the profiles. It first leaves out the features whose profiles vary no more than noise, at a false discovery rate of 1%, so a loaded aggregation holds fewer features than one with a number. The differences between cells next to each other in pseudotime show how noisy each feature is, and the features together show which stretches of cells are noisier, such as those with few counts. It then adds modules one at a time, each where it brings the profiles closest to their modules' averages, for as long as one fits: no two averages correlate above `max_module_correlation`, 0.85 by default, and every module holds at least 2% of the kept features, five at least. A lower limit gives fewer, broader modules. Gene profiles often change gradually, without gaps between groups. The modules then divide them into parts whose averages differ by at least that much, and their number does not say how many separate groups exist. It needs a `chunk_size` of at least 3, and it refuses `n_neighbors` and `ann_params`, which belong to the neighbor graph of a fixed number. The test takes the pseudotime as given: features that the pseudotime was computed from agree with it partly by construction.
+
 {py:meth}`~cytearc.datastore.namespaces.IntegrationAccessor.modalities` is the public SNN/WNN graph integration entry point.
 WNN requires two or more cell-aligned assays and stores one per-cell weight for each assay.
 SNN also requires two or more explicit connectivity-map refs.

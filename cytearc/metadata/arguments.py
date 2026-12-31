@@ -347,13 +347,16 @@ class PseudotimeAggregationArguments(OperationArguments):
     z_scale: bool = parameter()
     # The n_neighbors argument, saved under the key that 1.3.0 records, so
     # that records of 1.3.0 and 1.4.0 still validate.
-    n_neighbours: int = parameter()
-    n_clusters: int = parameter()
+    n_neighbours: int | None = parameter()
+    n_clusters: int | str = parameter()
     ann_params: dict[str, Any] = parameter()
     nan_cluster_value: int = parameter()
     batch_size: int | None = execution()
     nthreads: int = execution()
     invalidate_cache: bool = execution()
+    # Recorded only with n_clusters="auto", so that records of a number of
+    # modules keep their identity.
+    max_module_correlation: float | None = parameter(None, omit_if_none=True)
 
 
 @dataclass(frozen=True, slots=True)

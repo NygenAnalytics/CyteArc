@@ -1056,15 +1056,18 @@ class Assay:
         batch_size: int | None,
         norm_params: dict[str, Any],
         held_bytes: int = 0,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        test_profiles: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
         """Aggregate normalized features along a cell ordering in memory.
 
         Returns the features-by-bins profiles, the streamed feature indices,
-        and the mask of features that pass the expression and variability
-        filter. Nothing is written, so a caller can validate the result before
-        it starts an artifact. ``held_bytes`` is what the caller holds beside
-        the profiles, such as what clustering them takes, which the memory
-        budget must also fit.
+        the mask of features that pass the expression and variability filter,
+        and with ``test_profiles`` each such feature's p-value that its
+        profile varies more than noise makes it vary, NaN for the others and
+        None without. Nothing is written, so a caller can validate the result
+        before it starts an artifact. ``held_bytes`` is what the caller holds
+        beside the profiles, such as what clustering them takes, which the
+        memory budget must also fit.
         """
         from ..trajectory.feature_dynamics import (
             AGGREGATION_SCRATCH_ITEMSIZE,
@@ -1076,6 +1079,8 @@ class Assay:
         feature_indices = np.empty(n_features, dtype=np.uint64)
         valid = np.empty(n_features, dtype=bool)
         ordering_idx = np.argsort(cell_ordering, kind="stable")
+        weights = None
+        noise = np.empty((0, 0), dtype=np.float64)
         resident_bytes = (
             data.nbytes
             + feature_indices.nbytes
@@ -1083,7 +1088,22 @@ class Assay:
             + ordering_idx.nbytes
             + max(0, int(held_bytes))
         )
+        if test_profiles:
+            from ..trajectory.feature_modules import (
+                changing_profile_p_values,
+                profile_noise,
+                profile_noise_bytes,
+                profile_weights,
+            )
+
+            window = effective_window if smoothen else 1
+            weights = profile_weights(ordering_idx, window, effective_bins)
+            noise = np.empty((n_features, 2 * effective_bins + 3), dtype=np.float64)
+            resident_bytes += profile_noise_bytes(
+                n_features, len(ordering_idx), window, effective_bins, self.nthreads
+            )
         offset = 0
+        tested = 0
         for item in self.iter_normed_feature_wise(
             cell_idx,
             feat_idx,
@@ -1096,6 +1116,11 @@ class Assay:
         ):
             values, labels = cast(tuple[np.ndarray, np.ndarray], item)
             del item
+            batch_noise = (
+                None
+                if weights is None
+                else profile_noise(values, weights, self.nthreads)
+            )
             aggregated, batch_valid = aggregate_feature_profiles(
                 values.T,
                 ordering_idx,
@@ -1111,8 +1136,16 @@ class Assay:
             data[offset:stop] = aggregated
             feature_indices[offset:stop] = labels
             valid[offset:stop] = batch_valid
+            if batch_noise is not None:
+                kept = batch_noise[batch_valid]
+                noise[tested : tested + len(kept)] = kept
+                tested += len(kept)
             offset = stop
-        return data, feature_indices, valid
+        p_values = None
+        if weights is not None:
+            p_values = np.full(n_features, np.nan, dtype=np.float64)
+            p_values[valid] = changing_profile_p_values(noise[:tested], weights)
+        return data, feature_indices, valid, p_values
 
     def _write_aggregated_ordering_group(
         self,
