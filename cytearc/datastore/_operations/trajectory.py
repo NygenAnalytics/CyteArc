@@ -5854,12 +5854,11 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         discovery rate of 1%. It then groups the kept features by the shape
         of their profiles, adding one module at a time where the profiles fit
         their module's average worst, and stops before the averages of two
-        modules correlate above ``max_module_correlation``. The number is the
-        median of nine seeded starts, so the same profiles give the same
-        modules. Gene
-        profiles often change shape gradually, without gaps between groups;
-        the number then says how many shapes differ by that much, not how
-        many separate groups exist.
+        modules correlate above ``max_module_correlation``. The mean over 15
+        seeded starts decides, so the same profiles give the same modules.
+        Gene profiles often change shape gradually, without gaps between
+        groups; the number then says how many shapes differ by that much, not
+        how many separate groups exist.
 
         Features that some source of a merged store's cells did not measure
         are left out, with a warning, as the DataStore API reference's

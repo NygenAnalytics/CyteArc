@@ -40,13 +40,14 @@ _MIN_BINS = 3
 # growing them costs the same for any number of features.
 _SEED_GROUPS = 200
 _SEED_GROUP_STEPS = 5
-# The starts whose median count is the number of modules. Each draws other
-# profiles as the centers of its small groups.
-_STARTS = 9
-# The places tried for each added module, and the modules grown beyond the
-# limit, so that a start holds the median count when its own is smaller.
+# The starts whose modules are grown together. Each draws other profiles as
+# the centers of its small groups.
+_STARTS = 15
+# The places tried for each added module.
 _CANDIDATES = 12
-_EXTRA_MODULES = 3
+# The steps after which the starts are compared, of the steps that the best
+# one then settles in.
+_TRIAL_STEPS = 10
 _SETTLING_STEPS = 50
 _BLOCK_ROWS = 256
 
@@ -472,8 +473,11 @@ def _scatter_reductions(
 
 
 @njit(cache=True, nogil=True)
-def _highest_correlation(averages: np.ndarray) -> float:
-    """Return the correlation of the two most alike averages, -1 with fewer than two."""
+def _most_alike(averages: np.ndarray) -> tuple[float, int, int]:
+    """Return the highest correlation of two averages and the first two that have it.
+
+    With fewer than two averages the correlation is -1.
+    """
     n_averages, n_bins = averages.shape
     centered = np.empty_like(averages)
     norms = np.empty(n_averages, dtype=np.float64)
@@ -488,15 +492,19 @@ def _highest_correlation(averages: np.ndarray) -> float:
             square += centered[row, index] ** 2
         norms[row] = np.sqrt(square)
     highest = -1.0
+    first = 0
+    second = 0
     for left in range(n_averages):
         for right in range(left + 1, n_averages):
             product = 0.0
             for index in range(n_bins):
                 product += centered[left, index] * centered[right, index]
             scale = norms[left] * norms[right]
-            if scale > 0.0:
-                highest = max(highest, product / scale)
-    return highest
+            if scale > 0.0 and product / scale > highest:
+                highest = product / scale
+                first = left
+                second = right
+    return highest, first, second
 
 
 def _settle_profiles(
@@ -520,58 +528,100 @@ def _settle_profiles(
     return labels, sizes, centers, float(np.add.accumulate(distances)[-1])
 
 
+def _small_groups(profiles: np.ndarray, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return the averages and the sizes of small groups of alike profiles.
+
+    The groups start from profiles drawn with ``seed``. Few profiles are each
+    a group of their own.
+    """
+    if len(profiles) <= _SEED_GROUPS:
+        return profiles, np.ones(len(profiles), dtype=np.float64)
+    drawn = np.random.default_rng(seed).choice(
+        len(profiles), _SEED_GROUPS, replace=False
+    )
+    _, sizes, groups, _ = _settle_profiles(
+        profiles, profiles[np.sort(drawn)], _SEED_GROUP_STEPS
+    )
+    return groups[sizes > 0], sizes[sizes > 0].astype(np.float64)
+
+
+def _add_module(
+    groups: np.ndarray, weights: np.ndarray, averages: np.ndarray
+) -> np.ndarray:
+    """Return the settled averages with one more module, from the best of several places."""
+    reductions = _scatter_reductions(groups, weights, averages)
+    candidates = np.argsort(-reductions, kind="stable")[:_CANDIDATES]
+    settled, scatter = _settle_candidates(
+        groups, weights, averages, candidates, _SETTLING_STEPS
+    )
+    # A view would hold every candidate's averages.
+    return np.array(settled[int(np.argmin(scatter))])
+
+
 def _grow_modules(
-    profiles: np.ndarray, max_correlation: float, seed: int
-) -> tuple[int, list[np.ndarray]]:
-    """Add modules to one start until two averages correlate above the limit.
+    profiles: np.ndarray, max_correlation: float, n_starts: int
+) -> list[np.ndarray]:
+    """Add modules to every start until two averages correlate above the limit.
+
+    How alike the two closest modules are depends on the small groups that a
+    start is grown from, so the mean over the starts is held against the limit.
 
     Returns:
-        The number of modules before the first that passes the limit, and the
-        averages of one module, two modules, and so on, some beyond it.
+        Each start's averages, with the last number of modules within the limit.
     """
-    n_profiles = len(profiles)
-    if n_profiles > _SEED_GROUPS:
-        drawn = np.random.default_rng(seed).choice(
-            n_profiles, _SEED_GROUPS, replace=False
-        )
-        _, sizes, groups, _ = _settle_profiles(
-            profiles, profiles[np.sort(drawn)], _SEED_GROUP_STEPS
-        )
-        groups = groups[sizes > 0]
-        weights = sizes[sizes > 0].astype(np.float64)
-    else:
-        groups = profiles
-        weights = np.ones(n_profiles, dtype=np.float64)
-    centers = np.empty((1, profiles.shape[1]), dtype=np.float64)
-    _average_profiles(groups, weights, np.zeros(len(groups), dtype=np.int64), centers)
-    grown = [centers]
-    count = 0
-    while len(centers) < len(groups):
-        reductions = _scatter_reductions(groups, weights, centers)
-        candidates = np.argsort(-reductions, kind="stable")[:_CANDIDATES]
-        settled, scatter = _settle_candidates(
-            groups, weights, centers, candidates, _SETTLING_STEPS
-        )
-        # A view would hold every candidate's centers.
-        centers = settled[int(np.argmin(scatter))].copy()
-        grown.append(centers)
-        if not count and _highest_correlation(centers) > max_correlation:
-            count = len(centers) - 1
-        if count and len(centers) >= count + _EXTRA_MODULES:
+    starts = [_small_groups(profiles, seed) for seed in range(n_starts)]
+    grown = []
+    for groups, weights in starts:
+        averages = np.empty((1, profiles.shape[1]), dtype=np.float64)
+        everything = np.zeros(len(groups), dtype=np.int64)
+        _average_profiles(groups, weights, everything, averages)
+        grown.append(averages)
+    while len(grown[0]) < min(len(groups) for groups, _ in starts):
+        shutdown_checkpoint()
+        added = [
+            _add_module(groups, weights, averages)
+            for (groups, weights), averages in zip(starts, grown, strict=True)
+        ]
+        alike = sum(_most_alike(averages)[0] for averages in added) / n_starts
+        if alike > max_correlation:
             break
-    return count or len(grown), grown
+        grown = added
+    return grown
+
+
+def _settle_modules(
+    profiles: np.ndarray, averages: np.ndarray, max_correlation: float, steps: int
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Settle averages on every profile, within the limit.
+
+    Settling every profile moves the averages that the small groups gave. For
+    as long as the two most alike correlate above the limit, one of them is
+    dropped and its profiles join the nearest of the others.
+
+    Returns:
+        Each profile's label, the averages that have profiles, and the
+        profiles' scatter about them.
+    """
+    while True:
+        shutdown_checkpoint()
+        labels, sizes, averages, scatter = _settle_profiles(profiles, averages, steps)
+        averages = averages[sizes > 0]
+        alike, _, dropped = _most_alike(averages)
+        if alike <= max_correlation:
+            return labels, averages, scatter
+        averages = np.delete(averages, dropped, axis=0)
 
 
 def distinct_modules_bytes(n_profiles: int, n_bins: int) -> int:
     """Return the bytes that :func:`distinct_modules` holds beside the profiles.
 
-    These are the standardized copy of the profiles, and for each profile its
-    weight, its distance, and its label in the grouping being settled, in the
-    best one so far and in the result. The averages kept while modules are
-    added are not counted: their number does not follow the profiles', and
-    the at most 200 modules of nine starts hold 72 MB over 50 bins.
+    These are the standardized copy of the profiles; for each profile its
+    weight, its distance, and its label in the grouping being settled and in
+    the one before it; and the small groups of every start.
     """
-    return max(0, int(n_profiles)) * (max(0, int(n_bins)) + 5) * 8
+    count, bins = max(0, int(n_profiles)), max(0, int(n_bins))
+    groups = _STARTS * _SEED_GROUPS if count > _SEED_GROUPS else 0
+    return (count * (bins + 4) + groups * bins) * 8
 
 
 def distinct_modules(
@@ -583,11 +633,12 @@ def distinct_modules(
     From one module, modules are added one at a time where that lowers the
     profiles' scatter about their modules' averages most, and every profile
     joins the module of its nearest average, as in k-means. The number of
-    modules is the last before the averages of two modules correlate above
-    ``max_correlation``. It depends on the profiles that a start is grown
-    from, so nine starts are grown and their median count taken, and of the
-    groupings with that count, the one with the least scatter. No two of the
-    returned modules' averages correlate above the limit, and there are at
+    modules is the last before the averages of the two most alike correlate
+    above ``max_correlation``. How alike they are depends on the profiles that
+    a start is grown from, so 15 starts are grown together and the mean of
+    their highest correlations decides. Of the starts with the most modules
+    within the limit, the one with the least scatter is returned. No
+    two of its modules' averages correlate above the limit, and there are at
     most 200 of them.
 
     The starts are seeded and every sum runs in a fixed order, so the same
@@ -622,32 +673,22 @@ def distinct_modules(
     # Up to this many profiles, each is a group of its own, so that every
     # start would be the same.
     n_starts = _STARTS if len(shapes) > _SEED_GROUPS else 1
-    best: tuple[float, np.ndarray] | None = None
     with numba_threads(nthreads):
-        starts = []
-        for seed in iter_progress(
-            range(n_starts), desc="Grouping feature profiles", total=n_starts
-        ):
-            shutdown_checkpoint()
-            starts.append(_grow_modules(shapes, max_correlation, seed))
-        count = int(np.median([found for found, _ in starts]))
-        while best is None:
-            for _, grown in starts:
-                if len(grown) < count:
-                    continue
-                shutdown_checkpoint()
-                labels, sizes, averages, scatter = _settle_profiles(
-                    shapes, grown[count - 1], _SETTLING_STEPS
-                )
-                # Settling every profile moves the averages that the groups gave.
-                if _highest_correlation(averages[sizes > 0]) > max_correlation:
-                    continue
-                if best is None or scatter < best[0]:
-                    best = (scatter, labels)
-            count -= 1
+        grown = _grow_modules(shapes, max_correlation, n_starts)
+        trials = (
+            _settle_modules(shapes, averages, max_correlation, _TRIAL_STEPS)[1:]
+            for averages in iter_progress(
+                grown, desc="Grouping feature profiles", total=n_starts
+            )
+        )
+        # The most modules, and of those the least scatter.
+        averages, _ = min(trials, key=lambda trial: (-len(trial[0]), trial[1]))
+        labels, _, _ = _settle_modules(
+            shapes, averages, max_correlation, _SETTLING_STEPS
+        )
     # Numbering needs about the memory that these hold.
-    del shapes, starts
-    _, by_size = np.unique(best[1], return_inverse=True)
+    del shapes, grown
+    _, by_size = np.unique(labels, return_inverse=True)
     order = np.argsort(-np.bincount(by_size), kind="stable")
     ranks = np.empty(len(order), dtype=np.int64)
     ranks[order] = np.arange(1, len(order) + 1)

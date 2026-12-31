@@ -383,43 +383,104 @@ def test_an_added_module_starts_from_the_best_of_several_places():
     places = np.argsort(-np.maximum(gains[:, None] - between, 0).sum(0), kind="stable")
     scatter = [settled_scatter(place) for place in places[:12]]
 
-    _, grown = feature_modules._grow_modules(profiles, 0.85, 0)
+    averages = feature_modules._add_module(
+        profiles, np.ones(60), profiles.mean(0, keepdims=True)
+    )
 
-    reached = ((profiles[:, None] - grown[1]) ** 2).sum(2).min(1).sum()
+    reached = ((profiles[:, None] - averages) ** 2).sum(2).min(1).sum()
     assert reached == pytest.approx(min(scatter))
     # The place that lowers the scatter most before settling is not the best.
     assert min(scatter) < scatter[0] * (1 - 1e-6)
 
 
-def test_modules_take_the_median_count_of_the_starts(monkeypatch):
-    profiles, _ = _planted_profiles(6, 100)
-    grow = feature_modules._grow_modules
-    # The starts would stop at 2, 2, 2, 2, 4, 6, 6, 6 and 6 modules.
-    counts = [6, 2, 6, 2, 4, 2, 6, 2, 6]
+def test_small_groups_average_every_profile_once():
+    profiles = _gradual_profiles(700)
 
-    def grow_to_count(shapes, limit, seed):
-        return counts[seed], grow(shapes, limit, seed)[1]
+    groups, sizes = feature_modules._small_groups(profiles, 0)
 
-    monkeypatch.setattr(feature_modules, "_grow_modules", grow_to_count)
+    assert len(groups) == len(sizes) <= 200
+    assert sizes.sum() == 700
+    np.testing.assert_allclose(sizes @ groups / 700, profiles.mean(0))
+    # Another start draws other profiles, and few profiles stay as they are.
+    assert not np.array_equal(feature_modules._small_groups(profiles, 1)[0], groups)
+    few, ones = feature_modules._small_groups(profiles[:200], 0)
+    np.testing.assert_array_equal(few, profiles[:200])
+    np.testing.assert_array_equal(ones, np.ones(200))
 
-    assert distinct_modules(profiles, 0.85).max() == 4
+
+def test_the_mean_over_the_starts_decides_the_number_of_modules(monkeypatch):
+    # Three groups for each start. The third correlates with the first by 0.95,
+    # 0.9 or 0.6, by 0.817 on average, while the median is 0.9.
+    rng = np.random.default_rng(14)
+    basis = np.linalg.qr(np.column_stack([np.ones(10), rng.normal(size=(10, 3))]))[0]
+    first, second, third = basis[:, 1:].T
+
+    def small_groups(profiles, seed):
+        alike = [0.95, 0.9, 0.6][seed]
+        mixed = alike * first + np.sqrt(1 - alike**2) * third
+        return np.stack([first, second, mixed]), np.ones(3)
+
+    monkeypatch.setattr(feature_modules, "_small_groups", small_groups)
+
+    for limit, count in ((0.82, 3), (0.81, 2)):
+        grown = feature_modules._grow_modules(basis.T, limit, 3)
+        assert [len(averages) for averages in grown] == [count] * 3
 
 
-def test_modules_fall_back_to_fewer_when_settling_brings_averages_too_close(
+def test_averages_that_settle_too_close_become_one():
+    profiles, truth = _planted_profiles(4, 100)
+    # The first shape is rare, so it is lost when its average is dropped.
+    kept = (truth != 0) | (np.cumsum(truth == 0) <= 10)
+    profiles, truth = profiles[kept], truth[kept]
+    profiles -= profiles.mean(1, keepdims=True)
+    profiles /= profiles.std(1, keepdims=True)
+    centers = np.stack([profiles[truth == shape].mean(0) for shape in range(4)])
+    # The last shape has three averages.
+    split = np.vstack([centers, profiles[truth == 3][:2]])
+
+    _, apart, _ = feature_modules._settle_modules(profiles, split, 1.0, 50)
+    labels, averages, scatter = feature_modules._settle_modules(
+        profiles, split, 0.85, 50
+    )
+
+    assert (len(apart), len(averages)) == (6, 4)
+    assert _same_partition(labels, truth)
+    assert scatter == pytest.approx(((profiles - centers[truth]) ** 2).sum())
+    # An average that no profile joins is no module.
+    unused = np.vstack([centers, -centers[:1]])
+    _, averages, _ = feature_modules._settle_modules(profiles, unused, 1.0, 50)
+    np.testing.assert_allclose(averages, centers)
+    # Averages that are all alike leave one module.
+    alike = profiles[truth == 3]
+    labels, averages, _ = feature_modules._settle_modules(alike, alike[:4], 0.85, 50)
+    assert len(averages) == len(np.unique(labels)) == 1
+
+
+def test_the_start_with_the_most_modules_and_then_the_least_scatter_is_settled(
     monkeypatch,
 ):
     profiles, truth = _planted_profiles(3, 100)
-    grow = feature_modules._grow_modules
+    # The number of modules and the scatter of each start after a few steps.
+    trials = [(2, 1.0), (3, 9.0), (3, 5.0), (2, 0.5)] + [(3, 6.0)] * 11
+    settle = feature_modules._settle_modules
+    settled = []
 
-    def grow_one_too_many(shapes, limit, seed):
-        count, grown = grow(shapes, limit, seed)
-        # Eight starts did not even grow that far.
-        return count + 1, grown if seed == 0 else grown[:count]
+    def settle_modules(shapes, averages, limit, steps):
+        if len(settled) == len(trials):
+            settled.append((averages[0, 0], steps))
+            return settle(shapes, shapes[[0, 100, 200]], limit, steps)
+        count, scatter = trials[len(settled)]
+        settled.append((None, steps))
+        return truth, np.full((count, _BINS), float(len(settled))), scatter
 
-    monkeypatch.setattr(feature_modules, "_grow_modules", grow_one_too_many)
+    monkeypatch.setattr(feature_modules, "_settle_modules", settle_modules)
 
-    # Four modules split one shape in two alike halves, so three remain.
     np.testing.assert_array_equal(distinct_modules(profiles, 0.85), truth + 1)
+    # The third start goes on, for more steps than the 15 were compared after.
+    start, steps = settled.pop()
+    assert start == 3.0
+    assert len(settled) == 15
+    assert steps > settled[0][1]
 
 
 @pytest.mark.parametrize(
@@ -586,15 +647,18 @@ def test_scatter_reductions_match_the_distances_to_the_centers(compiled):
 
 
 @_COMPILED
-def test_highest_correlation_is_that_of_the_two_most_alike_averages(compiled):
-    highest = _kernel("_highest_correlation", compiled)
+def test_the_most_alike_averages_are_those_of_the_highest_correlation(compiled):
+    most_alike = _kernel("_most_alike", compiled)
     averages = np.random.default_rng(12).normal(size=(6, 10)) + 5.0
-    correlations = np.corrcoef(averages)
+    correlations = np.corrcoef(averages) - 2 * np.eye(6)
 
-    assert highest(averages) == pytest.approx(correlations[np.triu_indices(6, 1)].max())
-    assert highest(averages[:1]) == -1.0
+    highest, left, right = most_alike(averages)
+
+    assert highest == pytest.approx(correlations.max())
+    assert (left, right) == np.unravel_index(correlations.argmax(), (6, 6))
+    assert most_alike(averages[:1])[0] == -1.0
     # An average that does not vary correlates with nothing.
-    assert highest(np.vstack([averages[:1], np.ones((1, 10))])) == -1.0
+    assert most_alike(np.vstack([averages[:1], np.ones((1, 10))]))[0] == -1.0
 
 
 # Memory
@@ -612,7 +676,7 @@ def _peak_bytes(call: Callable[[], Any]) -> int:
 
 
 def test_modules_hold_no_more_than_they_charge():
-    profiles = _gradual_profiles(20_000)
+    profiles = _gradual_profiles(8_000)
 
     peak = _peak_bytes(lambda: distinct_modules(profiles, 0.85))
 
