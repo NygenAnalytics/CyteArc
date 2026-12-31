@@ -1,11 +1,11 @@
 """Feature modules whose number follows from the profiles along pseudotime.
 
-Two questions replace a requested number of modules. Which features have a
-profile at all: the ordered cells are split into two halves, and a feature is
-kept when its profiles in the two halves agree more than noise would. How many
-shapes the kept profiles take: modules are added one at a time, each where the
-profiles fit their module's average worst, until the averages of two modules
-would correlate above a limit.
+Two questions replace a requested number of modules. Which features change
+along pseudotime: a feature is kept when its profile varies more than the
+noise of its cells makes it vary. How many shapes the kept profiles take:
+modules are added one at a time, each where the profiles fit their module's
+average worst, until the averages of two modules would correlate above a
+limit.
 """
 
 from dataclasses import dataclass
@@ -21,19 +21,19 @@ from ..utils.shutdown import shutdown_checkpoint
 from .feature_dynamics import number_modules_by_peak
 
 __all__ = [
-    "HalfProfileBins",
+    "ProfileWeights",
+    "changing_profile_p_values",
+    "changing_profiles",
     "distinct_modules",
     "distinct_modules_bytes",
-    "half_profile_bins",
-    "half_profile_bins_bytes",
-    "repeated_profile_p_values",
-    "repeated_profiles",
-    "require_half_profiles",
+    "profile_weights",
+    "profile_weights_bytes",
+    "require_profile_bins",
 ]
 
-#: The false discovery rate among the features whose profiles repeat. At 5%,
+#: The false discovery rate among the features whose profiles change. At 5%,
 #: the noise that passes can form small modules of its own.
-REPEATED_PROFILE_FDR = 0.01
+CHANGING_PROFILE_FDR = 0.01
 # With two bins every correlation of two profiles is 1 or -1.
 _MIN_BINS = 3
 # The small groups of alike profiles on which the modules are grown, so that
@@ -52,187 +52,282 @@ _BLOCK_ROWS = 256
 
 
 @dataclass(frozen=True, slots=True)
-class HalfProfileBins:
-    """The weights that average cells into the bins of two half profiles.
+class ProfileWeights:
+    """The weights that average ordered cells into the bins of a smoothed profile.
 
-    The entries ``starts[half, b]`` to ``starts[half, b + 1]`` of ``cells``
-    and ``weights`` are the positions and weights of the cells of bin ``b``.
-    ``degrees_of_freedom`` counts the independent values among the smoothed
-    bins of a profile that is only noise.
+    ``cells`` are the cells' positions in order of pseudotime. The bin ``b``
+    averages the ordered cells from ``first_cells[b]`` on with the weights
+    from ``starts[b]`` to ``starts[b + 1]`` of ``weights``. A bin shares cells
+    with fewer than ``width`` bins after it. ``pair_shares`` weighs half the
+    squared difference between each ordered cell and the next in the scatter
+    that noise is expected to give the bins about their mean.
     """
 
-    starts: np.ndarray
     cells: np.ndarray
+    first_cells: np.ndarray
+    starts: np.ndarray
     weights: np.ndarray
-    degrees_of_freedom: float
+    pair_shares: np.ndarray
+    width: int
 
 
-def require_half_profiles(n_cells: int, n_bins: int) -> None:
-    """Refuse cells and bins that cannot give two half profiles to compare.
+def require_profile_bins(n_bins: int) -> None:
+    """Refuse fewer bins than profiles need to have shapes.
 
     Raises:
-        ValueError: If there are fewer than three bins, or fewer cells in a
-            half than bins.
+        ValueError: If there are fewer than three bins.
     """
     if n_bins < _MIN_BINS:
         raise ValueError(
             f"n_clusters='auto' compares profiles of at least {_MIN_BINS} bins; "
             f"chunk_size gives {n_bins}"
         )
-    if n_cells // 2 < n_bins:
-        raise ValueError(
-            "n_clusters='auto' compares each feature's profiles in two halves of "
-            f"the cells, which needs at least {2 * n_bins} cells for {n_bins} "
-            f"bins; pseudotime scored {n_cells}. Lower chunk_size or pass a "
-            "number as n_clusters"
-        )
 
 
-def half_profile_bins_bytes(n_cells: int, window_size: int, n_bins: int) -> int:
-    """Return the most bytes that :func:`half_profile_bins` holds and returns.
+def profile_weights_bytes(
+    n_cells: int, window_size: int, n_bins: int, nthreads: int
+) -> int:
+    """Return the most bytes that :func:`profile_weights` and the test on its weights hold.
 
-    A half's bins hold its cells once and, on both sides of each bin, the
-    cells that the smoothing window reaches. Building them holds each part
-    twice.
+    The bins hold each cell once and, on both sides of each bin, the cells
+    that the smoothing window reaches; building them holds the weights twice
+    beside eight values for each cell. The test then holds each thread's
+    ordered values and their variances.
     """
-    entries = int(n_cells) + int(n_bins) * (int(window_size) + 2)
-    return 2 * entries * 16
+    cells = int(n_cells)
+    weights = cells + int(n_bins) * (int(window_size) + 2)
+    return max(2 * weights + 8 * cells, weights + 2 * cells * (1 + int(nthreads))) * 8
 
 
-def half_profile_bins(
+def profile_weights(
     ordered_cells: np.ndarray, window_size: int, n_bins: int
-) -> HalfProfileBins:
-    """Return the bins of the profiles of every other cell and of the cells between.
+) -> ProfileWeights:
+    """Return the weights of the bins of a smoothed profile.
 
-    ``ordered_cells`` are the cells' positions in order of pseudotime. Taking
-    every other cell gives both halves the same stretch of pseudotime. In
-    each half, a bin averages its cells after the centered rolling mean of
-    :func:`~cytearc.trajectory.feature_dynamics.aggregate_feature_profiles`,
-    over a window of half as many cells, so it spans the same pseudotime.
+    ``ordered_cells`` are the cells' positions in order of pseudotime, at
+    least one for each bin. The weights give the profiles of
+    :func:`~cytearc.trajectory.feature_dynamics.aggregate_feature_profiles`:
+    each bin averages its cells after a centered rolling mean over
+    ``window_size`` cells, 1 without smoothing.
     """
-    ordered = np.asarray(ordered_cells, dtype=np.int64)
-    require_half_profiles(len(ordered), n_bins)
-    starts = np.zeros((2, n_bins + 1), dtype=np.int64)
-    cells: list[np.ndarray] = []
+    require_profile_bins(n_bins)
+    cells = np.array(ordered_cells, dtype=np.int64)
+    n_cells = len(cells)
+    window = min(max(1, int(window_size)), n_cells)
+    rows = np.arange(n_cells)
+    first = np.maximum(0, rows - (window - 1) // 2)
+    stop = np.minimum(n_cells, rows + window // 2 + 1)
+    first_cells = np.empty(n_bins, dtype=np.int64)
+    starts = np.zeros(n_bins + 1, dtype=np.int64)
     weights: list[np.ndarray] = []
-    covariance = np.zeros((n_bins, n_bins), dtype=np.float64)
-    position = 0
-    for half in range(2):
-        members = ordered[half::2]
-        rows = np.arange(len(members))
-        window = min(max(1, round(window_size / 2)), len(members))
-        first = np.maximum(0, rows - (window - 1) // 2)
-        stop = np.minimum(len(members), rows + window // 2 + 1)
-        reached: list[tuple[int, np.ndarray]] = []
-        starts[half, 0] = position
-        for index, bin_rows in enumerate(np.array_split(rows, n_bins)):
-            low, high = int(first[bin_rows[0]]), int(stop[bin_rows[-1]])
-            share = 1.0 / (stop[bin_rows] - first[bin_rows]) / len(bin_rows)
-            steps = np.zeros(high - low + 1, dtype=np.float64)
-            np.add.at(steps, first[bin_rows] - low, share)
-            np.subtract.at(steps, stop[bin_rows] - low, share)
-            values = np.cumsum(steps)[:-1]
-            cells.append(members[low:high])
-            weights.append(values)
-            reached.append((low, values))
-            position += len(values)
-            starts[half, index + 1] = position
-        # Two bins of white noise covary by the weights of the cells they share.
-        for left in range(n_bins):
-            low, values = reached[left]
-            for right in range(left, n_bins):
-                other_low, other = reached[right]
-                shared = low + len(values) - other_low
-                if shared <= 0:
-                    break
-                overlap = float(
-                    values[other_low - low :][: len(other)] @ other[:shared]
-                )
-                covariance[left, right] += overlap
-                if right != left:
-                    covariance[right, left] += overlap
-    # Profiles are compared about their own means.
-    covariance -= covariance.mean(axis=0)
-    covariance -= covariance.mean(axis=1, keepdims=True)
-    # Satterthwaite's count: a variance of values with this covariance has the
-    # mean and variance of a chi-squared variable with these degrees of freedom.
-    degrees = float(np.trace(covariance) ** 2 / np.square(covariance).sum())
-    return HalfProfileBins(
+    totals = np.zeros(n_cells, dtype=np.float64)
+    squares = np.zeros(n_cells, dtype=np.float64)
+    for index, part in enumerate(np.array_split(rows, n_bins)):
+        low, high = int(first[part[0]]), int(stop[part[-1]])
+        share = 1.0 / (stop[part] - first[part]) / len(part)
+        steps = np.zeros(high - low + 1, dtype=np.float64)
+        np.add.at(steps, first[part] - low, share)
+        np.subtract.at(steps, stop[part] - low, share)
+        values = np.cumsum(steps)[:-1]
+        weights.append(values)
+        first_cells[index] = low
+        starts[index + 1] = starts[index] + len(values)
+        totals[low:high] += values
+        squares[low:high] += values * values
+    ends = first_cells + np.diff(starts)
+    sharing = np.searchsorted(first_cells, ends, side="left") - np.arange(n_bins)
+    # A cell's variance is the mean of its two differences, or its only one.
+    shares = squares - totals * totals / n_bins
+    shares[1:-1] *= 0.5
+    return ProfileWeights(
+        cells=cells,
+        first_cells=first_cells,
         starts=starts,
-        cells=np.concatenate(cells),
         weights=np.concatenate(weights),
-        degrees_of_freedom=degrees,
+        pair_shares=shares[:-1] + shares[1:],
+        width=int(sharing.max()),
     )
 
 
-@njit(cache=True, parallel=True, nogil=True)
-def _agreement_ratios(
-    values: np.ndarray, starts: np.ndarray, cells: np.ndarray, weights: np.ndarray
-) -> np.ndarray:
-    """Return, for each row, the variance of its two half profiles' mean over that of half their difference."""
-    n_bins = starts.shape[1] - 1
-    ratios = np.empty(values.shape[0], dtype=np.float64)
-    for row in prange(values.shape[0]):
-        mean = np.empty(n_bins, dtype=np.float64)
-        difference = np.empty(n_bins, dtype=np.float64)
-        for index in range(n_bins):
-            first = 0.0
-            for entry in range(starts[0, index], starts[0, index + 1]):
-                first += weights[entry] * values[row, cells[entry]]
-            second = 0.0
-            for entry in range(starts[1, index], starts[1, index + 1]):
-                second += weights[entry] * values[row, cells[entry]]
-            mean[index] = first + second
-            difference[index] = first - second
-        mean_center = 0.0
-        difference_center = 0.0
-        for index in range(n_bins):
-            mean_center += mean[index]
-            difference_center += difference[index]
-        mean_center /= n_bins
-        difference_center /= n_bins
-        agreement = 0.0
-        noise = 0.0
-        for index in range(n_bins):
-            agreement += (mean[index] - mean_center) ** 2
-            noise += (difference[index] - difference_center) ** 2
-        if noise > 0.0:
-            ratios[row] = agreement / noise
-        else:
-            ratios[row] = np.inf if agreement > 0.0 else 0.0
-    return ratios
+@njit(cache=True, nogil=True)
+def _band_traces(band: np.ndarray) -> tuple[float, float, float]:
+    """Return the traces of a covariance after centering, of its square and of its cube.
+
+    ``band[i, j]`` is the covariance of the values ``i`` and ``i + j``, zero
+    beyond the band. Centering subtracts the values' own mean, which a profile
+    is compared about.
+    """
+    size, width = band.shape
+    totals = np.zeros(size, dtype=np.float64)
+    trace = 0.0
+    square = 0.0
+    cube = 0.0
+    chained = 0.0
+    for row in range(size):
+        trace += band[row, 0]
+        for offset in range(min(width, size - row)):
+            value = band[row, offset]
+            totals[row] += value
+            square += value * value * (1.0 if offset == 0 else 2.0)
+            if offset:
+                totals[row + offset] += value
+    for row in range(size):
+        for offset in range(min(width, size - row)):
+            column = row + offset
+            product = 0.0
+            for other in range(max(0, column - width + 1), min(size, row + width)):
+                product += (
+                    band[min(row, other), abs(row - other)]
+                    * band[min(column, other), abs(column - other)]
+                )
+            value = band[row, offset] * (1.0 if offset == 0 else 2.0)
+            cube += product * value
+            chained += totals[row] * value * totals[column]
+    grand = totals.sum() / size
+    squares = (totals * totals).sum() / size
+    return (
+        trace - grand,
+        square - 2.0 * squares + grand**2,
+        cube - 3.0 * chained / size + 3.0 * grand * squares - grand**3,
+    )
 
 
-def repeated_profile_p_values(
-    values: np.ndarray, bins: HalfProfileBins, nthreads: int = 1
-) -> np.ndarray:
-    """Test whether each feature's profile repeats in both halves of the cells.
+@njit(cache=True, nogil=True)
+def _profile_scatter(
+    values: np.ndarray,
+    cells: np.ndarray,
+    first_cells: np.ndarray,
+    starts: np.ndarray,
+    weights: np.ndarray,
+    pair_shares: np.ndarray,
+    width: int,
+) -> tuple[float, float, float, float, float]:
+    """Return the scatter of one feature's profile and what its noise is expected to give.
 
-    ``values`` is features by cells. The mean of a feature's two half
-    profiles holds its profile and noise, and half their difference holds
-    noise alone, of the same size, because the halves share no cell. The
-    ratio of their variances therefore follows an F distribution for a
-    feature without a profile, with the bins' degrees of freedom above and
-    below, whatever the feature's expression and noise.
+    The variance of a cell's value is half the squared difference to a
+    neighbor in pseudotime, averaged over its two neighbors.
 
     Returns:
-        The probability of at least the feature's ratio without a profile.
+        The sum of the squared distances of the bins to their mean; the trace
+        of the noise's covariance of the bins about their mean, which is the
+        sum expected from noise; the traces of that covariance's square and
+        cube; and the sum of the squared parts that the pairs of neighbors
+        contribute to the expected sum.
+    """
+    n_cells = len(cells)
+    n_bins = len(first_cells)
+    ordered = np.empty(n_cells, dtype=np.float64)
+    variances = np.empty(n_cells, dtype=np.float64)
+    # Measured from the first cell's value, so that equal values stay equal.
+    origin = values[cells[0]]
+    for index in range(n_cells):
+        ordered[index] = values[cells[index]] - origin
+    pairs = 0.0
+    before = 0.5 * (ordered[1] - ordered[0]) ** 2
+    variances[0] = before
+    for index in range(n_cells - 1):
+        after = 0.5 * (ordered[index + 1] - ordered[index]) ** 2
+        if index:
+            variances[index] = 0.5 * (before + after)
+        pairs += (pair_shares[index] * after) ** 2
+        before = after
+    variances[n_cells - 1] = before
+    profile = np.zeros(n_bins, dtype=np.float64)
+    band = np.zeros((n_bins, width), dtype=np.float64)
+    for left in range(n_bins):
+        # Where the weight of the ordered cell 0 would be.
+        left_start = starts[left] - first_cells[left]
+        stop = first_cells[left] + starts[left + 1] - starts[left]
+        for index in range(first_cells[left], stop):
+            weight = weights[left_start + index]
+            profile[left] += weight * ordered[index]
+            band[left, 0] += weight * weight * variances[index]
+        for right in range(left + 1, min(n_bins, left + width)):
+            right_start = starts[right] - first_cells[right]
+            for index in range(first_cells[right], stop):
+                band[left, right - left] += (
+                    weights[left_start + index]
+                    * weights[right_start + index]
+                    * variances[index]
+                )
+    center = profile.sum() / n_bins
+    scatter = 0.0
+    for index in range(n_bins):
+        scatter += (profile[index] - center) ** 2
+    trace, square, cube = _band_traces(band)
+    return scatter, trace, square, cube, pairs
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def _profile_scatters(
+    values: np.ndarray,
+    cells: np.ndarray,
+    first_cells: np.ndarray,
+    starts: np.ndarray,
+    weights: np.ndarray,
+    pair_shares: np.ndarray,
+    width: int,
+) -> np.ndarray:
+    """Return :func:`_profile_scatter` of each row, features by its five values."""
+    scatters = np.empty((values.shape[0], 5), dtype=np.float64)
+    for row in prange(values.shape[0]):
+        scatters[row] = _profile_scatter(
+            values[row], cells, first_cells, starts, weights, pair_shares, width
+        )
+    return scatters
+
+
+def changing_profile_p_values(
+    values: np.ndarray, weights: ProfileWeights, nthreads: int = 1
+) -> np.ndarray:
+    """Test whether each feature's profile varies more than noise makes it vary.
+
+    ``values`` is features by cells. A profile of cells without a pattern
+    still varies, because each bin averages a limited number of noisy cells.
+    The differences between neighbors in pseudotime, which a gradual change
+    leaves out, give the noise of each cell, and with the cells' weights the
+    covariance of the bins from noise alone. The variance of the profile over
+    the variance that this covariance expects is held against an F
+    distribution. Its degrees of freedom above match the first three moments
+    of a sum of squares with that covariance, and those below the precision of
+    the noise's estimate, so each feature has its own: noise that changes
+    along pseudotime, as with the cells' total counts, and values in a few
+    cells leave fewer of them.
+
+    Returns:
+        The probability of at least the feature's variance without a pattern.
     """
     rows = np.ascontiguousarray(values, dtype=np.float64)
     with numba_threads(nthreads):
-        ratios = _agreement_ratios(rows, bins.starts, bins.cells, bins.weights)
-    degrees = bins.degrees_of_freedom
-    return np.asarray(f_distribution.sf(ratios, degrees, degrees), dtype=np.float64)
+        scatters = _profile_scatters(
+            rows,
+            weights.cells,
+            weights.first_cells,
+            weights.starts,
+            weights.weights,
+            weights.pair_shares,
+            weights.width,
+        )
+    # Without any noise, any change is a pattern.
+    p_values = np.where(scatters[:, 0] > 0.0, 0.0, 1.0)
+    noisy = scatters[:, 1] > 0.0
+    scatter, trace, square, cube, pairs = scatters[noisy].T
+    spread = square / trace**2
+    above = spread**3 / (cube / trace**3) ** 2
+    ratio = 1.0 + (scatter / trace - 1.0) / np.sqrt(above * spread)
+    below = 2.0 * trace**2 / pairs
+    p_values[noisy] = f_distribution.sf(np.maximum(ratio, 0.0), above, below)
+    return p_values
 
 
-def repeated_profiles(p_values: np.ndarray) -> np.ndarray:
-    """Return which features have a profile that repeats, at a false discovery rate of 1%.
+def changing_profiles(p_values: np.ndarray) -> np.ndarray:
+    """Return which features have a profile that changes, at a false discovery rate of 1%.
 
-    ``p_values`` are those of :func:`repeated_profile_p_values`, NaN for
+    ``p_values`` are those of :func:`changing_profile_p_values`, NaN for
     features that are not tested, which are not among those returned.
     """
     return np.asarray(
-        np.nan_to_num(adjust_pvalues(p_values), nan=1.0) <= REPEATED_PROFILE_FDR
+        np.nan_to_num(adjust_pvalues(p_values), nan=1.0) <= CHANGING_PROFILE_FDR
     )
 
 

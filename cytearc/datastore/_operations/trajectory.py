@@ -111,7 +111,7 @@ from ...trajectory.feature_dynamics import (
 )
 from ...trajectory.feature_modules import (
     distinct_modules_bytes as _distinct_modules_bytes_impl,
-    require_half_profiles as _require_half_profiles_impl,
+    require_profile_bins as _require_profile_bins_impl,
 )
 from ...trajectory.parameters import (
     FATE_PARAMETERS as _FATE_PARAMETERS,
@@ -536,11 +536,11 @@ def _feature_modules(
 ) -> np.ndarray:
     """Return the module of each valid feature of a pseudotime aggregation.
 
-    With ``p_values``, that each feature's profile repeats in two halves of
-    the cells, the number of modules follows from the profiles. The features
-    whose profiles do not repeat are then left out: ``valid`` is cleared and
-    ``data`` zeroed for them in place, as for the features that ``min_exp``
-    leaves out.
+    With ``p_values``, that each feature's profile varies more than noise
+    makes it vary, the number of modules follows from the profiles. The
+    features whose profiles do not are then left out: ``valid`` is cleared
+    and ``data`` zeroed for them in place, as for the features that
+    ``min_exp`` leaves out.
     """
     min_exp = parameters["min_exp"]
     n_selected = len(valid)
@@ -566,26 +566,26 @@ def _feature_modules(
             nthreads=nthreads,
             space=str(ann_params["space"]),
         )
-    from ...trajectory.feature_modules import distinct_modules, repeated_profiles
+    from ...trajectory.feature_modules import changing_profiles, distinct_modules
 
-    repeated = repeated_profiles(p_values)
-    kept = int(np.count_nonzero(repeated))
+    changing = changing_profiles(p_values)
+    kept = int(np.count_nonzero(changing))
     if kept < 2:
         raise ValueError(
             f"Only {retained} of {n_selected} selected features have mean "
             f"expression above min_exp={min_exp} and a non-constant profile, and "
-            f"{kept} of them have a profile that repeats in both halves of the "
-            "cells. n_clusters='auto' needs at least two. Select more features, "
-            "or pass a number as n_clusters to group features without this test."
+            f"{kept} of them have a profile that varies more than noise. "
+            "n_clusters='auto' needs at least two. Select more features, or "
+            "pass a number as n_clusters to group features without this test."
         )
-    valid &= repeated
+    valid &= changing
     data[~valid] = 0.0
     modules = distinct_modules(
         data[valid], parameters["max_module_correlation"], nthreads=nthreads
     )
     logger.info(
         f"Found {modules.max()} modules among {kept} features; left out "
-        f"{retained - kept} whose profiles do not repeat in both halves of the cells"
+        f"{retained - kept} whose profiles vary no more than noise"
     )
     return modules
 
@@ -5847,15 +5847,16 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         numbered from 1 by the median bin of their features' peaks.
 
         ``n_clusters="auto"`` finds the number of modules from the profiles,
-        in two steps. It first leaves out features without a profile that
-        repeats: every other cell in order of pseudotime gives one half
-        profile and the cells between give another, and a feature is kept
-        when the two agree more than noise does, at a false discovery rate of
-        1%. It then groups the kept features by the shape of their profiles,
-        adding one module at a time where the profiles fit their module's
-        average worst, and stops before the averages of two modules correlate
-        above ``max_module_correlation``. The number is the median of nine
-        seeded starts, so the same profiles give the same modules. Gene
+        in two steps. It first leaves out features that do not change along
+        pseudotime. The differences between cells next to each other in
+        pseudotime give each feature's noise, and a feature is kept when its
+        profile varies more than that noise makes it vary, at a false
+        discovery rate of 1%. It then groups the kept features by the shape
+        of their profiles, adding one module at a time where the profiles fit
+        their module's average worst, and stops before the averages of two
+        modules correlate above ``max_module_correlation``. The number is the
+        median of nine seeded starts, so the same profiles give the same
+        modules. Gene
         profiles often change shape gradually, without gaps between groups;
         the number then says how many shapes differ by that much, not how
         many separate groups exist.
@@ -5875,8 +5876,8 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             n_neighbors: Number of neighbors in the feature graph, 11 when
                 None. Only valid when ``n_clusters`` is a number.
             n_clusters: Number of feature modules to create, or ``"auto"`` to
-                find it from the profiles and leave out features without a
-                profile that repeats.
+                find it from the profiles and leave out features that do not
+                change along pseudotime.
             max_module_correlation: Highest Pearson correlation between the
                 averages of two modules that ``n_clusters="auto"`` finds,
                 between 0 and 1 and 0.85 when None. A lower limit gives
@@ -5991,7 +5992,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             chunk_size=validated_parameters["chunk_size"],
         )
         if n_neighbors is None:
-            _require_half_profiles_impl(len(cell_indices), effective_bins)
+            _require_profile_bins_impl(effective_bins)
             resolved_ann_params: dict[str, Any] = {}
         else:
             resolved_ann_params = resolve_aggregation_ann_params(
@@ -6129,7 +6130,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 batch_size=batch_size,
                 norm_params=resolved_norm_params,
                 held_bytes=clustering_bytes,
-                test_halves=n_neighbors is None,
+                test_profiles=n_neighbors is None,
             )
         )
         clusts = _feature_modules(

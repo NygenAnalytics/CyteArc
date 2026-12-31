@@ -2294,7 +2294,7 @@ def test_aggregation_min_exp_filter_failure_creates_no_artifact(
 _FOUND = {"window_size": 100, "chunk_size": 20, "n_clusters": "auto"}
 
 
-def test_aggregation_finds_modules_of_the_features_whose_profiles_repeat(
+def test_aggregation_finds_modules_of_the_features_that_change(
     datastore, pseudotime_scoring, detected_features
 ):
     from scipy.stats import f as f_distribution
@@ -2313,9 +2313,9 @@ def test_aggregation_finds_modules_of_the_features_whose_profiles_repeat(
     valid = np.asarray(group["valid_features"][:])
     modules = np.asarray(group["feature_clusters"][:])
 
-    # The same test from the raw counts: each half's bins are the means of
-    # rolling means, and the noise's degrees of freedom are read off the
-    # covariance of the bins of unit noise.
+    # The same test from the raw counts: the bins are the means of rolling
+    # means, and the covariance that noise gives them is written out for each
+    # feature from the differences between neighbors in pseudotime.
     scored = datastore.trajectory.load_pseudotime(pseudotime_scoring)
     cells = read_stored_selection_indices(
         datastore.zw,
@@ -2333,32 +2333,38 @@ def test_aggregation_finds_modules_of_the_features_whose_profiles_repeat(
     totals = np.asarray(datastore.cells.fetch_all("RNA_nCounts"), dtype=float)[cells]
     values = float(datastore.RNA.sf) * counts / totals[:, None]
 
-    def half_profiles(matrix):
-        halves = []
-        for half in (matrix[0::2], matrix[1::2]):
-            # A centered window of an even width reaches one cell further on
-            # the right, where the window of pandas reaches it on the left.
-            smooth = (
-                pd.DataFrame(half[::-1])
-                .rolling(50, min_periods=1, center=True)
-                .mean()
-                .to_numpy()[::-1]
-            )
-            halves.append(np.stack([b.mean(0) for b in np.array_split(smooth, 20)]))
-        return halves
+    def binned(matrix):
+        # A centered window of an even width reaches one cell further on the
+        # right, where the window of pandas reaches it on the left.
+        smooth = (
+            pd.DataFrame(matrix[::-1])
+            .rolling(100, min_periods=1, center=True)
+            .mean()
+            .to_numpy()[::-1]
+        )
+        bins = np.stack([part.mean(0) for part in np.array_split(smooth, 20)])
+        return bins - bins.mean(0)
 
-    first, second = half_profiles(values)
-    first_unit, second_unit = half_profiles(np.eye(len(cells)))
-    noise = first_unit - second_unit
-    noise = noise - noise.mean(0)
-    spectrum = np.linalg.eigvalsh(noise @ noise.T)
-    degrees = spectrum.sum() ** 2 / np.square(spectrum).sum()
+    unit = binned(np.eye(len(cells)))
+    scatters = np.square(binned(values)).sum(0)
+    halves = np.diff(values, axis=0) ** 2 / 2
     expressed = values.mean(0) > 1e-3
-    with np.errstate(divide="ignore", invalid="ignore"):
-        ratios = (first + second).var(0) / (first - second).var(0)
-    p_values = f_distribution.sf(ratios[expressed], degrees, degrees)
+    p_values = np.ones(len(selected))
+    for index in np.flatnonzero(expressed & (halves.sum(0) > 0)):
+        half = halves[:, index]
+        # The first and the last cell have one neighbor, the others two.
+        variances = np.r_[half[0], (half[1:] + half[:-1]) / 2, half[-1]]
+        spectrum = np.linalg.eigvalsh((unit * variances) @ unit.T)
+        trace, square, cube = (np.sum(spectrum**power) for power in (1, 2, 3))
+        shares = np.square(unit).sum(0) * np.r_[1.0, np.full(len(cells) - 2, 0.5), 1.0]
+        pairs = np.square((shares[1:] + shares[:-1]) * half).sum()
+        above = square**3 / cube**2
+        ratio = 1 + (scatters[index] - trace) / np.sqrt(square * above)
+        p_values[index] = f_distribution.sf(
+            max(ratio, 0.0), above, 2 * trace**2 / pairs
+        )
     expected = np.zeros(len(selected), dtype=bool)
-    expected[expressed] = false_discovery_control(p_values) <= 0.01
+    expected[expressed] = false_discovery_control(p_values[expressed]) <= 0.01
 
     np.testing.assert_array_equal(valid, expected)
     assert 0 < valid.sum() < expressed.sum()
@@ -2461,7 +2467,6 @@ def test_a_number_of_modules_keeps_the_record_that_earlier_releases_saved(
         ({"max_module_correlation": "0.9"}, TypeError, "must be a real number"),
         ({"nan_cluster_value": 40}, ValueError, "nan_cluster_value must be below 1"),
         ({"chunk_size": 2}, ValueError, "at least 3 bins; chunk_size gives 2"),
-        ({"chunk_size": 450}, ValueError, "at least 900 cells for 450 bins"),
         ({"min_exp": 1e12}, ValueError, "Only 0 of 40 selected features .* 0 of them"),
     ],
 )

@@ -6,18 +6,19 @@ from typing import Any
 
 import numpy as np
 import pytest
-from scipy.stats import f as f_distribution
+from scipy.stats import chi2
 
 from cytearc.trajectory import feature_modules
 from cytearc.trajectory.feature_dynamics import aggregate_feature_profiles
 from cytearc.trajectory.feature_modules import (
+    ProfileWeights,
+    changing_profile_p_values,
+    changing_profiles,
     distinct_modules,
     distinct_modules_bytes,
-    half_profile_bins,
-    half_profile_bins_bytes,
-    repeated_profile_p_values,
-    repeated_profiles,
-    require_half_profiles,
+    profile_weights,
+    profile_weights_bytes,
+    require_profile_bins,
 )
 from tests.memory_helpers import held_within_charge, traced_reruns
 
@@ -66,186 +67,209 @@ def _module_correlations(profiles: np.ndarray, modules: np.ndarray) -> np.ndarra
     return correlations[np.triu_indices(len(averages), 1)]
 
 
-# Two half profiles
+# Features that change along pseudotime
 
 
-@pytest.mark.parametrize(("n_cells", "window"), [(400, 40), (401, 41), (100, 1000)])
-def test_half_profiles_are_the_profiles_of_every_other_cell(n_cells, window):
+def _bins_by_cells(weights: ProfileWeights) -> np.ndarray:
+    """Write out the weights of the bins, bins by ordered cells."""
+    matrix = np.zeros((len(weights.first_cells), len(weights.cells)))
+    for index, first in enumerate(weights.first_cells):
+        values = weights.weights[weights.starts[index] : weights.starts[index + 1]]
+        matrix[index, first : first + len(values)] = values
+    return matrix
+
+
+def _centered(matrix: np.ndarray) -> np.ndarray:
+    matrix = matrix - matrix.mean(0)
+    return matrix - matrix.mean(1, keepdims=True)
+
+
+def _counts(
+    rng: np.random.Generator, totals: np.ndarray, n_features: int = 6000
+) -> np.ndarray:
+    """Return overdispersed counts of a constant rate over each cell's total, and its share of it."""
+    means = rng.lognormal(0.0, 1.5, size=(n_features, 1))
+    rates = means * totals * rng.gamma(2.0, 0.5, size=(n_features, len(totals)))
+    return rng.poisson(rates) / totals
+
+
+@pytest.mark.parametrize(
+    ("n_cells", "window", "n_bins"),
+    [(400, 40, 20), (401, 41, 20), (100, 1000, 20), (400, 1, 20), (30, 7, 30)],
+)
+def test_weights_give_the_profiles_of_the_aggregation(n_cells, window, n_bins):
     rng = np.random.default_rng(1)
     ordered = rng.permutation(n_cells)
     values = rng.gamma(2.0, size=(3, n_cells))
 
-    bins = half_profile_bins(ordered, window, 20)
+    weights = profile_weights(ordered, window, n_bins)
 
-    for half in range(2):
-        cells = ordered[half::2]
-        # The aggregation's own profiles of the half, over half the window.
-        expected, _ = aggregate_feature_profiles(
-            values[:, cells].T,
-            np.arange(len(cells)),
-            np.arange(3),
-            min_expression=0.0,
-            window_size=min(round(window / 2), len(cells)),
-            n_bins=20,
-            smooth=True,
-            z_scale=False,
-        )
-        for index in range(20):
-            entries = slice(bins.starts[half, index], bins.starts[half, index + 1])
-            assert set(bins.cells[entries]) <= set(cells)
-            assert bins.weights[entries].sum() == pytest.approx(1.0)
-            np.testing.assert_allclose(
-                values[:, bins.cells[entries]] @ bins.weights[entries],
-                expected[:, index],
-            )
+    expected, _ = aggregate_feature_profiles(
+        values.T,
+        ordered,
+        np.arange(3),
+        min_expression=0.0,
+        window_size=min(window, n_cells),
+        n_bins=n_bins,
+        smooth=window > 1,
+        z_scale=False,
+    )
+    matrix = _bins_by_cells(weights)
+    np.testing.assert_allclose(matrix.sum(1), 1.0)
+    np.testing.assert_allclose(values[:, ordered] @ matrix.T, expected)
 
 
-def test_unsmoothed_equal_bins_have_one_degree_of_freedom_less_than_bins():
-    # Without smoothing, noise in equal bins is independent, and centering
-    # takes one degree of freedom, as in any variance.
-    bins = half_profile_bins(np.arange(400), 1, 20)
-
-    assert bins.degrees_of_freedom == pytest.approx(19.0)
-
-
-def test_smoothing_leaves_fewer_degrees_of_freedom_as_the_scatter_of_noise_shows():
-    bins = half_profile_bins(np.arange(1000), 200, 50)
-    noise = np.random.default_rng(2).normal(size=(4000, 1000))
-    profiles = np.empty((2, 4000, 50))
-    for half, index in np.ndindex(2, 50):
-        entries = slice(bins.starts[half, index], bins.starts[half, index + 1])
-        profiles[half, :, index] = noise[:, bins.cells[entries]] @ bins.weights[entries]
-    variances = (profiles[0] - profiles[1]).var(axis=1)
-
-    # A chi-squared variable with v degrees of freedom has a mean of v and a
-    # variance of 2v, so twice the squared mean over the variance is v.
-    observed = 2 * variances.mean() ** 2 / variances.var()
-
-    assert bins.degrees_of_freedom < 15
-    assert bins.degrees_of_freedom == pytest.approx(observed, rel=0.1)
-
-
-@pytest.mark.parametrize("dispersion", [0.0, 1.0])
-def test_p_values_of_features_without_a_profile_are_uniform(dispersion):
+def test_p_values_of_noise_are_uniform_whatever_the_distribution():
     rng = np.random.default_rng(3)
-    # Counts from rare to abundant, with and without overdispersion.
-    means = rng.lognormal(0.0, 1.5, size=(6000, 1))
-    rates = means * np.ones((1, 600))
-    if dispersion:
-        rates = rates * rng.gamma(1 / dispersion, dispersion, size=rates.shape)
-    values = rng.poisson(rates).astype(float)
-    bins = half_profile_bins(np.arange(600), 60, 25)
+    weights = profile_weights(np.arange(600), 60, 25)
 
-    p_values = repeated_profile_p_values(values, bins)
+    for values in (rng.normal(size=(6000, 600)), _counts(rng, np.ones(600))):
+        p_values = changing_profile_p_values(values, weights)
 
-    # Four standard errors of a share of 6,000 features.
+        # Four standard errors of a share of 6,000 features. Counts in few
+        # cells leave the test on the safe side.
+        for level in (0.05, 0.01, 0.001):
+            error = np.sqrt(level * (1 - level) / 6000)
+            assert np.mean(p_values <= level) <= level + 4 * error
+        assert np.mean(p_values <= 0.05) > 0.03
+
+
+def test_noise_that_changes_along_pseudotime_is_no_pattern():
+    # The first fifth of the cells hold a fifth of the counts of the others,
+    # which spreads their shares more, around the same mean.
+    rng = np.random.default_rng(4)
+    totals = np.where(np.arange(1000) < 200, 0.2, 1.0)
+    weights = profile_weights(np.arange(1000), 100, 50)
+    values = _counts(rng, totals)
+
+    p_values = changing_profile_p_values(values, weights)
+
     for level in (0.05, 0.01, 0.001):
         error = np.sqrt(level * (1 - level) / 6000)
-        assert np.mean(p_values <= level) == pytest.approx(level, abs=4 * error)
+        assert np.mean(p_values <= level) <= level + 4 * error
+    assert not changing_profiles(p_values).any()
+    # Degrees of freedom shared by all features would call this noise a
+    # pattern: the noisy fifth holds most of the scatter in a few bins.
+    matrix = _bins_by_cells(weights)
+    even = np.linalg.eigvalsh(_centered(matrix @ matrix.T))
+    shared = even.sum() ** 2 / np.square(even).sum()
+    scatters = feature_modules._profile_scatters(values, *_kernel_arguments(weights))
+    seen = scatters[:, 1] > 0
+    ratios = scatters[seen, 0] / scatters[seen, 1]
+    assert np.mean(chi2.sf(ratios * shared, shared) <= 0.01) > 0.02
 
 
-def test_p_values_follow_the_f_distribution_of_the_two_variances():
-    rng = np.random.default_rng(4)
-    values = rng.normal(size=(5, 120))
-    # Without smoothing, a bin of a half is the plain mean of its cells.
-    bins = half_profile_bins(np.arange(120), 1, 10)
-    first = values[:, 0::2].reshape(5, 10, 6).mean(2)
-    second = values[:, 1::2].reshape(5, 10, 6).mean(2)
-    ratios = (first + second).var(1) / (first - second).var(1)
-
-    np.testing.assert_allclose(
-        repeated_profile_p_values(values, bins), f_distribution.sf(ratios, 9, 9)
-    )
-
-
-def test_p_values_separate_profiles_from_noise_whatever_the_scale():
+def test_p_values_are_the_tail_of_the_scatter_that_the_noise_gives():
+    # Noise five times as wide in the first fifth of the cells.
     rng = np.random.default_rng(5)
+    spread = np.where(np.arange(2000) < 400, 5.0, 1.0)
+    weights = profile_weights(np.arange(2000), 200, 50)
+    matrix = _bins_by_cells(weights) * spread
+    spectrum = np.linalg.eigvalsh(_centered(matrix @ matrix.T))
+    # The scatter of the profile of normal noise is a sum of its squares, each
+    # times an eigenvalue of the covariance of the bins.
+    draws = rng.chisquare(1.0, size=(400_000, 50)) @ spectrum
+    noise = rng.normal(size=(400, 2000)) * spread
+    wave = np.sin(np.linspace(0.0, 2 * np.pi, 2000))
+
+    values = noise + 0.45 * wave
+    p_values = changing_profile_p_values(values, weights)
+
+    profiles = values @ _bins_by_cells(weights).T
+    scatters = np.square(profiles - profiles.mean(1, keepdims=True)).sum(1)
+    exact = 1.0 - np.searchsorted(np.sort(draws), scatters) / len(draws)
+    seen = exact > 2e-4
+    # The noise is estimated for each feature, so features scatter about the
+    # exact tail, on neither side.
+    ratios = np.log(p_values[seen] / exact[seen])
+    assert seen.sum() > 100
+    assert abs(np.median(ratios)) < 0.1
+
+
+def test_p_values_separate_patterns_from_noise_whatever_the_scale():
+    rng = np.random.default_rng(6)
     time = np.linspace(0.0, 1.0, 800)
     flat = rng.poisson(3.0, size=(50, 800))
     peaked = rng.poisson(
         1.0 + 6.0 * np.exp(-0.5 * ((time - 0.4) / 0.1) ** 2), (50, 800)
     )
     values = np.vstack([flat, peaked]).astype(float)
-    bins = half_profile_bins(np.arange(800), 80, 40)
+    weights = profile_weights(np.arange(800), 80, 40)
 
-    p_values = repeated_profile_p_values(values, bins)
+    p_values = changing_profile_p_values(values, weights)
 
-    assert p_values[50:].max() < 1e-4 < p_values[:50].min()
+    assert p_values[50:].max() < 1e-12 < p_values[:50].min()
     np.testing.assert_allclose(
-        repeated_profile_p_values(values * 1e4 + 7.0, bins), p_values, rtol=1e-6
+        changing_profile_p_values(values * 1e4 + 7.0, weights), p_values, rtol=1e-6
     )
     np.testing.assert_array_equal(
-        repeated_profile_p_values(values, bins, nthreads=4), p_values
+        changing_profile_p_values(values, weights, nthreads=4), p_values
     )
 
 
 def test_p_values_read_the_cells_in_their_given_order():
-    rng = np.random.default_rng(6)
+    rng = np.random.default_rng(7)
     ordered = rng.permutation(300)
     values = np.empty((1, 300))
     values[0, ordered] = np.linspace(0.0, 1.0, 300) + rng.normal(0, 0.1, 300)
 
-    in_order = repeated_profile_p_values(values, half_profile_bins(ordered, 30, 15))
-    as_stored = repeated_profile_p_values(
-        values, half_profile_bins(np.arange(300), 30, 15)
+    in_order = changing_profile_p_values(values, profile_weights(ordered, 30, 15))
+    as_stored = changing_profile_p_values(
+        values, profile_weights(np.arange(300), 30, 15)
     )
 
-    assert in_order[0] < 1e-6 < as_stored[0]
+    assert in_order[0] < 1e-12 < as_stored[0]
 
 
-def test_p_values_of_noiseless_features():
-    # Neighbors hold equal values, so that the two halves agree exactly.
-    rising = np.repeat(np.arange(50.0), 2)
-    values = np.vstack([rising, np.full(100, 3.0)])
-    bins = half_profile_bins(np.arange(100), 1, 10)
+def test_p_values_of_features_without_noise():
+    # Only a step between two equal runs, and one value everywhere, 0.1, whose
+    # weighted sums round differently from bin to bin.
+    values = np.vstack([np.repeat([0.0, 1.0], 500), np.full(1000, 0.1)])
+    weights = profile_weights(np.arange(1000), 100, 10)
 
-    np.testing.assert_array_equal(repeated_profile_p_values(values, bins), [0.0, 1.0])
+    p_values = changing_profile_p_values(values, weights)
+
+    # The one difference between neighbors leaves two degrees of freedom.
+    assert p_values[0] < 1e-4
+    assert p_values[1] == 1.0
 
 
-def test_repeated_profiles_controls_the_false_discovery_rate():
+def test_changing_profiles_controls_the_false_discovery_rate():
     # Of four tests at 1%, the sorted p-values are held against 0.25%, 0.5%,
     # 0.75% and 1%. The largest that passes, 0.74%, takes the smaller ones with
     # it, 0.52% included, which its own threshold refuses.
     p_values = np.array([0.0074, np.nan, 0.002, 0.9, 0.0052])
 
     np.testing.assert_array_equal(
-        repeated_profiles(p_values), [True, False, True, False, True]
+        changing_profiles(p_values), [True, False, True, False, True]
     )
-    assert not repeated_profiles(np.full(3, np.nan)).any()
+    assert not changing_profiles(np.full(3, np.nan)).any()
 
 
 def test_strong_features_are_kept_when_they_are_tested_alone():
     # A rule that estimates the noise from the other features keeps none here.
-    rng = np.random.default_rng(7)
+    rng = np.random.default_rng(8)
     time = np.linspace(0.0, 1.0, 600)
     values = rng.poisson(1 + 9 * time, size=(3, 600)).astype(float)
-    bins = half_profile_bins(np.arange(600), 60, 30)
+    weights = profile_weights(np.arange(600), 60, 30)
 
-    assert repeated_profiles(repeated_profile_p_values(values, bins)).all()
+    assert changing_profiles(changing_profile_p_values(values, weights)).all()
 
 
-@pytest.mark.parametrize(
-    ("n_cells", "n_bins", "message"),
-    [
-        (100, 2, "at least 3 bins; chunk_size gives 2"),
-        (99, 50, "at least 100 cells for 50 bins; pseudotime scored 99"),
-    ],
-)
-def test_half_profiles_need_enough_cells_and_bins(n_cells, n_bins, message):
+def test_profiles_need_three_bins():
+    message = "at least 3 bins; chunk_size gives 2"
     with pytest.raises(ValueError, match=message):
-        require_half_profiles(n_cells, n_bins)
+        require_profile_bins(2)
     with pytest.raises(ValueError, match=message):
-        half_profile_bins(np.arange(n_cells), 10, n_bins)
+        profile_weights(np.arange(100), 10, 2)
+    require_profile_bins(3)
 
 
-def test_half_profiles_take_the_fewest_cells_that_are_enough():
-    require_half_profiles(100, 50)
+def test_as_many_bins_as_cells_weigh_each_cell_alone():
+    weights = profile_weights(np.arange(50)[::-1], 1, 50)
 
-    bins = half_profile_bins(np.arange(100), 1, 50)
-
-    # Each bin of each half is one cell.
-    np.testing.assert_array_equal(np.sort(bins.cells), np.arange(100))
-    np.testing.assert_array_equal(bins.weights, np.ones(100))
+    np.testing.assert_array_equal(_bins_by_cells(weights), np.eye(50))
+    np.testing.assert_array_equal(weights.cells, np.arange(50)[::-1])
 
 
 # The number of modules
@@ -423,26 +447,55 @@ def _kernel(name: str, compiled: bool) -> Any:
 _COMPILED = pytest.mark.parametrize("compiled", [True, False], ids=["jit", "python"])
 
 
+def _kernel_arguments(weights: ProfileWeights) -> tuple[Any, ...]:
+    return (
+        weights.cells,
+        weights.first_cells,
+        weights.starts,
+        weights.weights,
+        weights.pair_shares,
+        weights.width,
+    )
+
+
 @_COMPILED
-def test_agreement_ratios_compare_the_mean_and_the_difference_of_the_halves(compiled):
-    # Two bins of two cells in each half; the halves of the last two rows agree.
-    starts = np.array([[0, 2, 4], [4, 6, 8]])
-    cells = np.arange(8)
-    values = np.array(
-        [
-            [1.0, 3.0, 5.0, 7.0, 0.0, 2.0, 8.0, 8.0],
-            [1.0, 1.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0],
-            [4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
-        ]
+@pytest.mark.parametrize(
+    ("n_cells", "window", "n_bins"),
+    [(60, 1, 10), (101, 20, 7), (120, 50, 40), (90, 90, 12), (3, 1, 3)],
+)
+def test_the_scatter_and_its_expectation_match_the_covariance_written_out(
+    compiled, n_cells, window, n_bins
+):
+    rng = np.random.default_rng(9)
+    values = rng.gamma(1.0, size=(2, n_cells))
+    ordered = rng.permutation(n_cells)
+    weights = profile_weights(ordered, window, n_bins)
+    matrix = _bins_by_cells(weights)
+
+    def covariance(halves: np.ndarray) -> np.ndarray:
+        """The covariance of centered bins whose cells differ by these squares from the next."""
+        inner = (halves[1:] + halves[:-1]) / 2
+        return _centered((matrix * np.r_[halves[0], inner, halves[-1]]) @ matrix.T)
+
+    scatters = _kernel("_profile_scatters", compiled)(
+        values, *_kernel_arguments(weights)
     )
 
-    ratios = _kernel("_agreement_ratios", compiled)(
-        values, starts, cells, np.full(8, 0.5)
-    )
-
-    # The halves are (2, 6) and (1, 8): their sums differ by 11 between the
-    # bins and their differences by 3.
-    np.testing.assert_allclose(ratios, [121 / 9, np.inf, 0.0])
+    for row, found in zip(values, scatters, strict=True):
+        profile = matrix @ row[ordered]
+        halves = np.diff(row[ordered]) ** 2 / 2
+        noise = covariance(halves)
+        pairs = [np.trace(covariance(pair)) for pair in np.diag(halves)]
+        np.testing.assert_allclose(
+            found,
+            [
+                np.square(profile - profile.mean()).sum(),
+                np.trace(noise),
+                np.trace(noise @ noise),
+                np.trace(noise @ noise @ noise),
+                np.square(pairs).sum(),
+            ],
+        )
 
 
 @_COMPILED
@@ -567,9 +620,15 @@ def test_modules_hold_no_more_than_they_charge():
 
 
 @pytest.mark.parametrize("window", [1, 200, 40_000])
-def test_half_profile_bins_hold_no_more_than_they_charge(window):
+@pytest.mark.parametrize("nthreads", [1, 4])
+def test_the_profile_test_holds_no_more_than_it_charges(window, nthreads):
     ordered = np.arange(40_000)
+    values = np.random.default_rng(10).normal(size=(8, 40_000))
 
-    peak = _peak_bytes(lambda: half_profile_bins(ordered, window, 50))
+    def test_profiles() -> None:
+        weights = profile_weights(ordered, window, 50)
+        changing_profile_p_values(values, weights, nthreads)
 
-    assert held_within_charge(peak, half_profile_bins_bytes(40_000, window, 50))
+    peak = _peak_bytes(test_profiles)
+
+    assert held_within_charge(peak, profile_weights_bytes(40_000, window, 50, nthreads))
