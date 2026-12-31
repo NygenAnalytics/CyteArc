@@ -14,6 +14,8 @@ from cytearc.trajectory.results import (
     LineageDriverResult,
     LineageMarkerResult,
     LineageTreeResult,
+    PseudotimeMarkerResult,
+    marker_columns,
 )
 
 
@@ -48,6 +50,25 @@ def _lineage_table(*extra: str, drop: tuple[str, ...] = ()) -> pd.DataFrame:
     }
     for name in extra:
         columns[name] = [0.1, np.nan, -0.5, 0.8]
+    return pd.DataFrame(
+        {name: values for name, values in columns.items() if name not in drop}
+    )
+
+
+def _shape_table(*, lineages: bool, drop: tuple[str, ...] = ()) -> pd.DataFrame:
+    columns = {
+        "feature_index": [0, 3],
+        "feature_name": ["g0", "g3"],
+        "feature_id": ["id0", "id3"],
+        "status": ["changes", "not tested"],
+        "mean_expression": [0.4, 0.0],
+        "p_value": [0.001, np.nan],
+        "p_value_adjusted": [0.002, np.nan],
+        "log2_fold_change": [1.5, np.nan],
+        "peak_pseudotime": [0.7, np.nan],
+    }
+    if lineages:
+        columns["lineage"] = ["A", "A"]
     return pd.DataFrame(
         {name: values for name, values in columns.items() if name not in drop}
     )
@@ -210,6 +231,77 @@ def test_lineage_marker_result_rejects_incomplete_tables_and_misaligned_counts()
             ValueError, match="Effective cell counts must align with the lineages"
         ):
             _marker_result(effective_cells=effective_cells)
+
+
+def _one_order_result(**overrides) -> PseudotimeMarkerResult:
+    values = {
+        "ref": _ref("pseudotime_markers", "1"),
+        "table": _shape_table(lineages=False),
+        "assay": "RNA",
+        "cell_selection": _CELLS,
+        "feature_selection": _FEATURES,
+        "pseudotime": _ref("pseudotime", "7"),
+        "method": "any_shape",
+    }
+    values.update(overrides)
+    return PseudotimeMarkerResult(**values)
+
+
+@pytest.mark.parametrize("lineages", [False, True], ids=["one order", "lineages"])
+def test_marker_results_need_the_columns_of_their_method(lineages):
+    label = "Lineage-marker" if lineages else "Pseudotime marker"
+    build = _marker_result if lineages else _one_order_result
+    shape = {"method": "any_shape"}
+
+    assert build(table=_shape_table(lineages=lineages), **shape).method == "any_shape"
+    for name in ("status", "log2_fold_change", "peak_pseudotime", "p_value"):
+        with pytest.raises(
+            ValueError, match=f"{label} table is missing columns: {name}"
+        ):
+            build(table=_shape_table(lineages=lineages, drop=(name,)), **shape)
+    # The table of one method is not that of the other.
+    with pytest.raises(ValueError, match=f"{label} table is missing columns: r_value"):
+        build(table=_shape_table(lineages=lineages), method="correlation")
+    with pytest.raises(ValueError, match="missing columns: log2_fold_change, mean"):
+        build(table=_lineage_table(), **shape)
+    with pytest.raises(ValueError, match="'correlation' or 'any_shape', got 'shape'"):
+        build(method="shape")
+
+
+def test_marker_results_are_of_correlations_unless_they_say_otherwise():
+    assert _marker_result().method == "correlation"
+    result = PseudotimeMarkerResult(
+        _ref("pseudotime_markers", "1"),
+        _lineage_table(),
+        "RNA",
+        _CELLS,
+        _FEATURES,
+        _ref("pseudotime", "7"),
+    )
+    assert result.method == "correlation"
+
+
+def test_the_columns_of_markers_follow_from_what_was_saved():
+    correlations = {"r_value": np.array([0.5]), "p_value": np.array([0.01])}
+    assert marker_columns("correlation", correlations) == correlations
+
+    statistics = {
+        "mean_expression": np.array([1.0, 2.0, 3.0, 4.0]),
+        "p_value": np.array([0.01, 0.001, np.nan, 0.9]),
+        "p_value_adjusted": np.array([0.0101, 0.01, np.nan, 0.95]),
+        "log2_fold_change": np.array([0.5, 1.5, np.nan, 0.0]),
+        "peak_pseudotime": np.array([0.1, 0.2, np.nan, 0.4]),
+    }
+    columns = marker_columns("any_shape", statistics)
+    assert list(columns) == ["status", *statistics]
+    assert columns["status"].tolist() == [
+        "does not change",
+        "changes",
+        "not tested",
+        "does not change",
+    ]
+    for name, values in statistics.items():
+        np.testing.assert_array_equal(columns[name], values)
 
 
 def test_lineage_driver_result_accepts_a_table_with_confidence_intervals():

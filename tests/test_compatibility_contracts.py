@@ -186,6 +186,7 @@ _EXPECTED_RESULT_FIELDS = {
         "cell_selection",
         "feature_selection",
         "pseudotime",
+        "method",
     ),
     trajectory.PseudotimeAggregationResult: (
         "ref",
@@ -207,6 +208,7 @@ _EXPECTED_RESULT_FIELDS = {
         "cell_selection",
         "feature_selection",
         "fate",
+        "method",
     ),
     trajectory.LineageDriverResult: (
         "ref",

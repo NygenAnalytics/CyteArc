@@ -751,6 +751,8 @@ _CONTRACTS = (
             "features": "feature_selection",
             "norm_params": "normalization",
         },
+        # The record names what the method does, and the profiles it tests.
+        signature_only=_classified("transformed", "method"),
         model_only=_classified(
             "resolved_input",
             "cell_selection",
@@ -766,6 +768,8 @@ _CONTRACTS = (
             "p_value_method",
             "adjustment_method",
             "adjustment_scope",
+            "window_size",
+            "n_bins",
         )
         | _classified("execution", "nthreads"),
     ),
@@ -776,6 +780,8 @@ _CONTRACTS = (
             "features": "feature_selection",
             "norm_params": "normalization",
         },
+        # The record names what the method does, and the profiles it tests.
+        signature_only=_classified("transformed", "method"),
         model_only=_classified(
             "resolved_input",
             "cell_selection",
@@ -791,6 +797,8 @@ _CONTRACTS = (
             "p_value_method",
             "adjustment_method",
             "adjustment_scope",
+            "n_bins",
+            "smoothing",
         )
         | _classified("execution", "nthreads"),
     ),

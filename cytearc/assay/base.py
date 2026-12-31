@@ -1060,13 +1060,15 @@ class Assay:
         norm_params: dict[str, Any],
         held_bytes: int = 0,
         test_profiles: bool = False,
+        min_cells: int = 0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, "ProfileChanges | None"]:
         """Aggregate normalized features along a cell ordering in memory.
 
         Returns the features-by-bins profiles, the streamed feature indices,
-        the mask of features that pass the expression and variability filter,
-        and with ``test_profiles`` how the profiles of the features change,
-        for which those that pass the filter are tested. Nothing is written,
+        the mask of features that pass the expression and variability filter
+        and that at least ``min_cells`` cells express, and with
+        ``test_profiles`` how the profiles of the features change, for which
+        those that pass the filter are tested. Nothing is written,
         so a caller can validate the result before it starts an artifact.
         ``held_bytes`` is what the caller holds beside the profiles, such as
         what clustering them takes, which the memory budget must also fit.
@@ -1134,6 +1136,8 @@ class Assay:
                 smooth=smoothen,
                 z_scale=z_scale,
             )
+            if min_cells:
+                batch_valid &= np.count_nonzero(values > 0.0, axis=1) >= min_cells
             del values
             stop = offset + aggregated.shape[0]
             data[offset:stop] = aggregated

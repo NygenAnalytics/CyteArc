@@ -10,6 +10,7 @@ from ..storage.refs import ArtifactRef
 from ..utils.arrays import read_only_copy
 from .artifacts import CHANGE_STATISTICS
 from .curves import curve_values_at, project_onto_curve
+from .feature_changes import CHANGING_PROFILE_FDR
 from .membership import BRANCH_POINT_COLUMNS
 
 
@@ -46,6 +47,17 @@ def change_columns(
         "status": _CHANGE_STATUSES[codes],
         **{name: statistics[name] for name in CHANGE_STATISTICS},
     }
+
+
+def marker_columns(
+    method: str, statistics: Mapping[str, np.ndarray]
+) -> dict[str, np.ndarray]:
+    """Return the columns of a marker table that a search by ``method`` gives its features."""
+    if method == "correlation":
+        return dict(statistics)
+    return change_columns(
+        statistics, statistics["p_value_adjusted"] <= CHANGING_PROFILE_FDR
+    )
 
 
 class _PseudotimeAggregationIdentityCarrier:
@@ -184,7 +196,19 @@ class PotencyResult:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class PseudotimeMarkerResult:
-    """Pseudotime correlation table loaded from an immutable artifact."""
+    """Features associated with pseudotime, loaded from an immutable artifact.
+
+    ``table`` has one row for every selected feature, in the order of the
+    selection, with its ``feature_index``, ``feature_name`` and
+    ``feature_id``. The columns after them depend on the ``method`` of the
+    search. ``"correlation"`` gives ``r_value``, ``p_value`` and
+    ``p_value_adjusted``. ``"any_shape"`` gives the ``status``,
+    ``mean_expression``, ``p_value``, ``p_value_adjusted``,
+    ``log2_fold_change`` and ``peak_pseudotime`` that
+    :class:`PseudotimeAggregationResult` describes, where a feature is
+    ``"not tested"`` when fewer than ``min_cells`` cells express it, or when
+    its value is the same in every cell.
+    """
 
     ref: ArtifactRef
     table: pd.DataFrame = field(repr=False)
@@ -192,6 +216,7 @@ class PseudotimeMarkerResult:
     cell_selection: ArtifactRef
     feature_selection: ArtifactRef
     pseudotime: ArtifactRef
+    method: str = "correlation"
 
     def __post_init__(self) -> None:
         if (
@@ -203,18 +228,11 @@ class PseudotimeMarkerResult:
             raise ValueError(
                 "Pseudotime marker feature selection must belong to its assay"
             )
-        required = {
-            "feature_index",
-            "feature_name",
-            "r_value",
-            "p_value",
-        }
-        missing = required.difference(self.table.columns)
-        if missing:
-            raise ValueError(
-                "Pseudotime marker table is missing columns: "
-                + ", ".join(sorted(missing))
-            )
+        required = _marker_table_columns(
+            self.method,
+            frozenset({"feature_index", "feature_name", "r_value", "p_value"}),
+        )
+        _require_table_columns(self.table, required, "Pseudotime marker")
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -345,6 +363,17 @@ _LINEAGE_TABLE_COLUMNS = frozenset(
 )
 
 
+def _marker_table_columns(method: str, correlations: frozenset[str]) -> frozenset[str]:
+    """Return the columns that a marker table needs, ``correlations`` for a correlation search."""
+    if method == "correlation":
+        return correlations
+    if method == "any_shape":
+        return (correlations - {"r_value"}) | {"status", *CHANGE_STATISTICS}
+    raise ValueError(
+        f"The method of markers must be 'correlation' or 'any_shape', got {method!r}"
+    )
+
+
 def _require_assay_features(
     feature_selection: ArtifactRef, assay: str, label: str
 ) -> None:
@@ -372,8 +401,15 @@ class LineageMarkerResult:
     """Fate-weighted associations of features with pseudotime, per lineage.
 
     ``table`` holds one row per tested or untested selected feature and
-    lineage. ``effective_cells`` gives each lineage's Kish effective number of
-    cells, which its p-values use.
+    lineage. Beside the feature and its ``lineage``, it has the columns that
+    :class:`PseudotimeMarkerResult` describes for the ``method`` of the
+    search, each for the cells of the lineage: with ``"any_shape"`` a
+    feature's ``mean_expression`` weighs every cell by its fate probability,
+    and ``"not tested"`` marks a feature whose expressing cells carry less
+    than ``min_cells`` of that weight.
+
+    ``effective_cells`` gives each lineage's Kish effective number of cells,
+    which the p-values of correlations use.
     """
 
     ref: ArtifactRef
@@ -384,10 +420,15 @@ class LineageMarkerResult:
     cell_selection: ArtifactRef
     feature_selection: ArtifactRef
     fate: ArtifactRef
+    method: str = "correlation"
 
     def __post_init__(self) -> None:
         _require_assay_features(self.feature_selection, self.assay, "Lineage-marker")
-        _require_table_columns(self.table, _LINEAGE_TABLE_COLUMNS, "Lineage-marker")
+        _require_table_columns(
+            self.table,
+            _marker_table_columns(self.method, _LINEAGE_TABLE_COLUMNS),
+            "Lineage-marker",
+        )
         if self.effective_cells.shape != (len(self.lineages),):
             raise ValueError("Effective cell counts must align with the lineages")
         object.__setattr__(

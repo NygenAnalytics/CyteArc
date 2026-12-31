@@ -29,7 +29,9 @@ from cytearc.trajectory.artifacts import (
     LINEAGE_AGGREGATION_PAYLOAD,
     LINEAGE_DRIVER_PAYLOAD,
     LINEAGE_MARKER_PAYLOAD,
+    LINEAGE_MARKER_SEARCHES,
     MARKER_PAYLOAD,
+    MARKER_SEARCHES,
     PSEUDOTIME_PAYLOAD,
     aggregation_check_bytes,
     aggregation_load_bytes,
@@ -722,7 +724,22 @@ def _feature_payload(
             n_clusters=4, n_neighbors=3, nan_cluster_value=-1, n_bins=data_shape[-1]
         )
 
-    if kind == "markers":
+    if kind in ("shape_markers", "lineage_shape_markers"):
+        # Every seventh selected feature was not tested.
+        searches, columns = MARKER_SEARCHES, ()
+        if kind == "lineage_shape_markers":
+            searches, columns = LINEAGE_MARKER_SEARCHES, (n_lineages,)
+            group.create_array("effective_cells", data=np.full(n_lineages, 12.5))
+            arguments["n_lineages"] = n_lineages
+        for name in CHANGE_STATISTICS:
+            values = np.full((n_features, *columns), np.nan)
+            values[selected[valid]] = 0.5
+            if name == "mean_expression":
+                values[selected[~valid]] = 0.0
+            group.create_array(name, data=values, chunks=(rows, *columns))
+        names_stored = searches["any_shape"].payload
+        arguments["payload"] = names_stored
+    elif kind == "markers":
         statistics(None, "r_value", "p_value", "p_value_adjusted")
         names_stored = MARKER_PAYLOAD
     elif kind == "lineage_markers":
@@ -791,6 +808,7 @@ def _feature_payload(
 
 _FEATURE_CHECKS = {
     "markers": (marker_payload_is_valid, marker_check_bytes),
+    "shape_markers": (marker_payload_is_valid, marker_check_bytes),
     "aggregation": (
         aggregation_payload_is_valid,
         lambda group, n_selected: aggregation_check_bytes(
@@ -807,6 +825,14 @@ _FEATURE_CHECKS = {
         lineage_marker_payload_is_valid,
         lambda group, n_selected: lineage_statistics_check_bytes(
             group, LINEAGE_MARKER_PAYLOAD, n_selected=n_selected
+        ),
+    ),
+    "lineage_shape_markers": (
+        lineage_marker_payload_is_valid,
+        lambda group, n_selected: lineage_statistics_check_bytes(
+            group,
+            LINEAGE_MARKER_SEARCHES["any_shape"].payload,
+            n_selected=n_selected,
         ),
     ),
     "drivers": (
@@ -826,6 +852,9 @@ _FEATURE_LOADS = {
     "markers": lambda group, n_selected: marker_load_bytes(
         group, n_selected=n_selected
     ),
+    "shape_markers": lambda group, n_selected: marker_load_bytes(
+        group, n_selected=n_selected
+    ),
     "aggregation": lambda group, n_selected: aggregation_load_bytes(
         group, AGGREGATION_PAYLOAD, n_selected=n_selected
     ),
@@ -834,6 +863,12 @@ _FEATURE_LOADS = {
     ),
     "lineage_markers": lambda group, n_selected: lineage_statistics_load_bytes(
         group, LINEAGE_MARKER_PAYLOAD, n_selected=n_selected, n_lineages=3
+    ),
+    "lineage_shape_markers": lambda group, n_selected: lineage_statistics_load_bytes(
+        group,
+        LINEAGE_MARKER_SEARCHES["any_shape"].payload,
+        n_selected=n_selected,
+        n_lineages=3,
     ),
     "drivers": lambda group, n_selected: lineage_statistics_load_bytes(
         group, LINEAGE_DRIVER_PAYLOAD, n_selected=n_selected, n_lineages=3
@@ -897,6 +932,24 @@ _TRACED_PAYLOADS = [
         "lineage_markers", 30_000, 30_000, 3, 20, 1, 1, id="lineage_markers-every"
     ),
     pytest.param("drivers", 30_000, 30_000, 3, 20, 1, 1, id="drivers-every-feature"),
+    # Changes in any shape: the check keeps the blocks of five statistics,
+    # and copies of their selected features, beside those of the next part.
+    pytest.param(
+        "shape_markers", 200_000, 200_000, 3, 20, 1, 1, id="shape_markers-every-feature"
+    ),
+    pytest.param(
+        "shape_markers", 200_000, 200_000, 3, 20, 1, 10, id="shape_markers-tenth"
+    ),
+    pytest.param(
+        "lineage_shape_markers",
+        100_000,
+        100_000,
+        3,
+        20,
+        1,
+        1,
+        id="lineage_shape_markers-every-feature",
+    ),
     # Profiles of two bins of every feature, read beside the positions,
     # validity and clusters of their block.
     pytest.param("aggregation", 30_000, 30_000, 3, 2, 1, 1, id="aggregation-profiles"),

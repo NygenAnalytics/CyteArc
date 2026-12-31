@@ -324,6 +324,10 @@ class PseudotimeMarkerArguments(OperationArguments):
     gene_batch_size: int | None = execution()
     nthreads: int = execution()
     invalidate_cache: bool = execution()
+    # The profiles that method="any_shape" tests, recorded only with it, so that
+    # records of correlations keep their identity.
+    window_size: int | None = parameter(None, omit_if_none=True)
+    n_bins: int | None = parameter(None, omit_if_none=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,6 +386,9 @@ class LineageMarkerArguments(OperationArguments):
     gene_batch_size: int | None = execution()
     nthreads: int = execution()
     invalidate_cache: bool = execution()
+    # Recorded only with method="any_shape", as a pseudotime marker search's are.
+    n_bins: int | None = parameter(None, omit_if_none=True)
+    smoothing: float | None = parameter(None, omit_if_none=True)
 
 
 @dataclass(frozen=True, slots=True)
