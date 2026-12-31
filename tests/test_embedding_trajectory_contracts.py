@@ -89,6 +89,7 @@ def test_trajectory_results_describe_artifacts_not_metadata_columns() -> None:
         "cell_selection",
         "feature_selection",
         "pseudotime",
+        "table",
     ]
 
 
