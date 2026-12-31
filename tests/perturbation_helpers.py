@@ -129,6 +129,11 @@ def histogram_of(
     return histograms.counts[start:stop], histograms.cells[start:stop]
 
 
+def python_kernel(kernel: Any) -> Any:
+    """Return the Python function of a numba kernel, which NUMBA_DISABLE_JIT leaves as it is."""
+    return getattr(kernel, "py_func", kernel)
+
+
 def use_python_kernels(monkeypatch: pytest.MonkeyPatch, *modules: ModuleType) -> None:
     """Replace every numba kernel of ``modules`` with its Python function.
 

@@ -1881,6 +1881,8 @@ def _aggregation_payload(
     chunk_rows: int | None = None,
     found_modules: bool = False,
     space: str = "l2",
+    n_neighbors: int | None = 1,
+    n_clusters: int = 2,
 ) -> tuple[zarr.Group, Callable[[], bool]]:
     """Store features 0, 2 and 3 of four, with feature 2 excluded from modules.
 
@@ -1913,8 +1915,8 @@ def _aggregation_payload(
             n_features=4,
             selected_features=np.array([0, 2, 3]),
             n_bins=2,
-            n_clusters="auto" if found_modules else 2,
-            n_neighbors=None if found_modules else 1,
+            n_clusters="auto" if found_modules else n_clusters,
+            n_neighbors=None if found_modules else n_neighbors,
             nan_cluster_value=-1,
             ann_params={}
             if found_modules
@@ -1933,6 +1935,21 @@ def test_aggregation_payload_validation_spans_unselected_feature_blocks() -> Non
     _group, is_valid = _aggregation_payload(chunk_rows=1)
 
     assert is_valid()
+
+
+@pytest.mark.parametrize(
+    ("n_neighbors", "n_clusters"),
+    [(None, 2), (2, 2), (1, 3)],
+    ids=["no neighbors", "as many neighbors as features", "more modules than features"],
+)
+def test_aggregation_payload_needs_a_graph_and_a_number_that_its_features_allow(
+    n_neighbors: int | None, n_clusters: int
+) -> None:
+    _group, is_valid = _aggregation_payload(
+        n_neighbors=n_neighbors, n_clusters=n_clusters
+    )
+
+    assert not is_valid()
 
 
 def test_aggregation_payload_of_an_unknown_distance_is_not_valid() -> None:

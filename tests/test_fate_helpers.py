@@ -13,6 +13,7 @@ from cytearc.trajectory import SourceSinkLabelsError, fate as fate_module
 from cytearc.trajectory.fate import (
     _AbsorbedWalk,
     _add_correction,
+    _chance,
     _eliminate,
     _exact_product,
     _exact_step_differences,
@@ -24,6 +25,7 @@ from cytearc.trajectory.fate import (
     _substitute,
     sink_groups,
 )
+from tests.perturbation_helpers import python_kernel
 
 
 def test_each_cell_gets_the_place_of_its_label_among_the_sinks():
@@ -478,6 +480,34 @@ def test_a_walk_between_few_pieces_is_solved_at_once(monkeypatch):
 # Arithmetic that keeps what it rounds away
 
 
+# Each kernel as numba compiles it and as Python, whose lines coverage sees.
+_KERNELS = pytest.mark.parametrize(
+    "source", [lambda kernel: kernel, python_kernel], ids=["jit", "python"]
+)
+
+
+@_KERNELS
+def test_a_step_that_no_link_leads_to_has_no_chance(source):
+    # Cell 0 steps to the cells 1 and 3, cell 1 nowhere and cell 2 to cell 0.
+    links = csr_matrix(
+        (np.array([0.25, 0.75, 1.0]), np.array([1, 3, 0]), np.array([0, 2, 2, 3])),
+        shape=(3, 5),
+    )
+
+    chances = [
+        [
+            source(_chance)(links.data, links.indices, links.indptr, row, col)
+            for col in range(5)
+        ]
+        for row in range(3)
+    ]
+
+    # The cell 4 lies past the last link of cell 0, the cell 2 between its links.
+    np.testing.assert_array_equal(
+        chances, [[0, 0.25, 0, 0.75, 0], [0, 0, 0, 0, 0], [1, 0, 0, 0, 0]]
+    )
+
+
 def _floats(seed: int, n_values: int, span: float) -> np.ndarray:
     """Return floats of either sign whose sizes span ``2 * span`` powers of ten."""
     rng = np.random.default_rng(seed)
@@ -486,13 +516,15 @@ def _floats(seed: int, n_values: int, span: float) -> np.ndarray:
     )
 
 
+@_KERNELS
 @pytest.mark.parametrize("span", [0.1, 10.0, 100.0])
-def test_sums_and_products_keep_exactly_what_they_round_away(span):
+def test_sums_and_products_keep_exactly_what_they_round_away(source, span):
+    exact_sum, exact_product = source(_exact_sum), source(_exact_product)
     for first, second in zip(_floats(1, 500, span), _floats(2, 500, span)):
-        total, lost = _exact_sum(first, second)
+        total, lost = exact_sum(first, second)
         assert Fraction(total) + Fraction(lost) == Fraction(first) + Fraction(second)
         assert abs(lost) <= 2.0**-53 * abs(total)
-        product, lost = _exact_product(first, second)
+        product, lost = exact_product(first, second)
         assert Fraction(product) + Fraction(lost) == Fraction(first) * Fraction(second)
         assert abs(lost) <= 2.0**-53 * abs(product)
 
@@ -557,13 +589,14 @@ def test_both_kernels_take_the_mean_over_the_links_of_each_cell():
     np.testing.assert_allclose(twice, [0.0, 0.0625 - 3.75, 3.75 - 3.5 / 4, 0.0])
 
 
-def test_a_correction_goes_into_values_and_what_they_round_away():
+@_KERNELS
+def test_a_correction_goes_into_values_and_what_they_round_away(source):
     transient = np.array([True, True, True, False])
     values = np.array([0.5, 1.0, -3e20, 1.0])
     remainders = np.array([1e-20, 0.0, 123.0, 0.0])
     correction = np.array([1e-25, 1e-30, 3e20, 7.0])
 
-    _add_correction(transient, values, remainders, correction)
+    source(_add_correction)(transient, values, remainders, correction)
 
     # What is left when a far too large value is taken back moves from the remainder
     # into the value. A cell that ends the walk keeps its value.

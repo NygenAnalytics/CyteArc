@@ -32,6 +32,7 @@ from cytearc.trajectory.lineages import (
     stream_weighted_correlations,
     weighted_correlations,
 )
+from tests.perturbation_helpers import python_kernel, use_python_kernels
 
 
 def _lineage_block(
@@ -468,7 +469,9 @@ def test_weighted_correlation_kernel_agrees_with_its_python_source():
             float(np.finfo(np.float64).eps),
         )
         compiled_r, compiled_status = _weighted_correlation_kernel(*arguments)
-        python_r, python_status = _weighted_correlation_kernel.py_func(*arguments)
+        python_r, python_status = python_kernel(_weighted_correlation_kernel)(
+            *arguments
+        )
         np.testing.assert_array_equal(compiled_status, python_status)
         np.testing.assert_array_equal(compiled_status[-1], LINEAGE_NONFINITE)
         np.testing.assert_allclose(compiled_r, python_r, rtol=1e-15, atol=0.0)
@@ -708,9 +711,7 @@ def test_a_cell_too_light_to_move_the_cut_takes_no_entry(monkeypatch, python_ker
     # and the operator stores no entry for it, not even a zero; cell 2 fills
     # the rest.
     if python_kernels:
-        monkeypatch.setattr(
-            lineages_module, "_bin_overlaps", lineages_module._bin_overlaps.py_func
-        )
+        use_python_kernels(monkeypatch, lineages_module)
     weights = np.array([[0.5], [1e-20], [2.5]])
 
     operator, _, _ = equal_mass_bin_operator(np.arange(3.0), weights, 3)
@@ -785,7 +786,7 @@ def test_bin_overlaps_agrees_with_its_python_source():
     totals = weights.sum(axis=0)
     order = np.argsort(rng.normal(size=9), kind="stable").astype(np.int64)
     outputs = []
-    for kernel in (_bin_overlaps, _bin_overlaps.py_func):
+    for kernel in (_bin_overlaps, python_kernel(_bin_overlaps)):
         counts = np.zeros(9, dtype=np.int64)
         kernel(
             order, weights, totals, 4, counts, np.empty(0, np.int64), np.empty(0), False
@@ -1037,7 +1038,7 @@ def test_bin_sums_kernel_matches_its_python_source_and_a_dense_product():
     )
 
     compiled = _bin_sums(*arguments)
-    python = _bin_sums.py_func(*arguments)
+    python = python_kernel(_bin_sums)(*arguments)
 
     finite = np.array([True, True, True, False, False, True])
     for products, totals, flags in (compiled, python):

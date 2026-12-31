@@ -22,6 +22,7 @@ from cytearc.trajectory.feature_modules import (
     require_profile_bins,
 )
 from tests.memory_helpers import held_within_charge, traced_reruns
+from tests.perturbation_helpers import use_python_kernels
 
 _BINS = 50
 _TIME = np.linspace(0.0, 1.0, _BINS)
@@ -760,15 +761,17 @@ _LAYOUTS = pytest.mark.parametrize(
 @_COMPILED
 @_LAYOUTS
 def test_the_noise_of_features_matches_their_differences(
-    compiled, n_cells, window, n_bins
+    monkeypatch, compiled, n_cells, window, n_bins
 ):
+    if not compiled:
+        use_python_kernels(monkeypatch, feature_modules)
     rng = np.random.default_rng(9)
     values = rng.gamma(1.0, size=(2, n_cells)) - 3.0
     values[1, values[1] < -2.0] = -2.0
     ordered = rng.permutation(n_cells)
     weights = profile_weights(ordered, window, n_bins)
 
-    found = _kernel("_features_noise", compiled)(
+    found = feature_modules._features_noise(
         values, ordered, *_kernel_arguments(weights)
     )
 
@@ -817,6 +820,23 @@ def test_the_covariance_of_the_bins_matches_the_one_written_out(
         ],
         atol=1e-12,
     )
+
+
+@_COMPILED
+def test_noise_levels_stop_at_their_limit_of_steps(compiled):
+    # One feature in two bins of two cells, with variances of 3 and 1 and values
+    # of 1 and 3. Even levels put the feature's factor at 1. With one more even
+    # feature the bins' levels are (2 + 3) / (2 + 1) and (2 + 1) / (2 + 3), which
+    # average 1 after a factor of 15 / 17. A second step would move them on.
+    noise = np.array([[0.0, 0.0, 4.0, 3.0, 1.0, 1.0, 3.0]])
+    edges = np.array([0, 2, 4])
+
+    levels, variances = _kernel("_noise_levels", compiled)(noise, edges, 1e-9, 1)
+    later, _ = _kernel("_noise_levels", compiled)(noise, edges, 1e-9, 2)
+
+    np.testing.assert_allclose(levels, [25 / 17, 9 / 17], rtol=1e-14)
+    np.testing.assert_allclose(variances, [1.0], rtol=1e-14)
+    assert np.abs(later - levels).max() > 0.01
 
 
 @_COMPILED
