@@ -1,6 +1,6 @@
 import threading
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pandas as pd
@@ -47,6 +47,9 @@ from .normalization import (
     normalizes_per_cell,
     uses_library_size_normalization,
 )
+
+if TYPE_CHECKING:
+    from ..trajectory.feature_modules import ProfileChanges
 
 type PercentFeatures = dict[str, str]
 
@@ -1057,17 +1060,16 @@ class Assay:
         norm_params: dict[str, Any],
         held_bytes: int = 0,
         test_profiles: bool = False,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, "ProfileChanges | None"]:
         """Aggregate normalized features along a cell ordering in memory.
 
         Returns the features-by-bins profiles, the streamed feature indices,
         the mask of features that pass the expression and variability filter,
-        and with ``test_profiles`` each such feature's p-value that its
-        profile varies more than noise makes it vary, NaN for the others and
-        None without. Nothing is written, so a caller can validate the result
-        before it starts an artifact. ``held_bytes`` is what the caller holds
-        beside the profiles, such as what clustering them takes, which the
-        memory budget must also fit.
+        and with ``test_profiles`` how the profiles of the features change,
+        for which those that pass the filter are tested. Nothing is written,
+        so a caller can validate the result before it starts an artifact.
+        ``held_bytes`` is what the caller holds beside the profiles, such as
+        what clustering them takes, which the memory budget must also fit.
         """
         from ..trajectory.feature_dynamics import (
             AGGREGATION_SCRATCH_ITEMSIZE,
@@ -1081,6 +1083,7 @@ class Assay:
         ordering_idx = np.argsort(cell_ordering, kind="stable")
         weights = None
         noise = np.empty((0, 0), dtype=np.float64)
+        mean_expression = np.empty(0, dtype=np.float64)
         resident_bytes = (
             data.nbytes
             + feature_indices.nbytes
@@ -1090,7 +1093,7 @@ class Assay:
         )
         if test_profiles:
             from ..trajectory.feature_modules import (
-                changing_profile_p_values,
+                profile_changes,
                 profile_noise,
                 profile_noise_bytes,
                 profile_weights,
@@ -1098,7 +1101,8 @@ class Assay:
 
             window = effective_window if smoothen else 1
             weights = profile_weights(ordering_idx, window, effective_bins)
-            noise = np.empty((n_features, 2 * effective_bins + 3), dtype=np.float64)
+            noise = np.empty((n_features, 2 * effective_bins + 6), dtype=np.float64)
+            mean_expression = np.empty(n_features, dtype=np.float64)
             resident_bytes += profile_noise_bytes(
                 n_features, len(ordering_idx), window, effective_bins, self.nthreads
             )
@@ -1116,11 +1120,10 @@ class Assay:
         ):
             values, labels = cast(tuple[np.ndarray, np.ndarray], item)
             del item
-            batch_noise = (
-                None
-                if weights is None
-                else profile_noise(values, weights, self.nthreads)
-            )
+            batch_noise = batch_means = None
+            if weights is not None:
+                batch_noise = profile_noise(values, weights, self.nthreads)
+                batch_means = values.mean(axis=1)
             aggregated, batch_valid = aggregate_feature_profiles(
                 values.T,
                 ordering_idx,
@@ -1140,12 +1143,23 @@ class Assay:
                 kept = batch_noise[batch_valid]
                 noise[tested : tested + len(kept)] = kept
                 tested += len(kept)
+                mean_expression[offset:stop] = batch_means
             offset = stop
-        p_values = None
+        changes = None
         if weights is not None:
-            p_values = np.full(n_features, np.nan, dtype=np.float64)
-            p_values[valid] = changing_profile_p_values(noise[:tested], weights)
-        return data, feature_indices, valid, p_values
+            sizes = np.diff(weights.edges)
+            bin_ordering = (
+                np.add.reduceat(cell_ordering[ordering_idx], weights.edges[:-1]) / sizes
+            )
+            changes = profile_changes(
+                noise[:tested],
+                weights,
+                tested=valid,
+                mean_expression=mean_expression,
+                peak_pseudotime=bin_ordering[data.argmax(axis=1)],
+                log_transform=bool(norm_params["log_transform"]),
+            )
+        return data, feature_indices, valid, changes
 
     def _write_aggregated_ordering_group(
         self,

@@ -633,6 +633,17 @@ def test_loaders_of_analyses_of_every_expressed_feature_run_within_the_budget_th
                 chunk_size=10,
             ),
         ),
+        # Modules whose number was found come with a table of every feature.
+        "load_found_aggregation": (
+            trajectory.load_aggregation,
+            trajectory.aggregation(
+                pseudotime_scoring,
+                features=features,
+                n_clusters="auto",
+                window_size=50,
+                chunk_size=10,
+            ),
+        ),
         "load_lineage_markers": (
             trajectory.load_lineage_markers,
             trajectory.lineage_markers(lineage_fate, features=features),
@@ -656,9 +667,14 @@ def test_loaders_of_analyses_of_every_expressed_feature_run_within_the_budget_th
                 name: (lambda load=load, ref=ref: load(ref))
                 for name, (load, ref) in saved.items()
             },
-            "pseudotime_heatmap": lambda: plots.pseudotime_heatmap(
-                aggregation=saved["load_aggregation"][1], show=False
-            ).close(),
+            **{
+                f"pseudotime_heatmap of {name}": (
+                    lambda ref=saved[name][1]: plots.pseudotime_heatmap(
+                        aggregation=ref, show=False
+                    ).close()
+                )
+                for name in ("load_aggregation", "load_found_aggregation")
+            },
             "lineage_heatmap": lambda: plots.lineage_heatmap(
                 aggregation=saved["load_lineage_aggregation"][1], show=False
             ).close(),

@@ -274,6 +274,22 @@ fate_ref = ds.trajectory.fate(sink_labels=states_ref, graph=graph, direction=pot
 
 Before trusting a terminal state, read how the search errs in [Methods and limitations](https://docs.nygen.io/CyteArc/reference/methods#trajectory-states-method), which gives the terminal states that 3 to 12 states call on the fate mapping tutorial's pancreas walk.
 
+### Find the genes that change along a pseudotime
+
+`trajectory.markers` correlates each gene with pseudotime, which misses genes that rise and then fall. `trajectory.aggregation(n_clusters="auto")` tests whether a gene's profile varies more than noise, in any shape, and groups the genes that do into as many modules as their profiles hold.
+
+```python
+modules_ref = ds.trajectory.aggregation(pseudotime_ref, features=run["feature_universe"],
+                                        n_clusters="auto")
+modules = ds.trajectory.load_aggregation(modules_ref)
+table = modules.table  # a row per gene: status, p_value_adjusted, log2_fold_change, peak_pseudotime, module
+print(table["status"].value_counts())  # changes, does not change, not tested (too rarely expressed)
+top = table[table["status"] == "changes"].sort_values("log2_fold_change", ascending=False)
+print(top.groupby("module")["feature_name"].agg(lambda names: names.head(8).tolist()))
+```
+
+Read `log2_fold_change` before the p-value: with thousands of cells, small changes are significant too. The test takes the pseudotime as given, so genes that the pseudotime was computed from agree with it partly by construction.
+
 ### Compare with existing labels (final post-hoc evaluation only)
 
 Run once, after labels are frozen. Read the reference column here first, write the map from its

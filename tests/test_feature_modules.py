@@ -11,11 +11,13 @@ from scipy.stats import chi2
 from cytearc.trajectory import feature_modules
 from cytearc.trajectory.feature_dynamics import aggregate_feature_profiles
 from cytearc.trajectory.feature_modules import (
+    ProfileChanges,
     ProfileWeights,
-    changing_profile_p_values,
-    changing_profiles,
     distinct_modules,
     distinct_modules_bytes,
+    log2_fold_changes,
+    profile_changes,
+    profile_evidence,
     profile_noise,
     profile_noise_bytes,
     profile_weights,
@@ -93,7 +95,25 @@ def _centered(matrix: np.ndarray) -> np.ndarray:
 def _p_values(
     values: np.ndarray, weights: ProfileWeights, nthreads: int = 1
 ) -> np.ndarray:
-    return changing_profile_p_values(profile_noise(values, weights, nthreads), weights)
+    return profile_evidence(profile_noise(values, weights, nthreads), weights)[0]
+
+
+def _changes(
+    values: np.ndarray,
+    weights: ProfileWeights,
+    *,
+    tested: np.ndarray | None = None,
+    nthreads: int = 1,
+) -> ProfileChanges:
+    rows = values if tested is None else values[tested]
+    return profile_changes(
+        profile_noise(rows, weights, nthreads),
+        weights,
+        tested=np.ones(len(values), dtype=bool) if tested is None else tested,
+        mean_expression=values.mean(1),
+        peak_pseudotime=np.arange(len(values), dtype=float),
+        log_transform=False,
+    )
 
 
 def _counts(
@@ -188,10 +208,10 @@ def test_total_counts_that_change_along_pseudotime_are_no_pattern(totals, median
     rng = np.random.default_rng(4)
     weights = profile_weights(np.arange(1000), 100, 50)
 
-    p_values = _p_values(_counts(rng, totals, median=median), weights)
+    changes = _changes(_counts(rng, totals, median=median), weights)
 
-    _assert_no_more_pass_than_the_level(p_values)
-    assert not changing_profiles(p_values).any()
+    _assert_no_more_pass_than_the_level(changes.p_value)
+    assert not changes.changing.any()
 
 
 def test_features_that_miss_a_stretch_by_chance_are_no_pattern():
@@ -324,9 +344,9 @@ def test_features_share_levels_with_those_seen_in_as_many_cells(monkeypatch):
     groups = []
     fit = feature_modules._noise_levels
 
-    def noise_levels(noise, *settings):
-        groups.append(noise[:, 2])
-        return fit(noise, *settings)
+    def noise_levels(variances, sums, rows, *settings):
+        groups.append(np.count_nonzero(values[rows], axis=1))
+        return fit(variances, sums, rows, *settings)
 
     monkeypatch.setattr(feature_modules, "_noise_levels", noise_levels)
 
@@ -361,17 +381,147 @@ def test_p_values_of_features_without_noise():
     assert p_values[1] == 1.0
 
 
-def test_changing_profiles_controls_the_false_discovery_rate():
+def test_changes_control_the_false_discovery_rate_over_the_tested_features(
+    monkeypatch,
+):
     # Of five tests at 1%, the sorted p-values are held against 0.2%, 0.4%,
     # 0.6%, 0.8% and 1%. The largest that passes, 0.58%, takes the smaller ones
     # with it, 0.41% included, which its own threshold refuses. A rate of 5%
     # would keep the 3% too.
-    p_values = np.array([0.0058, np.nan, 0.002, 0.9, 0.0041, 0.03])
-
-    np.testing.assert_array_equal(
-        changing_profiles(p_values), [True, False, True, False, True, False]
+    p_values = np.array([0.0058, 0.002, 0.9, 0.0041, 0.03])
+    monkeypatch.setattr(
+        feature_modules, "profile_evidence", lambda *_: (p_values, np.zeros(5))
     )
-    assert not changing_profiles(np.full(3, np.nan)).any()
+    tested = np.array([True, False, True, True, True, True])
+    weights = profile_weights(np.arange(30), 1, 5)
+
+    changes = _changes(np.eye(6, 30), weights, tested=tested)
+
+    np.testing.assert_array_equal(changes.p_value, np.insert(p_values, 1, np.nan))
+    # Five times the third, over three, is less than what the smaller two give.
+    lowest = 5 * 0.0058 / 3
+    np.testing.assert_allclose(
+        changes.p_value_adjusted, [lowest, np.nan, lowest, 0.9, lowest, 0.0375]
+    )
+    np.testing.assert_array_equal(
+        changes.changing, [True, False, True, False, True, False]
+    )
+
+
+def test_a_feature_that_is_not_tested_has_only_its_mean():
+    rng = np.random.default_rng(24)
+    values = rng.poisson(1.0 + 9.0 * np.linspace(0.0, 1.0, 300), (4, 300)).astype(float)
+    weights = profile_weights(np.arange(300), 30, 15)
+    tested = np.array([False, True, True, False])
+
+    changes = _changes(values, weights, tested=tested)
+
+    np.testing.assert_array_equal(changes.mean_expression, values.mean(1))
+    # Each tested feature keeps its place, and its peak.
+    np.testing.assert_array_equal(changes.peak_pseudotime, [np.nan, 1.0, 2.0, np.nan])
+    alone = _changes(values[1:3], weights)
+    for name in ("p_value", "p_value_adjusted", "log2_fold_change"):
+        found = getattr(changes, name)
+        np.testing.assert_array_equal(found[tested], getattr(alone, name))
+        assert np.isnan(found[~tested]).all()
+    np.testing.assert_array_equal(changes.changing, tested)
+
+
+def test_the_pattern_is_the_share_of_the_variance_that_noise_does_not_explain():
+    # Noise of a known variance, 4, in 20,000 cells, whose estimate is within
+    # about a hundredth of it.
+    n_cells = 20_000
+    rng = np.random.default_rng(25)
+    weights = profile_weights(np.arange(n_cells), 200, 50)
+    wave = np.sin(np.linspace(0.0, 2 * np.pi, n_cells))
+    heights = np.repeat([0.0, 0.05, 0.1, 0.3, 2.0], 40)[:, None]
+    values = 2.0 * rng.normal(size=(200, n_cells)) + heights * wave
+
+    patterns = profile_evidence(profile_noise(values, weights), weights)[1]
+
+    bins = _bins_by_cells(weights)
+    centered = bins - bins.mean(0)
+    noise = 4.0 * np.square(centered).sum()
+    scatters = np.square(values @ centered.T).sum(1)
+    expected = np.maximum(1.0 - noise / scatters, 0.0)
+    np.testing.assert_allclose(patterns, expected, atol=0.03)
+    # All of what is no pattern is noise, and nearly none of the strongest.
+    assert (patterns[:40] == 0.0).sum() > 10
+    assert patterns[-40:].min() > 0.99
+
+
+def test_fold_changes_are_those_of_the_profile_without_its_noise():
+    # The mean, lowest and highest bin of a profile, and the share of it that is
+    # a pattern.
+    profiles = np.array(
+        [
+            [4.0, 2.0, 8.0, 1.0],
+            # Drawn halfway toward 4, the profile runs from 3 to 6.
+            [4.0, 2.0, 8.0, 0.5],
+            # A profile that falls to zero has a ratio, 6 over 2, by its noise.
+            [4.0, 0.0, 8.0, 0.5],
+            [4.0, 0.0, 8.0, 0.0],
+            # Without noise the ratio is infinite, and below zero there is none,
+            # also where the profile is drawn above it.
+            [4.0, 0.0, 8.0, 1.0],
+            [4.0, -2.0, 8.0, 0.5],
+            [-0.1, -0.3, 0.2, 0.0],
+        ]
+    ).T
+
+    np.testing.assert_allclose(
+        log2_fold_changes(*profiles, log_transform=False),
+        [2.0, 1.0, np.log2(3.0), 0.0, np.nan, np.nan, np.nan],
+        atol=1e-12,
+    )
+
+
+def test_fold_changes_of_log_transformed_profiles_are_differences():
+    # Averages of log1p of the values: a difference of ln 4 is a fourfold change
+    # of the values plus 1, and also has one where the profile falls to zero.
+    centers = np.log([4.0, 4.0, 2.0])
+    lows = np.log([2.0, 2.0, 1.0])
+    highs = np.log([8.0, 8.0, 4.0])
+
+    np.testing.assert_allclose(
+        log2_fold_changes(
+            centers, lows, highs, np.array([1.0, 0.5, 1.0]), log_transform=True
+        ),
+        [2.0, 1.0, 2.0],
+    )
+
+
+def test_fold_changes_follow_the_true_ones_and_not_the_noise():
+    # Counts whose mean is from 0.01 to 3 in each cell, of which every other
+    # feature rises up to sixteenfold. In bins of 60 cells the weakest often
+    # have none, and the plain ratio of the bins is infinite.
+    n_cells = 3_000
+    rng = np.random.default_rng(26)
+    weights = profile_weights(np.arange(n_cells), 60, 50)
+    levels = np.exp(rng.uniform(np.log(0.01), np.log(3.0), 600))
+    folds = np.where(np.arange(600) % 2, 2.0 ** rng.uniform(1.0, 4.0, 600), 1.0)
+    rise = np.clip((np.linspace(0.0, 1.0, n_cells) - 0.3) / 0.4, 0.0, 1.0)
+    means = levels[:, None] * (1.0 + (folds[:, None] - 1.0) * rise)
+
+    values = rng.poisson(means).astype(float)
+    changes = _changes(values, weights)
+
+    found = changes.log2_fold_change
+    assert np.isfinite(found).all()
+    profiles = values @ _bins_by_cells(weights).T
+    with np.errstate(divide="ignore"):
+        plain = np.log2(profiles.max(1) / profiles.min(1))
+    flat = folds == 1.0
+    assert np.median(plain[flat]) > 1.0
+    assert np.median(found[flat]) < 0.2
+    assert np.quantile(found[flat], 0.95) < 1.5
+    # The lowest of many bins lies below the true low, so what is left is on
+    # the high side, by less than the plain ratio is.
+    clear = ~flat & changes.changing
+    assert clear.sum() > 200
+    error = np.median(found[clear] - np.log2(folds[clear]))
+    assert 0.0 < error < 0.5
+    assert np.median(plain[clear] - np.log2(folds[clear])) > 1.5 * error
 
 
 def test_strong_features_are_kept_when_they_are_tested_alone():
@@ -381,8 +531,8 @@ def test_strong_features_are_kept_when_they_are_tested_alone():
     values = rng.poisson(1 + 9 * time, size=(3, 600)).astype(float)
     weights = profile_weights(np.arange(600), 60, 30)
 
-    assert changing_profiles(_p_values(values, weights)).all()
-    assert changing_profiles(_p_values(values[:1], weights)).all()
+    assert _changes(values, weights).changing.all()
+    assert _changes(values[:1], weights).changing.all()
 
 
 def test_profiles_need_three_bins():
@@ -789,6 +939,9 @@ def test_the_noise_of_features_matches_their_differences(
                 np.count_nonzero(above),
                 *(part.sum() for part in np.array_split(variances, n_bins)),
                 *(part.sum() for part in np.array_split(above, n_bins)),
+                profile.mean(),
+                profile.min(),
+                profile.max(),
             ],
             atol=1e-12,
         )
@@ -828,14 +981,16 @@ def test_noise_levels_stop_at_their_limit_of_steps(compiled):
     # of 1 and 3. Even levels put the feature's factor at 1. With one more even
     # feature the bins' levels are (2 + 3) / (2 + 1) and (2 + 1) / (2 + 3), which
     # average 1 after a factor of 15 / 17. A second step would move them on.
-    noise = np.array([[0.0, 0.0, 4.0, 3.0, 1.0, 1.0, 3.0]])
-    edges = np.array([0, 2, 4])
+    variances = np.array([[9.0, 0.0], [3.0, 1.0]])
+    values = np.array([[5.0, 5.0], [1.0, 3.0]])
+    # The first feature is not among those that share the levels.
+    given = (variances, values, np.array([1]), np.array([0, 2, 4]), 1e-9)
 
-    levels, variances = _kernel("_noise_levels", compiled)(noise, edges, 1e-9, 1)
-    later, _ = _kernel("_noise_levels", compiled)(noise, edges, 1e-9, 2)
+    levels, even = _kernel("_noise_levels", compiled)(*given, 1)
+    later, _ = _kernel("_noise_levels", compiled)(*given, 2)
 
     np.testing.assert_allclose(levels, [25 / 17, 9 / 17], rtol=1e-14)
-    np.testing.assert_allclose(variances, [1.0], rtol=1e-14)
+    np.testing.assert_allclose(even, [1.0], rtol=1e-14)
     assert np.abs(later - levels).max() > 0.01
 
 
@@ -848,18 +1003,23 @@ def test_noise_levels_are_those_that_all_features_share(compiled):
     levels = np.array([0.5, 2.0, 1.0, 0.75])
     values = rng.gamma(2.0, size=(5000, 4)) * np.diff(edges)
     factors = rng.lognormal(size=(5000, 1))
-    noise = np.hstack([np.ones((5000, 3)), factors * values * levels, values])
+    variances = factors * values * levels
+    rows = rng.permutation(5000)
 
-    found, variances = _kernel("_noise_levels", compiled)(noise, edges, 1e-9, 200)
+    def fit(*sums):
+        return _kernel("_noise_levels", compiled)(*sums, edges, 1e-9, 200)
+
+    found, even = fit(variances, values, rows)
 
     # One more feature's worth of even noise moves them by 1 in 5,000.
     np.testing.assert_allclose(found, levels, rtol=1e-3)
     # The variance at an even value, in cells whose levels average 1.
-    np.testing.assert_allclose(variances, factors[:, 0] * values.sum(1) / 50, rtol=1e-3)
+    np.testing.assert_allclose(
+        even, (factors[:, 0] * values.sum(1) / 50)[rows], rtol=1e-3
+    )
     # Where no feature has values the level is that of even noise.
-    blank = noise[:200].copy()
-    blank[:, [4, 8]] = 0.0
-    found, _ = _kernel("_noise_levels", compiled)(blank, edges, 1e-9, 200)
+    variances[:, 1] = values[:, 1] = 0.0
+    found, _ = fit(variances, values, np.arange(200))
     assert found[1] == pytest.approx(1.0, abs=0.2)
     np.testing.assert_allclose(
         found[[0, 2]] / found[3], levels[[0, 2]] / 0.75, rtol=0.02
@@ -1035,10 +1195,20 @@ def test_the_profile_test_holds_no_more_than_it_charges(window, nthreads):
     values = np.random.default_rng(10).normal(size=(8, 40_000))
 
     def test_profiles() -> None:
-        _p_values(values, profile_weights(ordered, window, 50), nthreads)
+        _changes(values, profile_weights(ordered, window, 50), nthreads=nthreads)
 
     peak = _peak_bytes(test_profiles)
 
     assert held_within_charge(
         peak, profile_noise_bytes(8, 40_000, window, 50, nthreads)
     )
+
+
+def test_the_test_of_many_features_holds_no_more_than_it_charges():
+    # The features hold most here: their noise and what is found of each.
+    values = np.random.default_rng(27).normal(size=(60_000, 24))
+    weights = profile_weights(np.arange(24), 1, 6)
+
+    peak = _peak_bytes(lambda: _changes(values, weights))
+
+    assert held_within_charge(peak, profile_noise_bytes(60_000, 24, 1, 6, 1))

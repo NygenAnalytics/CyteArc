@@ -123,6 +123,17 @@ AGGREGATION_PAYLOAD = (
     "feature_names",
     "feature_ids",
 )
+# How the profile of each selected feature changes. Saved where the features
+# are tested for a change. A feature that was not tested has only its mean, and
+# NaN for the others.
+CHANGE_STATISTICS = (
+    "mean_expression",
+    "p_value",
+    "p_value_adjusted",
+    "log2_fold_change",
+    "peak_pseudotime",
+)
+FOUND_AGGREGATION_PAYLOAD = (*AGGREGATION_PAYLOAD, *CHANGE_STATISTICS)
 DIFFUSION_PAYLOAD = ("row", "col", "data")
 _BASE_ARTIFACT_ATTRIBUTES = frozenset(
     {
@@ -972,6 +983,39 @@ def marker_payload_is_valid(
     return True
 
 
+def aggregation_payload(n_clusters: int | str) -> tuple[str, ...]:
+    """Return the arrays that an aggregation into ``n_clusters`` modules saves."""
+    return FOUND_AGGREGATION_PAYLOAD if n_clusters == "auto" else AGGREGATION_PAYLOAD
+
+
+def _change_statistics_are_valid(
+    statistics: Mapping[str, np.ndarray], changing: np.ndarray
+) -> bool:
+    """Check a block of :data:`CHANGE_STATISTICS` against which features change.
+
+    A tested feature has both p-values, the adjusted one no smaller, a peak,
+    and a fold change of at least 1, unless it has no ratio.
+    """
+    p_values = statistics["p_value"]
+    adjusted = statistics["p_value_adjusted"]
+    changes = statistics["log2_fold_change"]
+    peaks = statistics["peak_pseudotime"]
+    tested = ~np.isnan(p_values)
+    return bool(
+        np.isfinite(statistics["mean_expression"]).all()
+        and not changing[~tested].any()
+        and all(
+            np.isnan(values[~tested]).all() for values in (adjusted, changes, peaks)
+        )
+        and np.isfinite(peaks[tested]).all()
+        and (p_values[tested] >= 0.0).all()
+        and (adjusted[tested] >= p_values[tested]).all()
+        and (adjusted[tested] <= 1.0).all()
+        and not (changes < 0.0).any()
+        and not np.isinf(changes).any()
+    )
+
+
 def aggregation_payload_is_valid(
     group: Any,
     *,
@@ -991,7 +1035,8 @@ def aggregation_payload_is_valid(
 
     ``selected_features`` are the indices of a feature selection, so they
     increase strictly and are smaller than ``n_features``. The modules of
-    ``n_clusters="auto"`` number their labels from 1 without a gap.
+    ``n_clusters="auto"`` number their labels from 1 without a gap, and are
+    saved with how each feature's profile changes.
     """
     if n_clusters != "auto":
         try:
@@ -1000,7 +1045,7 @@ def aggregation_payload_is_valid(
             return False
     if set(group.attrs) != _AGGREGATION_ATTRIBUTES:
         return False
-    if not payload_fingerprint_matches(group, AGGREGATION_PAYLOAD):
+    if not payload_fingerprint_matches(group, aggregation_payload(n_clusters)):
         return False
     n_selected = len(selected_features)
     data_array = _array_contract(
@@ -1058,6 +1103,15 @@ def aggregation_payload_is_valid(
         )
     ):
         return False
+    statistics_arrays = {}
+    if isinstance(n_clusters, str):
+        for name in CHANGE_STATISTICS:
+            array = _array_contract(
+                group, name, shape=(n_selected,), dtype_kinds=frozenset({"f"})
+            )
+            if array is None:
+                return False
+            statistics_arrays[name] = array
     assert data_array is not None
     assert indices_array is not None
     assert valid_array is not None
@@ -1087,7 +1141,13 @@ def aggregation_payload_is_valid(
 
     selected_block_rows = min(
         row_band(array_geometry(array), unit="chunk", fallback=1)
-        for array in (data_array, indices_array, valid_array, clusters_array)
+        for array in (
+            data_array,
+            indices_array,
+            valid_array,
+            clusters_array,
+            *statistics_arrays.values(),
+        )
     )
     valid_count = 0
     most_modules = n_selected if isinstance(n_clusters, str) else n_clusters
@@ -1111,6 +1171,12 @@ def aggregation_payload_is_valid(
             return False
         if isinstance(n_clusters, str):
             found.update(np.unique(clusters[valid]).tolist())
+            statistics = {
+                name: np.asarray(array[start:stop], dtype=np.float64)
+                for name, array in statistics_arrays.items()
+            }
+            if not _change_statistics_are_valid(statistics, valid):
+                return False
     if valid_count < 2:
         return False
     if isinstance(n_clusters, str):
@@ -1910,19 +1976,23 @@ def aggregation_check_bytes(group: Any, *, n_selected: int) -> int:
     of stored chunk rows at a time: their positions, which it copies as
     int64, whether each is valid, their clusters as int64 and their
     profiles, of which it takes a copy, keeping a block while it reads the
-    next. It then reads every feature's cluster a stored chunk at a time,
+    next, and where the features were tested for a change, the statistics of
+    the test. It then reads every feature's cluster a stored chunk at a time,
     beside the clusters that the chunk's selected features give it, as int64,
     and their validity and positions.
     """
-    arrays = _payload_arrays(group, AGGREGATION_PAYLOAD)
+    arrays = _payload_arrays(group, FOUND_AGGREGATION_PAYLOAD)
     if len(arrays) < len(AGGREGATION_PAYLOAD):
         return _check_bytes(arrays)
+    statistics = [arrays[name] for name in CHANGE_STATISTICS if name in arrays]
     blockwise = [
         arrays[name]
         for name in ("data", "feature_indices", "valid_features", "feature_clusters")
-    ]
+    ] + statistics
     rows = min(_chunk_rows(array) for array in blockwise)
-    selected = 17 * rows + max(_read_bytes(array, rows) for array in blockwise)
+    # The statistics of a block stay while the next block's profiles are read.
+    kept = (17 + 8 * len(statistics)) * rows
+    selected = kept + max(_read_bytes(array, rows) for array in blockwise)
     cluster_values = arrays["cluster_values"]
     feature_rows = _chunk_rows(cluster_values)
     clusters = 8 * feature_rows + _read_bytes(cluster_values, feature_rows)
@@ -1936,7 +2006,8 @@ def aggregation_load_bytes(group: Any, *, n_selected: int) -> int:
     the positions of the valid features among the ``n_selected`` selected
     ones are found, and their positions, clusters, names and IDs read and
     kept, the clusters as int64 and the names and IDs copied as text. The
-    profiles stay on disk until they are read.
+    profiles stay on disk until they are read. Where the features were tested
+    for a change, :func:`aggregation_table_bytes` more are held.
     """
     arrays = _payload_arrays(group, AGGREGATION_PAYLOAD)
     n_selected = int(n_selected)
@@ -1955,6 +2026,31 @@ def aggregation_load_bytes(group: Any, *, n_selected: int) -> int:
         if name != "feature_indices":
             # The rows are copied, and the copy kept in their place.
             steps.step(n_selected * max(8, _row_bytes(arrays[name])))
+    steps.step(aggregation_table_bytes(group, n_selected=n_selected))
+    return steps.most
+
+
+def aggregation_table_bytes(group: Any, *, n_selected: int) -> int:
+    """Return the most bytes that the table of a saved aggregation's ``n_selected`` selected features holds.
+
+    The clusters, statistics, names and IDs of the features are read, and the
+    table copies them, with the names and IDs as Python strings, beside each
+    feature's position, status and module. 0 without the statistics of the
+    features' test, which only modules whose number was found have.
+    """
+    arrays = _payload_arrays(group, FOUND_AGGREGATION_PAYLOAD)
+    if len(arrays) < len(FOUND_AGGREGATION_PAYLOAD):
+        return 0
+    steps = _Steps()
+    text = 0
+    for name in ("feature_names", "feature_ids"):
+        _read_rows_bytes(steps, arrays[name], n_selected)
+        text += _row_bytes(arrays[name])
+    for name in ("feature_clusters", *CHANGE_STATISTICS):
+        rows = int(n_selected)
+        steps.step(_read_bytes(arrays[name], rows), keeping=8 * rows)
+    columns = 8 * (len(CHANGE_STATISTICS) + 4) + 1
+    steps.step(int(n_selected) * (2 * text + 2 * STRING_BYTES + 2 * columns))
     return steps.most
 
 

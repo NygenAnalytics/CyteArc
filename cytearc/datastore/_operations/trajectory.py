@@ -110,6 +110,7 @@ from ...trajectory.feature_dynamics import (
     validate_pseudotime_regressor,
 )
 from ...trajectory.feature_modules import (
+    ProfileChanges,
     distinct_modules_bytes as _distinct_modules_bytes_impl,
     require_profile_bins as _require_profile_bins_impl,
 )
@@ -126,7 +127,7 @@ from ...trajectory.parameters import (
 )
 from ...trajectory.artifacts import (
     AGGREGATION_INPUTS as _AGGREGATION_INPUTS,
-    AGGREGATION_PAYLOAD as _AGGREGATION_PAYLOAD,
+    CHANGE_STATISTICS as _CHANGE_STATISTICS,
     FATE_DIRECTION_INPUTS as _FATE_DIRECTION_INPUTS,
     FATE_INPUTS as _FATE_INPUTS,
     LINEAGE_AGGREGATION_INPUTS as _LINEAGE_AGGREGATION_INPUTS,
@@ -153,7 +154,9 @@ from ...trajectory.artifacts import (
     STATES_PARAMETERS as _STATES_PARAMETERS,
     aggregation_check_bytes as _aggregation_check_bytes_impl,
     aggregation_load_bytes as _aggregation_load_bytes_impl,
+    aggregation_payload as _aggregation_payload,
     aggregation_payload_is_valid as _aggregation_payload_is_valid,
+    aggregation_table_bytes as _aggregation_table_bytes_impl,
     diffusion_payload_is_valid as _diffusion_payload_is_valid,
     diffusion_write_bytes as _diffusion_write_bytes_impl,
     load_diffusion_payload,
@@ -293,6 +296,7 @@ from ...trajectory.results import (
     PseudotimeMarkerResult,
     PseudotimeScoreResult,
     TrajectoryStatesResult,
+    change_columns as _change_columns,
 )
 from ...utils.arguments import (
     bool_argument,
@@ -528,7 +532,7 @@ def _lineage_cells_bytes(n_cells: int, n_lineages: int, n_sinks: int) -> int:
 def _feature_modules(
     data: np.ndarray,
     valid: np.ndarray,
-    p_values: np.ndarray | None,
+    changes: ProfileChanges | None,
     parameters: Mapping[str, Any],
     *,
     ann_params: Mapping[str, Any],
@@ -536,16 +540,15 @@ def _feature_modules(
 ) -> np.ndarray:
     """Return the module of each valid feature of a pseudotime aggregation.
 
-    With ``p_values``, that each feature's profile varies more than noise
-    makes it vary, the number of modules follows from the profiles. The
-    features whose profiles do not are then left out: ``valid`` is cleared
-    and ``data`` zeroed for them in place, as for the features that
-    ``min_exp`` leaves out.
+    With ``changes``, how each feature's profile changes, the number of
+    modules follows from the profiles. The features whose profiles do not
+    change are then left out: ``valid`` is cleared and ``data`` zeroed for
+    them in place, as for the features that ``min_exp`` leaves out.
     """
     min_exp = parameters["min_exp"]
     n_selected = len(valid)
     retained = int(np.count_nonzero(valid))
-    if p_values is None:
+    if changes is None:
         n_neighbors = parameters["n_neighbours"]
         n_clusters = parameters["n_clusters"]
         if retained < 2 or n_neighbors >= retained or n_clusters > retained:
@@ -566,9 +569,9 @@ def _feature_modules(
             nthreads=nthreads,
             space=str(ann_params["space"]),
         )
-    from ...trajectory.feature_modules import changing_profiles, distinct_modules
+    from ...trajectory.feature_modules import distinct_modules
 
-    changing = changing_profiles(p_values)
+    changing = changes.changing
     kept = int(np.count_nonzero(changing))
     if kept < 2:
         raise ValueError(
@@ -588,6 +591,35 @@ def _feature_modules(
         f"{retained - kept} whose profiles vary no more than noise"
     )
     return modules
+
+
+def _aggregation_table(group: Any, feature_indices: np.ndarray) -> pd.DataFrame:
+    """Return how each selected feature of a saved aggregation changes, with its module."""
+
+    def labels(name: str) -> np.ndarray:
+        return read_array_rows_chunkwise(
+            as_zarr_array(group[name], name=name), feature_indices
+        ).astype(str)
+
+    changing = np.asarray(_stored_values(group, "valid_features"), dtype=bool)
+    return pd.DataFrame(
+        {
+            "feature_index": feature_indices,
+            "feature_name": labels("feature_names"),
+            "feature_id": labels("feature_ids"),
+            **_change_columns(
+                {
+                    name: np.asarray(_stored_values(group, name), dtype=np.float64)
+                    for name in _CHANGE_STATISTICS
+                },
+                changing,
+            ),
+            "module": pd.arrays.IntegerArray(
+                np.asarray(_stored_values(group, "feature_clusters"), dtype=np.int64),
+                ~changing,
+            ),
+        }
+    )
 
 
 def _saved_table_item(n_features: int) -> str:
@@ -6061,6 +6093,13 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 ),
                 ArrayRequirement("feature_names", shape=(assay.feats.N,)),
                 ArrayRequirement("feature_ids", shape=(assay.feats.N,)),
+                *(
+                    ArrayRequirement(
+                        name, shape=(len(feature_indices),), dtype_kind="f"
+                    )
+                    for name in _CHANGE_STATISTICS
+                    if name in _aggregation_payload(n_clusters)
+                ),
             ),
             required_attributes=(
                 AttributeRequirement(
@@ -6122,7 +6161,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 self.nthreads,
                 space=str(resolved_ann_params["space"]),
             )
-        full_data, stored_feature_indices, valid_features, p_values = (
+        full_data, stored_feature_indices, valid_features, changes = (
             assay._aggregate_ordering_profiles(
                 cell_idx=cell_indices,
                 cell_ordering=cell_ordering,
@@ -6141,7 +6180,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         clusts = _feature_modules(
             full_data,
             valid_features,
-            p_values,
+            changes,
             validated_parameters,
             ann_params=resolved_ann_params,
             nthreads=self.nthreads,
@@ -6176,6 +6215,11 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                     nan_cluster_value,
                 ),
             )
+            if changes is not None:
+                for name in _CHANGE_STATISTICS:
+                    _write_feature_vector(
+                        aggregation_group, name, getattr(changes, name)
+                    )
             identity.store(aggregation_group, "pseudotime aggregation")
             aggregation_group.attrs["input_fingerprints"] = input_fingerprints
             aggregation_group.attrs["nan_cluster_value"] = nan_cluster_value
@@ -6183,7 +6227,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             aggregation_group.attrs["effective_bins"] = effective_bins
             aggregation_group.attrs["payload_fingerprint"] = fingerprint_stored_arrays(
                 aggregation_group,
-                _AGGREGATION_PAYLOAD,
+                _aggregation_payload(n_clusters),
             )
             check_normalization()
         logger.info(f"Stored {np.unique(clusts).size} pseudotime modules")
@@ -6222,7 +6266,9 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             if drawing_bytes is None:
                 return loading
             n_bins, label_bytes = _stored_profile_sizes_impl(group)
-            return max(loading, drawing_bytes(n_selected, n_bins, label_bytes, n_cells))
+            drawing = drawing_bytes(n_selected, n_bins, label_bytes, n_cells)
+            table = _aggregation_table_bytes_impl(group, n_selected=n_selected)
+            return max(loading, drawing + table)
 
         record = self._load_pseudotime_feature_record(
             ref,
@@ -6273,6 +6319,15 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             for values in (cell_indices, record.feature_indices, cell_ordering)
         ]
         group = record.group
+        tested = parameters["n_clusters"] == "auto"
+        missing = [name for name in _CHANGE_STATISTICS if name not in group]
+        if tested and missing:
+            raise ValueError(
+                "This pseudotime aggregation was saved by an earlier version of "
+                f"CyteArc, without the arrays {', '.join(missing)}; call "
+                "ds.trajectory.aggregation with the same arguments again, which "
+                "saves it anew"
+            )
         if not _aggregation_payload_is_valid(
             group,
             n_features=record.assay.feats.N,
@@ -6319,6 +6374,9 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             cell_selection=record.cell_selection,
             feature_selection=record.feature_selection,
             pseudotime=record.pseudotime,
+            table=(
+                _aggregation_table(group, record.feature_indices) if tested else None
+            ),
         )
         result._attach_feature_identity(
             frozen_feature_names,

@@ -23,6 +23,8 @@ from cytearc.storage.selections import (
 )
 from cytearc.trajectory.artifacts import (
     AGGREGATION_PAYLOAD,
+    CHANGE_STATISTICS,
+    FOUND_AGGREGATION_PAYLOAD,
     FATE_PAYLOAD,
     LINEAGE_AGGREGATION_PAYLOAD,
     LINEAGE_DRIVER_PAYLOAD,
@@ -728,7 +730,7 @@ def _feature_payload(
         group.attrs["n_cells"] = 40
         arguments.update(n_lineages=n_lineages, n_cells=40)
         names_stored = LINEAGE_DRIVER_PAYLOAD
-    elif kind == "aggregation":
+    elif kind in ("aggregation", "found_aggregation"):
         modules((n_selected, n_bins))
         fingerprints = ["cells", "features", "ordering"]
         group.attrs.update(
@@ -743,6 +745,17 @@ def _feature_payload(
             effective_window=20,
         )
         names_stored = AGGREGATION_PAYLOAD
+        if kind == "found_aggregation":
+            # The features without a profile were not tested for a change.
+            for name in CHANGE_STATISTICS:
+                values = np.where(valid, 0.5, np.nan)
+                if name == "mean_expression":
+                    values = np.where(valid, 0.5, 0.0)
+                group.create_array(
+                    name, data=values, chunks=(min(n_selected, 100_000),)
+                )
+            arguments.update(n_clusters="auto", n_neighbors=None, ann_params={})
+            names_stored = FOUND_AGGREGATION_PAYLOAD
     else:
         modules((n_selected, n_lineages, n_bins))
         group.create_array(
@@ -774,6 +787,7 @@ def _feature_payload(
 _FEATURE_CHECKS = {
     "markers": (marker_payload_is_valid, marker_check_bytes),
     "aggregation": (aggregation_payload_is_valid, aggregation_check_bytes),
+    "found_aggregation": (aggregation_payload_is_valid, aggregation_check_bytes),
     "lineage_markers": (
         lineage_marker_payload_is_valid,
         lambda group, n_selected: lineage_statistics_check_bytes(
@@ -798,6 +812,9 @@ _FEATURE_LOADS = {
         group, n_selected=n_selected
     ),
     "aggregation": lambda group, n_selected: aggregation_load_bytes(
+        group, n_selected=n_selected
+    ),
+    "found_aggregation": lambda group, n_selected: aggregation_load_bytes(
         group, n_selected=n_selected
     ),
     "lineage_markers": lambda group, n_selected: lineage_statistics_load_bytes(
@@ -868,6 +885,18 @@ _TRACED_PAYLOADS = [
     # Profiles of two bins of every feature, read beside the positions,
     # validity and clusters of their block.
     pytest.param("aggregation", 30_000, 30_000, 3, 2, 1, 1, id="aggregation-profiles"),
+    # The statistics of a test of every feature, read beside those of the
+    # array before.
+    pytest.param(
+        "found_aggregation",
+        200_000,
+        200_000,
+        3,
+        2,
+        1,
+        1,
+        id="found_aggregation-every-feature",
+    ),
     pytest.param(
         "lineage_aggregation",
         30_000,

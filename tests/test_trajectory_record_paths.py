@@ -37,9 +37,12 @@ from cytearc.storage.selections import (
 )
 from cytearc.trajectory.artifacts import (
     AGGREGATION_PAYLOAD,
+    CHANGE_STATISTICS,
+    FOUND_AGGREGATION_PAYLOAD,
     FATE_PAYLOAD,
     MARKER_PAYLOAD,
     PSEUDOTIME_PAYLOAD,
+    aggregation_payload,
     aggregation_payload_is_valid,
     fate_payload_is_valid,
     marker_payload_is_valid,
@@ -1887,10 +1890,20 @@ def _aggregation_payload(
     """Store features 0, 2 and 3 of four, with feature 2 excluded from modules.
 
     With ``found_modules``, the record is of ``n_clusters="auto"``, which has
-    no distance ``space``.
+    no distance ``space`` and says how each feature changes. Feature 2 was not
+    tested.
     """
+    missing = np.nan
+    statistics = {
+        "mean_expression": np.array([1.5, 0.0, 2.0]),
+        "p_value": np.array([1e-6, missing, 1e-4]),
+        "p_value_adjusted": np.array([2e-6, missing, 1e-4]),
+        "log2_fold_change": np.array([1.5, missing, 0.5]),
+        "peak_pseudotime": np.array([0.25, missing, 0.75]),
+    }
     group = _payload_group(
         {
+            **(statistics if found_modules else {}),
             "data": np.array([[0.0, 1.0], [0.0, 0.0], [1.0, 0.0]]),
             "feature_indices": np.array([0, 2, 3], dtype=np.uint64),
             "valid_features": np.array([True, False, True]),
@@ -1899,7 +1912,7 @@ def _aggregation_payload(
             "feature_names": np.array(["g0", "g1", "g2", "g3"]),
             "feature_ids": np.array(["id0", "id1", "id2", "id3"]),
         },
-        AGGREGATION_PAYLOAD,
+        aggregation_payload("auto" if found_modules else n_clusters),
         chunk_rows=chunk_rows,
         input_fingerprints=["cells", "features", "ordering"],
         nan_cluster_value=-1,
@@ -1958,12 +1971,14 @@ def test_aggregation_payload_of_an_unknown_distance_is_not_valid() -> None:
     assert not is_valid()
 
 
-def _keep_one_valid_feature(group: zarr.Group) -> None:
+def _keep_one_valid_feature(
+    group: zarr.Group, names: tuple[str, ...] = AGGREGATION_PAYLOAD
+) -> None:
     group["valid_features"][2] = False
     group["data"][2] = np.zeros(2)
     group["feature_clusters"][2] = -1
     group["cluster_values"][3] = -1
-    _refresh_fingerprint(group, AGGREGATION_PAYLOAD)
+    _refresh_fingerprint(group, names)
 
 
 _AGGREGATION_PAYLOAD_TAMPERS: dict[str, Callable[[zarr.Group], None]] = {
@@ -2010,7 +2025,7 @@ def test_aggregation_payload_rejects_each_tampered_record(tamper: str) -> None:
 def _label_modules(group: zarr.Group, first: int, last: int) -> None:
     group["feature_clusters"][:] = np.array([first, -1, last])
     group["cluster_values"][:] = np.array([first, -1, -1, last])
-    _refresh_fingerprint(group, AGGREGATION_PAYLOAD)
+    _refresh_fingerprint(group, FOUND_AGGREGATION_PAYLOAD)
 
 
 @pytest.mark.filterwarnings("ignore::zarr.errors.UnstableSpecificationWarning")
@@ -2033,8 +2048,84 @@ def test_aggregation_payload_of_found_modules_numbers_them_without_a_gap(
         assert is_valid() is valid, (first, last)
 
     _label_modules(group, 1, 2)
-    _keep_one_valid_feature(group)
+    _keep_one_valid_feature(group, FOUND_AGGREGATION_PAYLOAD)
     assert not is_valid()
+
+
+@pytest.mark.filterwarnings("ignore::zarr.errors.UnstableSpecificationWarning")
+@pytest.mark.parametrize("chunk_rows", [None, 1])
+@pytest.mark.parametrize(
+    ("row", "changes", "valid"),
+    [
+        # A tested feature that does not change, and one without a ratio.
+        (
+            1,
+            {
+                "mean_expression": 0.3,
+                "p_value": 0.5,
+                "p_value_adjusted": 0.5,
+                "log2_fold_change": 0.0,
+                "peak_pseudotime": 0.5,
+            },
+            True,
+        ),
+        (0, {"log2_fold_change": np.nan}, True),
+        (0, {"p_value": 0.0, "p_value_adjusted": 0.0}, True),
+        # Every selected feature has a mean.
+        (0, {"mean_expression": np.nan}, False),
+        (1, {"mean_expression": np.inf}, False),
+        # A feature that was not tested does not change, and has nothing else.
+        (0, dict.fromkeys(CHANGE_STATISTICS[1:], np.nan), False),
+        (1, {"p_value_adjusted": 0.5}, False),
+        (1, {"log2_fold_change": 0.0}, False),
+        (1, {"peak_pseudotime": 0.5}, False),
+        # A tested one has both p-values, which are probabilities, and a peak.
+        (2, {"p_value_adjusted": np.nan}, False),
+        (2, {"p_value_adjusted": 5e-5}, False),
+        (2, {"p_value_adjusted": 1.5}, False),
+        (2, {"p_value": -1e-4}, False),
+        (2, {"peak_pseudotime": np.nan}, False),
+        (2, {"peak_pseudotime": np.inf}, False),
+        (2, {"log2_fold_change": -0.5}, False),
+        (2, {"log2_fold_change": np.inf}, False),
+    ],
+)
+def test_aggregation_payload_of_found_modules_checks_how_its_features_change(
+    chunk_rows: int | None, row: int, changes: dict[str, float], valid: bool
+) -> None:
+    group, is_valid = _aggregation_payload(chunk_rows=chunk_rows, found_modules=True)
+    for name, value in changes.items():
+        group[name][row] = value
+    _refresh_fingerprint(group, FOUND_AGGREGATION_PAYLOAD)
+
+    assert is_valid() is valid
+
+
+@pytest.mark.filterwarnings("ignore::zarr.errors.UnstableSpecificationWarning")
+@pytest.mark.parametrize("name", CHANGE_STATISTICS)
+def test_aggregation_payload_of_found_modules_needs_each_statistic(name: str) -> None:
+    group, is_valid = _aggregation_payload(found_modules=True)
+    assert is_valid()
+
+    for values in (np.zeros(3, dtype=np.int64), np.zeros(2)):
+        _replace_array(group, name, values)
+        _refresh_fingerprint(group, FOUND_AGGREGATION_PAYLOAD)
+        assert not is_valid()
+    del group[name]
+    assert not is_valid()
+
+
+def test_the_aggregation_payload_of_a_number_of_modules_is_what_it_was() -> None:
+    # Aggregations saved by earlier releases are read with this list.
+    assert aggregation_payload(10) == (
+        "data",
+        "feature_indices",
+        "valid_features",
+        "feature_clusters",
+        "cluster_values",
+        "feature_names",
+        "feature_ids",
+    )
 
 
 @pytest.mark.parametrize("reused", [False, True], ids=["computed", "reused"])
