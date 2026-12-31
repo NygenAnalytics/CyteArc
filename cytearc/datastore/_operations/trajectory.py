@@ -5854,15 +5854,17 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         with few counts. A feature is kept when its profile varies more than
         this noise makes it vary, at a false discovery rate of 1%.
 
-        It then groups the kept features by the shape of their profiles,
-        adding one module at a time where the profiles fit their module's
-        average worst, and stops before the averages of two modules correlate
-        above ``max_module_correlation``. A shape shared by more than 1% of
-        the features that no module explains is added first. The mean over 15
-        seeded starts decides, so the same features give the same modules, in
-        any order. Gene profiles often change shape gradually, without gaps
-        between groups; the number then says how many shapes differ by that
-        much, not how many separate groups exist.
+        It then groups the kept features by the shape of their profiles. From
+        one module, it adds modules one at a time, each where it brings the
+        profiles closest to their modules' averages, for as long as one fits:
+        no two averages correlate above ``max_module_correlation``, and every
+        module holds at least 2% of the kept features, five at least. Of 15
+        seeded searches, the one whose modules agree best with those of the
+        others is returned, so the same features give the same modules, in any
+        order. Gene profiles often change shape gradually, without gaps
+        between groups. The modules then divide them into parts whose averages
+        differ by at least that much, and their number does not say how many
+        separate groups exist.
 
         Features that some source of a merged store's cells did not measure
         are left out, with a warning, as the DataStore API reference's
@@ -5884,7 +5886,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             max_module_correlation: Highest Pearson correlation between the
                 averages of two modules that ``n_clusters="auto"`` finds,
                 between 0 and 1 and 0.85 when None. A lower limit gives
-                fewer, broader modules, and any limit at most 200. Only valid
+                fewer, broader modules, and any limit at most 50. Only valid
                 with ``"auto"``.
             batch_size: Number of features processed per batch. When None,
                 selected features are grouped into chunk-aligned blocks that

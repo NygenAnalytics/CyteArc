@@ -59,10 +59,14 @@ def _same_partition(left: np.ndarray, right: np.ndarray) -> bool:
     return len(pairs) == len(set(left.tolist())) == len(set(right.tolist()))
 
 
+def _standardized(profiles: np.ndarray) -> np.ndarray:
+    shapes = profiles - profiles.mean(1, keepdims=True)
+    return shapes / profiles.std(1, keepdims=True)
+
+
 def _module_correlations(profiles: np.ndarray, modules: np.ndarray) -> np.ndarray:
     """Correlate the averages of the modules' standardized profiles, two by two."""
-    shapes = profiles - profiles.mean(1, keepdims=True)
-    shapes /= profiles.std(1, keepdims=True)
+    shapes = _standardized(profiles)
     averages = [shapes[modules == module].mean(0) for module in np.unique(modules)]
     correlations = np.corrcoef(averages)
     return correlations[np.triu_indices(len(averages), 1)]
@@ -415,31 +419,53 @@ def test_modules_of_one_shape_are_one_module():
     np.testing.assert_array_equal(distinct_modules(profiles, 0.85), np.ones(300))
 
 
-def test_a_small_shape_is_a_module_of_its_own():
+@pytest.mark.parametrize(("size", "count"), [(20, 4), (12, 3)])
+def test_a_module_holds_a_fiftieth_of_the_features(size, count):
+    # One of four shapes is rare: 20 of 770 features, or 12 of 762.
     profiles, truth = _planted_profiles(4, 250)
-    kept = (truth != 2) | (np.cumsum(truth == 2) <= 12)
+    kept = (truth != 2) | (np.cumsum(truth == 2) <= size)
 
     modules = distinct_modules(profiles[kept], 0.85)
 
-    assert _same_partition(modules, truth[kept])
+    assert modules.max() == count
+    assert _same_partition(modules, truth[kept]) == (count == 4)
 
 
-def test_a_shape_that_no_other_explains_is_found_beside_gradual_ones():
-    # The rises differ too little for two modules within the limit. An early
-    # peak runs against them, in 2% of the profiles.
+@pytest.mark.parametrize("n_features", [12, 60, 150, 400])
+def test_few_features_alike_by_chance_are_no_module(n_features):
+    # Noise as strong as the shapes, which peak anywhere.
+    profiles = _gradual_profiles(n_features)
+    profiles += profiles.std() * np.random.default_rng(21).normal(size=profiles.shape)
+
+    sizes = np.bincount(distinct_modules(profiles, 0.85))[1:]
+
+    assert sizes.min() >= max(5, 0.02 * n_features)
+
+
+def test_shapes_of_few_features_are_found_beside_gradual_ones():
+    # Rises that differ too little for two modules within the limit, and five
+    # shapes of 4% of the features each. The shapes correlate with the average
+    # rise by 0.7 and with one another by 0.49.
     rng = np.random.default_rng(18)
-    rises = 1 / (1 + np.exp(-(_TIME - rng.uniform(0.3, 0.7, size=(1960, 1))) / 0.08))
-    centers = 0.3 + 0.01 * rng.normal(size=(40, 1))
-    peaks = np.exp(-0.5 * ((_TIME - centers) / 0.06) ** 2)
-    profiles = np.vstack([rises, peaks])
-    profiles /= profiles.std(1, keepdims=True)
-    profiles += 0.25 * rng.normal(size=profiles.shape)
+    midpoints = rng.uniform(0.34, 0.66, size=(2400, 1))
+    rises = _standardized(1 / (1 + np.exp(-(_TIME - midpoints) / 0.05)))
+    basis = [np.ones(_BINS), rises.mean(0)]
+    basis += [
+        np.exp(-0.5 * ((_TIME - c) / 0.05) ** 2) for c in (0.1, 0.3, 0.5, 0.7, 0.9)
+    ]
+    directions = np.linalg.qr(np.column_stack(basis))[0][:, 1:].T
+    directions *= np.sign(directions[0] @ rises.mean(0)) * np.sqrt(_BINS)
+    shapes = 0.7 * directions[0] + np.sqrt(0.51) * directions[1:]
+    profiles = np.vstack([rises, np.repeat(shapes, 120, axis=0)])
+    profiles += 0.3 * rng.normal(size=profiles.shape)
+    truth = np.r_[np.zeros(2400, dtype=int), np.repeat(np.arange(1, 6), 120)]
 
     modules = distinct_modules(profiles, 0.85)
 
-    np.testing.assert_array_equal(modules, np.repeat([2, 1], [1960, 40]))
-    # As few as may be noise that passed the test make no module of their own.
-    assert distinct_modules(profiles[:1970], 0.85).max() == 1
+    assert modules.max() == 6
+    found = [np.bincount(modules[truth == shape]).argmax() for shape in range(6)]
+    assert len(set(found)) == 6
+    assert np.mean(modules == np.array(found)[truth]) > 0.99
 
 
 def test_modules_ignore_scale_offset_and_thread_count():
@@ -474,7 +500,7 @@ def test_no_two_modules_correlate_above_the_limit(n_features):
         modules = distinct_modules(profiles, limit)
         counts.append(modules.max())
         assert _module_correlations(profiles, modules).max() <= limit
-        assert set(modules) == set(range(1, modules.max() + 1))
+        assert np.bincount(modules)[1:].min() >= max(5, 0.02 * n_features)
 
     assert counts == sorted(counts)
     assert counts[0] < counts[-1]
@@ -507,8 +533,13 @@ def test_modules_of_few_or_equal_features():
     rising, falling = _TIME, _TIME[::-1]
 
     np.testing.assert_array_equal(distinct_modules(rising[None], 0.85), [1])
+    # A module holds five features, however few there are.
     np.testing.assert_array_equal(
-        distinct_modules(np.array([rising, falling]), 0.85), [2, 1]
+        distinct_modules(np.array([rising, falling]), 0.85), [1, 1]
+    )
+    np.testing.assert_array_equal(
+        distinct_modules(np.repeat([rising, falling], 5, axis=0), 0.85),
+        np.repeat([2, 1], 5),
     )
     np.testing.assert_array_equal(
         distinct_modules(np.tile(rising, (300, 1)), 0.85), np.ones(300)
@@ -520,9 +551,7 @@ def test_modules_of_few_or_equal_features():
 
 def test_an_added_module_starts_from_the_best_of_several_places():
     # Two modules of unrelated profiles, which settle differently from each place.
-    profiles = np.random.default_rng(13).normal(size=(60, 8))
-    profiles -= profiles.mean(1, keepdims=True)
-    profiles /= profiles.std(1, keepdims=True)
+    profiles = _standardized(np.random.default_rng(13).normal(size=(60, 8)))
 
     def settled_scatter(place: int) -> float:
         centers = np.stack([profiles.mean(0), profiles[place]])
@@ -534,28 +563,45 @@ def test_an_added_module_starts_from_the_best_of_several_places():
     distances = ((profiles - profiles.mean(0)) ** 2).sum(1)
     between = ((profiles[:, None] - profiles) ** 2).sum(2)
     gains = np.maximum(distances[:, None] - between, 0).sum(0)
-    # The places are the profiles that the average describes no better than zero.
-    left_out = np.flatnonzero(distances >= (profiles**2).sum(1))
-    places = left_out[np.argsort(-gains[left_out], kind="stable")]
+    places = np.argsort(-gains, kind="stable")
     scatter = [settled_scatter(place) for place in places[:12]]
 
     averages = feature_modules._add_module(
-        profiles, np.ones(60), profiles.mean(0, keepdims=True)
+        profiles, np.ones(60), profiles.mean(0, keepdims=True), 1.0, 1.0
     )
 
     reached = ((profiles[:, None] - averages) ** 2).sum(2).min(1).sum()
-    assert 12 < len(left_out) < 60
     assert reached == pytest.approx(min(scatter))
     # The place that lowers the scatter most before settling is not the best.
     assert min(scatter) < scatter[0] * (1 - 1e-6)
 
 
-def test_a_left_out_shape_gets_a_module_before_another_is_split():
+@pytest.mark.parametrize("candidates", [1, 12])
+@pytest.mark.parametrize(
+    ("weight", "limit", "least", "expected"),
+    [
+        # Splitting the first pair lowers the scatter most.
+        (0.2, 0.3, 0.2, "split"),
+        # The halves of a pair correlate by 0.27, or are too small.
+        (0.2, 0.2, 0.2, "own"),
+        (1.25, 0.3, 1.25, "own"),
+        # The last group is too small as well.
+        (0.2, 0.2, 0.25, None),
+        (0.2, 0.3, 1.25, None),
+        # The first half is large enough, and what it leaves is not.
+        (0.0, 0.3, 1.05, None),
+    ],
+)
+def test_a_module_is_added_where_it_fits(
+    weight, limit, least, expected, candidates, monkeypatch
+):
+    # Tried one at a time, the last group comes after every half of a pair.
+    monkeypatch.setattr(feature_modules, "_CANDIDATES", candidates)
     # Shapes at right angles to each other, of variance 1.
     vectors = np.random.default_rng(20).normal(size=(12, 4))
     basis = np.linalg.qr(np.column_stack([np.ones(12), vectors]))[0]
     first, second, turn, other = basis[:, 1:].T * np.sqrt(12)
-    # Two modules of two groups each, and a group that neither explains.
+    # Two modules of a pair each, and a group unlike all others.
     groups = np.stack(
         [
             0.8 * first + 0.6 * turn,
@@ -565,18 +611,21 @@ def test_a_left_out_shape_gets_a_module_before_another_is_split():
             other,
         ]
     )
-    averages = 0.8 * np.stack([first, second])
+    weights = np.array([1.1, 1.0, 1.0, 1.0, weight])
 
-    def fits(weight: float) -> list[float]:
-        """How well the best average fits each group once a module is added."""
-        weights = np.array([1.0, 1.0, 1.0, 1.0, weight])
-        settled = feature_modules._add_module(groups, weights, averages)
-        return sorted((groups @ settled.T / 12).max(1))
+    settled = feature_modules._add_module(
+        groups, weights, 0.8 * np.stack([first, second]), limit, least
+    )
 
-    # Left out by 2% of the profiles, the shape gets the module. As few as 1%
-    # may be noise, and splitting a module fits the profiles better.
-    np.testing.assert_allclose(fits(0.08), [0.64, 0.64, 0.64, 0.64, 1.0])
-    np.testing.assert_allclose(fits(0.04), [0.0, 0.64, 0.64, 1.0, 1.0], atol=0.05)
+    if expected is None:
+        assert settled is None
+        return
+    assert len(settled) == 3
+    modules = ((groups[:, None] - settled) ** 2).sum(2).argmin(1)
+    if expected == "split":
+        assert _same_partition(modules[:4], np.array([0, 1, 2, 2]))
+    else:
+        assert _same_partition(modules, np.array([0, 0, 1, 1, 2]))
 
 
 def test_small_groups_average_every_profile_once():
@@ -596,70 +645,80 @@ def test_small_groups_average_every_profile_once():
     np.testing.assert_array_equal(ones, np.ones(200))
 
 
-def test_the_mean_over_the_starts_decides_the_number_of_modules(monkeypatch):
-    # Three groups for each start. The third correlates with the first by 0.95,
-    # 0.9 or 0.6, by 0.817 on average, while the median is 0.9.
-    rng = np.random.default_rng(14)
-    basis = np.linalg.qr(np.column_stack([np.ones(10), rng.normal(size=(10, 3))]))[0]
-    first, second, third = basis[:, 1:].T
+def test_modules_are_added_until_no_further_one_fits():
+    profiles, truth = _planted_profiles(4, 30)
+    shapes = _standardized(profiles)
 
-    def small_groups(profiles, order, seed):
-        alike = [0.95, 0.9, 0.6][seed]
-        mixed = alike * first + np.sqrt(1 - alike**2) * third
-        return np.stack([first, second, mixed]), np.ones(3)
+    grown = feature_modules._grow_modules(shapes, np.ones(120), 0.85, 5.0)
 
-    monkeypatch.setattr(feature_modules, "_small_groups", small_groups)
-
-    for limit, count in ((0.82, 3), (0.81, 2)):
-        grown = feature_modules._grow_modules(basis.T, limit, 3)
-        assert [len(averages) for averages in grown] == [count] * 3
+    assert [len(averages) for averages in grown] == [1, 2, 3, 4]
+    np.testing.assert_allclose(grown[0][0], shapes.mean(0))
+    nearest = ((shapes[:, None] - grown[-1]) ** 2).sum(2).argmin(1)
+    assert _same_partition(nearest, truth)
 
 
-def test_averages_that_settle_too_close_become_one():
+def test_the_most_modules_that_fit_every_profile_are_settled():
     profiles, truth = _planted_profiles(4, 100)
-    # The first shape is rare, so it is lost when its average is dropped.
+    # The first shape is rare.
     kept = (truth != 0) | (np.cumsum(truth == 0) <= 10)
-    profiles, truth = profiles[kept], truth[kept]
-    profiles -= profiles.mean(1, keepdims=True)
-    profiles /= profiles.std(1, keepdims=True)
-    centers = np.stack([profiles[truth == shape].mean(0) for shape in range(4)])
-    # The last shape has three averages.
-    split = np.vstack([centers, profiles[truth == 3][:2]])
+    shapes, truth = _standardized(profiles[kept]), truth[kept]
+    centers = np.stack([shapes[truth == shape].mean(0) for shape in range(4)])
+    # The last shape has two averages in the largest set.
+    split = np.vstack([centers[:3], shapes[truth == 3][:2]])
+    grown = [shapes.mean(0, keepdims=True), centers[1:], centers, split]
 
-    _, apart, _ = feature_modules._settle_modules(profiles, split, 1.0)
-    labels, averages, scatter = feature_modules._settle_modules(profiles, split, 0.85)
+    def modules(limit: float, least: float) -> np.ndarray:
+        return feature_modules._settle_modules(shapes, grown, limit, least)
 
-    assert (len(apart), len(averages)) == (6, 4)
-    assert _same_partition(labels, truth)
-    assert scatter == pytest.approx(((profiles - centers[truth]) ** 2).sum())
-    # An average that no profile joins is no module.
-    unused = np.vstack([centers, -centers[:1]])
-    _, averages, _ = feature_modules._settle_modules(profiles, unused, 1.0)
-    np.testing.assert_allclose(averages, centers)
-    # Averages that are all alike leave one module.
-    alike = profiles[truth == 3]
-    labels, averages, _ = feature_modules._settle_modules(alike, alike[:4], 0.85)
-    assert len(averages) == len(np.unique(labels)) == 1
+    assert _same_partition(modules(0.85, 5.0), truth)
+    assert len(np.unique(modules(1.0, 5.0))) == 5
+    # The rare shape is too small for a module, or all shapes are.
+    assert len(np.unique(modules(0.85, 11.0))) == 3
+    np.testing.assert_array_equal(modules(0.85, 200.0), np.zeros(310))
 
 
-def test_the_start_with_the_most_modules_and_then_the_least_scatter_is_returned(
-    monkeypatch,
+def test_the_grouping_that_agrees_best_with_all_others_is_returned():
+    thirds = np.repeat([0, 1, 2], 20)
+    # The same groups by other names, and three that each move other features.
+    renamed = np.array([2, 0, 1])[thirds]
+    halves = np.tile([0, 1], 30)
+    moved = [halves.copy() for _ in range(3)]
+    for index, grouping in enumerate(moved):
+        grouping[4 * index : 4 * index + 4] = 1 - grouping[4 * index : 4 * index + 4]
+
+    best = feature_modules._most_agreeing
+
+    # Two groupings that match exactly lose to three that are close.
+    assert best([thirds, renamed, *moved]) is moved[0]
+    assert best([thirds, *moved[::-1], renamed]) is moved[2]
+    # The first of equal ones, and one alone.
+    assert best([halves, renamed, thirds]) is renamed
+    assert best([thirds]) is thirds
+
+
+@pytest.mark.parametrize(("per_shape", "n_starts"), [(50, 1), (100, 15)])
+def test_every_start_searches_and_the_most_agreeing_one_is_returned(
+    per_shape, n_starts, monkeypatch
 ):
-    profiles, truth = _planted_profiles(3, 100)
-    # The number of modules and the scatter that each start settles in.
-    starts = [(2, 1.0), (3, 9.0), (3, 5.0), (2, 0.5)] + [(3, 6.0)] * 11
-    settled = []
+    profiles, truth = _planted_profiles(3, per_shape)
+    seeds, compared = [], []
+    small_groups = feature_modules._small_groups
 
-    def settle_modules(shapes, averages, limit):
-        count, scatter = starts[len(settled)]
-        settled.append(count)
-        labels = truth if len(settled) == 3 else np.zeros(300, dtype=np.int64)
-        return labels, np.empty((count, _BINS)), scatter
+    def drawn_groups(shapes, order, seed):
+        seeds.append(seed)
+        return small_groups(shapes, order, seed)
 
-    monkeypatch.setattr(feature_modules, "_settle_modules", settle_modules)
+    def most_agreeing(groupings):
+        compared.extend(groupings)
+        return truth
+
+    monkeypatch.setattr(feature_modules, "_small_groups", drawn_groups)
+    monkeypatch.setattr(feature_modules, "_most_agreeing", most_agreeing)
 
     np.testing.assert_array_equal(distinct_modules(profiles, 0.85), truth + 1)
-    assert len(settled) == 15
+    assert seeds == list(range(n_starts))
+    assert all(_same_partition(grouping, truth) for grouping in compared)
+    assert len(compared) == n_starts
 
 
 @pytest.mark.parametrize(
@@ -806,14 +865,13 @@ def test_profiles_join_the_nearest_center_and_the_first_of_equal_ones(compiled):
     centers[3] = centers[1]
     squares = ((profiles[:, None] - centers) ** 2).sum(2)
     labels = np.full(300, -1)
-    distances, margins = np.empty(300), np.empty(300)
+    margins = np.empty(300)
     assign = _kernel("_assign_profiles", compiled)
-    state = (np.zeros(5), labels, distances, margins)
+    state = (np.zeros(5), labels, margins)
 
     assert assign(profiles, centers, *state) == 300
     np.testing.assert_array_equal(labels, squares.argmin(1))
     assert 1 in labels and 3 not in labels
-    np.testing.assert_allclose(distances, squares.min(1))
     ranked = np.sort(np.sqrt(squares), axis=1)
     np.testing.assert_allclose(margins, ranked[:, 1] - ranked[:, 0], atol=1e-12)
     assert assign(profiles, centers, *state) == 0
@@ -825,9 +883,9 @@ def test_profiles_that_centers_hardly_move_for_are_measured_once(compiled):
     profiles = rng.normal(size=(300, 4))
     centers = rng.normal(size=(6, 4))
     labels = np.full(300, -1)
-    distances, margins = np.empty(300), np.empty(300)
+    margins = np.empty(300)
     assign = _kernel("_assign_profiles", compiled)
-    assign(profiles, centers, np.zeros(6), labels, distances, margins)
+    assign(profiles, centers, np.zeros(6), labels, margins)
 
     for step in (0.01, 0.3, 0.02, 1.0, 0.05):
         before = labels.copy()
@@ -836,11 +894,10 @@ def test_profiles_that_centers_hardly_move_for_are_measured_once(compiled):
         centers += moves
         shifts = np.sqrt((moves**2).sum(1))
 
-        moved = assign(profiles, centers, shifts, labels, distances, margins)
+        moved = assign(profiles, centers, shifts, labels, margins)
 
         squares = ((profiles[:, None] - centers) ** 2).sum(2)
         np.testing.assert_array_equal(labels, squares.argmin(1))
-        np.testing.assert_allclose(distances, squares.min(1))
         assert moved == np.count_nonzero(labels != before)
         # A profile keeps the margin that the shifts leave it, if any.
         left = clear - shifts[before] - shifts.max()
@@ -864,31 +921,34 @@ def test_a_center_moves_to_the_weighted_mean_of_its_profiles(compiled):
 
 
 @_COMPILED
-def test_added_centers_settle_on_the_groups_and_report_the_scatter(compiled):
+def test_added_centers_settle_on_the_groups_with_their_scatter_and_sizes(compiled):
     # Two pairs of groups, and one center between them.
     groups = np.array([[0.0, 0.0], [0.0, 2.0], [10.0, 0.0], [10.0, 2.0]])
     weights = np.array([1.0, 3.0, 1.0, 1.0])
     centers = np.array([[5.0, 1.0]])
 
-    settled, scatter = _kernel("_settle_candidates", compiled)(
+    settled, scatter, sizes = _kernel("_settle_candidates", compiled)(
         groups, weights, centers, np.array([0, 3]), 20
     )
 
     pairs = [[0.0, 1.5], [10.0, 1.0]]
-    for candidate in settled:
-        np.testing.assert_allclose(candidate[np.argsort(candidate[:, 0])], pairs)
+    for candidate, held in zip(settled, sizes, strict=True):
+        order = np.argsort(candidate[:, 0])
+        np.testing.assert_allclose(candidate[order], pairs)
+        np.testing.assert_array_equal(held[order], [4.0, 2.0])
     # One group of weight 1 is 1.5 away and one of weight 3 is 0.5 away; the
     # other pair is 1 away on both sides.
     np.testing.assert_allclose(scatter, 1.5**2 + 3 * 0.5**2 + 2.0)
     # Too few steps leave the scatter of the last assignment.
-    once = _kernel("_settle_groups", compiled)(
+    once, _ = _kernel("_settle_groups", compiled)(
         groups, weights, np.array([[0.0, 0.0], [10.0, 0.0]]), 1
     )
     assert once == pytest.approx(3 * 4.0 + 4.0)
-    centers = np.array([[0.0, 0.0], [10.0, 0.0]])
-    settled_scatter = _kernel("_settle_groups", compiled)(groups, weights, centers, 20)
-    assert settled_scatter == pytest.approx(5.0)
-    np.testing.assert_allclose(centers, pairs)
+    centers = np.array([[0.0, 0.0], [10.0, 0.0], [99.0, 0.0]])
+    last, held = _kernel("_settle_groups", compiled)(groups, weights, centers, 20)
+    assert last == pytest.approx(5.0)
+    np.testing.assert_allclose(centers, [*pairs, [99.0, 0.0]])
+    np.testing.assert_array_equal(held, [4.0, 2.0, 0.0])
 
 
 @_COMPILED
@@ -897,23 +957,17 @@ def test_the_gains_of_a_center_match_the_distances_to_the_others(compiled):
     groups = rng.normal(size=(30, 6))
     weights = rng.uniform(1.0, 5.0, size=30)
     centers = 0.5 * rng.normal(size=(3, 6))
-    flat = (groups**2).sum(1)
     nearest = ((groups[:, None] - centers) ** 2).sum(2).min(1)
     between = ((groups[:, None] - groups) ** 2).sum(2)
-    # Groups that no center explains, and those that a center at one of them
-    # would.
-    left_out = nearest >= flat
-    explains = left_out[:, None] & left_out & (between < flat)
 
-    reductions, explained = _kernel("_added_center_gains", compiled)(
+    reductions, taken = _kernel("_added_center_gains", compiled)(
         groups, weights, centers
     )
 
-    assert 1 < np.count_nonzero(left_out) < 30
     np.testing.assert_allclose(
         reductions, (weights * np.maximum(nearest - between, 0.0)).sum(1)
     )
-    np.testing.assert_allclose(explained, explains @ weights)
+    np.testing.assert_allclose(taken, (between < nearest) @ weights)
 
 
 @_COMPILED
