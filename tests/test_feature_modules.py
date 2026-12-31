@@ -16,8 +16,9 @@ from cytearc.trajectory.feature_modules import (
     changing_profiles,
     distinct_modules,
     distinct_modules_bytes,
+    profile_noise,
+    profile_noise_bytes,
     profile_weights,
-    profile_weights_bytes,
     require_profile_bins,
 )
 from tests.memory_helpers import held_within_charge, traced_reruns
@@ -84,13 +85,29 @@ def _centered(matrix: np.ndarray) -> np.ndarray:
     return matrix - matrix.mean(1, keepdims=True)
 
 
-def _counts(
-    rng: np.random.Generator, totals: np.ndarray, n_features: int = 6000
+def _p_values(
+    values: np.ndarray, weights: ProfileWeights, nthreads: int = 1
 ) -> np.ndarray:
-    """Return overdispersed counts of a constant rate over each cell's total, and its share of it."""
-    means = rng.lognormal(0.0, 1.5, size=(n_features, 1))
+    return changing_profile_p_values(profile_noise(values, weights, nthreads), weights)
+
+
+def _counts(
+    rng: np.random.Generator,
+    totals: np.ndarray,
+    n_features: int = 6000,
+    median: float = 1.0,
+) -> np.ndarray:
+    """Return overdispersed counts of a constant rate over each cell's total."""
+    means = rng.lognormal(np.log(median), 1.5, size=(n_features, 1))
     rates = means * totals * rng.gamma(2.0, 0.5, size=(n_features, len(totals)))
     return rng.poisson(rates) / totals
+
+
+def _assert_no_more_pass_than_the_level(p_values: np.ndarray) -> None:
+    # Four standard errors of a share of the features.
+    for level in (0.05, 0.01, 0.001):
+        error = np.sqrt(level * (1 - level) / len(p_values))
+        assert np.mean(p_values <= level) <= level + 4 * error
 
 
 @pytest.mark.parametrize(
@@ -117,6 +134,8 @@ def test_weights_give_the_profiles_of_the_aggregation(n_cells, window, n_bins):
     matrix = _bins_by_cells(weights)
     np.testing.assert_allclose(matrix.sum(1), 1.0)
     np.testing.assert_allclose(values[:, ordered] @ matrix.T, expected)
+    parts = np.array_split(np.arange(n_cells), n_bins)
+    np.testing.assert_array_equal(weights.edges, [0, *(part[-1] + 1 for part in parts)])
 
 
 def test_p_values_of_noise_are_uniform_whatever_the_distribution():
@@ -124,39 +143,100 @@ def test_p_values_of_noise_are_uniform_whatever_the_distribution():
     weights = profile_weights(np.arange(600), 60, 25)
 
     for values in (rng.normal(size=(6000, 600)), _counts(rng, np.ones(600))):
-        p_values = changing_profile_p_values(values, weights)
+        p_values = _p_values(values, weights)
 
-        # Four standard errors of a share of 6,000 features. Counts in few
-        # cells leave the test on the safe side.
-        for level in (0.05, 0.01, 0.001):
-            error = np.sqrt(level * (1 - level) / 6000)
-            assert np.mean(p_values <= level) <= level + 4 * error
+        # Counts in few cells leave the test on the safe side.
+        _assert_no_more_pass_than_the_level(p_values)
         assert np.mean(p_values <= 0.05) > 0.03
 
 
-def test_noise_that_changes_along_pseudotime_is_no_pattern():
-    # The first fifth of the cells hold a fifth of the counts of the others,
-    # which spreads their shares more, around the same mean.
+def test_p_values_of_few_cells_follow_the_precision_of_their_noise():
+    # The noise of 60 cells is known to about 44 degrees of freedom. With half
+    # or twice as many, 0.2% or 2.6% of the features would pass at 1%.
+    values = np.random.default_rng(21).normal(size=(20_000, 60))
+
+    p_values = _p_values(values, profile_weights(np.arange(60), 5, 30))
+
+    error = np.sqrt(0.01 * 0.99 / 20_000)
+    assert abs(np.mean(p_values <= 0.01) - 0.01) < 4 * error
+
+
+@pytest.mark.parametrize("median", [0.05, 1.0, 20.0])
+@pytest.mark.parametrize(
+    "totals",
+    [
+        np.where(np.arange(1000) < 200, 0.2, 1.0),
+        np.where(np.arange(1000) < 900, 1.0, 0.05),
+        np.where(np.arange(1000) < 900, 0.1, 1.0),
+        20.0 ** -np.linspace(0.0, 1.0, 1000),
+    ],
+    ids=[
+        "fifth of the counts",
+        "twentieth at the end",
+        "tenfold at the end",
+        "falling",
+    ],
+)
+def test_total_counts_that_change_along_pseudotime_are_no_pattern(totals, median):
+    # Fewer counts spread the shares more, around the same mean. Where hardly
+    # any are left, most features have none, and show no noise themselves.
+    rng = np.random.default_rng(4)
+    weights = profile_weights(np.arange(1000), 100, 50)
+
+    p_values = _p_values(_counts(rng, totals, median=median), weights)
+
+    _assert_no_more_pass_than_the_level(p_values)
+    assert not changing_profiles(p_values).any()
+
+
+def test_features_that_miss_a_stretch_by_chance_are_no_pattern():
+    # A twentieth of the counts leaves the last tenth of the cells one count
+    # of each feature. The features without any there would show no noise in
+    # it if they were judged apart from those that have one.
+    rng = np.random.default_rng(22)
+    totals = np.where(np.arange(1000) < 900, 1.0, 0.05)
+    rates = 0.2 * totals * rng.gamma(2.0, 0.5, size=(4000, 1000))
+    values = rng.poisson(rates) / totals
+
+    p_values = _p_values(values, profile_weights(np.arange(1000), 200, 50))
+
+    assert 0.2 < np.mean(values[:, 900:].sum(1) == 0) < 0.6
+    _assert_no_more_pass_than_the_level(p_values)
+
+
+def test_noise_that_is_taken_as_even_would_be_a_pattern():
+    # The counterpart of the test above: without the levels of the bins, the
+    # noisy fifth holds most of the scatter in a few bins.
     rng = np.random.default_rng(4)
     totals = np.where(np.arange(1000) < 200, 0.2, 1.0)
     weights = profile_weights(np.arange(1000), 100, 50)
-    values = _counts(rng, totals)
-
-    p_values = changing_profile_p_values(values, weights)
-
-    for level in (0.05, 0.01, 0.001):
-        error = np.sqrt(level * (1 - level) / 6000)
-        assert np.mean(p_values <= level) <= level + 4 * error
-    assert not changing_profiles(p_values).any()
-    # Degrees of freedom shared by all features would call this noise a
-    # pattern: the noisy fifth holds most of the scatter in a few bins.
+    noise = profile_noise(_counts(rng, totals), weights)
     matrix = _bins_by_cells(weights)
-    even = np.linalg.eigvalsh(_centered(matrix @ matrix.T))
-    shared = even.sum() ** 2 / np.square(even).sum()
-    scatters = feature_modules._profile_scatters(values, *_kernel_arguments(weights))
-    seen = scatters[:, 1] > 0
-    ratios = scatters[seen, 0] / scatters[seen, 1]
+    even = _centered(matrix @ matrix.T)
+
+    means = noise[:, 3:53].sum(1) / 1000
+    shared = np.trace(even) ** 2 / np.square(even).sum()
+    seen = means > 0
+    ratios = noise[seen, 0] / (means[seen] * np.trace(even))
+
     assert np.mean(chi2.sf(ratios * shared, shared) <= 0.01) > 0.02
+
+
+def test_a_pattern_of_few_cells_is_found():
+    # Each of 200 features has counts in 15 of 2,000 cells, all in the first
+    # tenth, among 2,000 features without a pattern.
+    rng = np.random.default_rng(15)
+    others = _counts(rng, np.ones(2000), 2000, median=0.3)
+    values = np.zeros((200, 2000))
+    for row in values:
+        row[rng.choice(200, 15, replace=False)] = 1.0
+    scattered = rng.permuted(values, axis=1)
+    weights = profile_weights(np.arange(2000), 200, 50)
+
+    p_values = _p_values(np.vstack([others, values, scattered]), weights)
+
+    assert np.median(p_values[2000:2200]) < 1e-3
+    assert np.mean(p_values[2200:] < 0.01) <= 0.01
 
 
 def test_p_values_are_the_tail_of_the_scatter_that_the_noise_gives():
@@ -173,7 +253,7 @@ def test_p_values_are_the_tail_of_the_scatter_that_the_noise_gives():
     wave = np.sin(np.linspace(0.0, 2 * np.pi, 2000))
 
     values = noise + 0.45 * wave
-    p_values = changing_profile_p_values(values, weights)
+    p_values = _p_values(values, weights)
 
     profiles = values @ _bins_by_cells(weights).T
     scatters = np.square(profiles - profiles.mean(1, keepdims=True)).sum(1)
@@ -196,15 +276,59 @@ def test_p_values_separate_patterns_from_noise_whatever_the_scale():
     values = np.vstack([flat, peaked]).astype(float)
     weights = profile_weights(np.arange(800), 80, 40)
 
-    p_values = changing_profile_p_values(values, weights)
+    p_values = _p_values(values, weights)
 
     assert p_values[50:].max() < 1e-12 < p_values[:50].min()
+    scales = rng.lognormal(0.0, 5.0, size=(100, 1))
     np.testing.assert_allclose(
-        changing_profile_p_values(values * 1e4 + 7.0, weights), p_values, rtol=1e-6
+        _p_values((values - 7.0) * scales, weights), p_values, rtol=1e-6
     )
-    np.testing.assert_array_equal(
-        changing_profile_p_values(values, weights, nthreads=4), p_values
+    np.testing.assert_array_equal(_p_values(values, weights, nthreads=4), p_values)
+
+
+def test_strong_features_do_not_hide_what_few_counts_do_to_weak_ones():
+    # Hardly any of the strong features' noise is that of counting, so it
+    # stays nearly the same where the counts fall to a tenth, and that of the
+    # weak ones rises tenfold.
+    rng = np.random.default_rng(16)
+    totals = np.where(np.arange(2000) < 1800, 1.0, 0.1)
+    means = np.repeat([100.0, 0.5], [3000, 1000])
+    rates = means[:, None] * totals * rng.gamma(2.0, 0.5, size=(4000, 2000))
+    values = rng.poisson(rates) / totals
+    weights = profile_weights(np.arange(2000), 200, 50)
+
+    p_values = _p_values(values, weights)
+
+    _assert_no_more_pass_than_the_level(p_values[:3000])
+    _assert_no_more_pass_than_the_level(p_values[3000:])
+    # The order of the features only decides the rounding of sums.
+    order = rng.permutation(4000)
+    np.testing.assert_allclose(
+        _p_values(values[order], weights), p_values[order], rtol=1e-9
     )
+
+
+def test_features_share_levels_with_those_seen_in_as_many_cells(monkeypatch):
+    # Nine features each are seen in 1 to 50 cells. Those of up to 23 cells
+    # are the first 200 or more, those of up to 46 the next, and the 36 left
+    # over are too few for levels of their own.
+    seen = np.repeat(np.arange(1, 51), 9)
+    rng = np.random.default_rng(17)
+    values = rng.permuted(np.arange(60) < rng.permutation(seen)[:, None], axis=1)
+    weights = profile_weights(np.arange(60), 10, 10)
+    groups = []
+    fit = feature_modules._noise_levels
+
+    def noise_levels(noise, *settings):
+        groups.append(noise[:, 2])
+        return fit(noise, *settings)
+
+    monkeypatch.setattr(feature_modules, "_noise_levels", noise_levels)
+
+    _p_values(values, weights)
+
+    assert [group.min() for group in groups] == [1, 24]
+    np.testing.assert_array_equal(np.concatenate(groups), seen)
 
 
 def test_p_values_read_the_cells_in_their_given_order():
@@ -213,10 +337,8 @@ def test_p_values_read_the_cells_in_their_given_order():
     values = np.empty((1, 300))
     values[0, ordered] = np.linspace(0.0, 1.0, 300) + rng.normal(0, 0.1, 300)
 
-    in_order = changing_profile_p_values(values, profile_weights(ordered, 30, 15))
-    as_stored = changing_profile_p_values(
-        values, profile_weights(np.arange(300), 30, 15)
-    )
+    in_order = _p_values(values, profile_weights(ordered, 30, 15))
+    as_stored = _p_values(values, profile_weights(np.arange(300), 30, 15))
 
     assert in_order[0] < 1e-12 < as_stored[0]
 
@@ -227,7 +349,7 @@ def test_p_values_of_features_without_noise():
     values = np.vstack([np.repeat([0.0, 1.0], 500), np.full(1000, 0.1)])
     weights = profile_weights(np.arange(1000), 100, 10)
 
-    p_values = changing_profile_p_values(values, weights)
+    p_values = _p_values(values, weights)
 
     # The one difference between neighbors leaves two degrees of freedom.
     assert p_values[0] < 1e-4
@@ -247,13 +369,14 @@ def test_changing_profiles_controls_the_false_discovery_rate():
 
 
 def test_strong_features_are_kept_when_they_are_tested_alone():
-    # A rule that estimates the noise from the other features keeps none here.
+    # A rule that compares features with one another keeps none here.
     rng = np.random.default_rng(8)
     time = np.linspace(0.0, 1.0, 600)
     values = rng.poisson(1 + 9 * time, size=(3, 600)).astype(float)
     weights = profile_weights(np.arange(600), 60, 30)
 
-    assert changing_profiles(changing_profile_p_values(values, weights)).all()
+    assert changing_profiles(_p_values(values, weights)).all()
+    assert changing_profiles(_p_values(values[:1], weights)).all()
 
 
 def test_profiles_need_three_bins():
@@ -301,6 +424,24 @@ def test_a_small_shape_is_a_module_of_its_own():
     assert _same_partition(modules, truth[kept])
 
 
+def test_a_shape_that_no_other_explains_is_found_beside_gradual_ones():
+    # The rises differ too little for two modules within the limit. An early
+    # peak runs against them, in 2% of the profiles.
+    rng = np.random.default_rng(18)
+    rises = 1 / (1 + np.exp(-(_TIME - rng.uniform(0.3, 0.7, size=(1960, 1))) / 0.08))
+    centers = 0.3 + 0.01 * rng.normal(size=(40, 1))
+    peaks = np.exp(-0.5 * ((_TIME - centers) / 0.06) ** 2)
+    profiles = np.vstack([rises, peaks])
+    profiles /= profiles.std(1, keepdims=True)
+    profiles += 0.25 * rng.normal(size=profiles.shape)
+
+    modules = distinct_modules(profiles, 0.85)
+
+    np.testing.assert_array_equal(modules, np.repeat([2, 1], [1960, 40]))
+    # As few as may be noise that passed the test make no module of their own.
+    assert distinct_modules(profiles[:1970], 0.85).max() == 1
+
+
 def test_modules_ignore_scale_offset_and_thread_count():
     profiles = _gradual_profiles(700)
     rng = np.random.default_rng(8)
@@ -310,6 +451,18 @@ def test_modules_ignore_scale_offset_and_thread_count():
 
     np.testing.assert_array_equal(distinct_modules(profiles, 0.85, 4), modules)
     np.testing.assert_array_equal(distinct_modules(moved, 0.85), modules)
+
+
+@pytest.mark.parametrize("n_features", [150, 900])
+def test_modules_ignore_the_order_of_the_features(n_features):
+    profiles = _gradual_profiles(n_features)
+    order = np.random.default_rng(19).permutation(n_features)
+
+    modules = distinct_modules(profiles, 0.85)
+
+    np.testing.assert_array_equal(
+        distinct_modules(profiles[order], 0.85), modules[order]
+    )
 
 
 @pytest.mark.parametrize("n_features", [150, 900])
@@ -338,16 +491,16 @@ def test_modules_are_numbered_by_their_median_peak():
 
 
 def test_modules_whose_peaks_tie_are_numbered_by_size():
-    # Both shapes peak in bin 25, one on a rising and one on a falling slope.
+    # All shapes peak in bin 25: without a slope, on a rising and on a falling
+    # one. The search finds the smallest second, so that size alone orders them.
     peak = 4.0 * (np.arange(_BINS) == 25)
     rng = np.random.default_rng(9)
-    rising = np.tile(peak + 3 * _TIME, (20, 1))
-    falling = np.tile(peak - 3 * _TIME, (30, 1))
-    profiles = np.vstack([rising, falling]) + 0.01 * rng.normal(size=(50, _BINS))
+    slopes = np.repeat([0.0, 3.0, -3.0], [25, 20, 30])[:, None]
+    profiles = peak + slopes * _TIME + 0.01 * rng.normal(size=(75, _BINS))
 
     modules = distinct_modules(profiles, 0.85)
 
-    np.testing.assert_array_equal(modules, np.repeat([2, 1], [20, 30]))
+    np.testing.assert_array_equal(modules, np.repeat([2, 3, 1], [25, 20, 30]))
 
 
 def test_modules_of_few_or_equal_features():
@@ -378,9 +531,12 @@ def test_an_added_module_starts_from_the_best_of_several_places():
             centers = np.stack([profiles[nearest == c].mean(0) for c in range(2)])
         return ((profiles[:, None] - centers) ** 2).sum(2).min(1).sum()
 
-    gains = ((profiles - profiles.mean(0)) ** 2).sum(1)
+    distances = ((profiles - profiles.mean(0)) ** 2).sum(1)
     between = ((profiles[:, None] - profiles) ** 2).sum(2)
-    places = np.argsort(-np.maximum(gains[:, None] - between, 0).sum(0), kind="stable")
+    gains = np.maximum(distances[:, None] - between, 0).sum(0)
+    # The places are the profiles that the average describes no better than zero.
+    left_out = np.flatnonzero(distances >= (profiles**2).sum(1))
+    places = left_out[np.argsort(-gains[left_out], kind="stable")]
     scatter = [settled_scatter(place) for place in places[:12]]
 
     averages = feature_modules._add_module(
@@ -388,23 +544,55 @@ def test_an_added_module_starts_from_the_best_of_several_places():
     )
 
     reached = ((profiles[:, None] - averages) ** 2).sum(2).min(1).sum()
+    assert 12 < len(left_out) < 60
     assert reached == pytest.approx(min(scatter))
     # The place that lowers the scatter most before settling is not the best.
     assert min(scatter) < scatter[0] * (1 - 1e-6)
 
 
+def test_a_left_out_shape_gets_a_module_before_another_is_split():
+    # Shapes at right angles to each other, of variance 1.
+    vectors = np.random.default_rng(20).normal(size=(12, 4))
+    basis = np.linalg.qr(np.column_stack([np.ones(12), vectors]))[0]
+    first, second, turn, other = basis[:, 1:].T * np.sqrt(12)
+    # Two modules of two groups each, and a group that neither explains.
+    groups = np.stack(
+        [
+            0.8 * first + 0.6 * turn,
+            0.8 * first - 0.6 * turn,
+            0.8 * second + 0.6 * turn,
+            0.8 * second - 0.6 * turn,
+            other,
+        ]
+    )
+    averages = 0.8 * np.stack([first, second])
+
+    def fits(weight: float) -> list[float]:
+        """How well the best average fits each group once a module is added."""
+        weights = np.array([1.0, 1.0, 1.0, 1.0, weight])
+        settled = feature_modules._add_module(groups, weights, averages)
+        return sorted((groups @ settled.T / 12).max(1))
+
+    # Left out by 2% of the profiles, the shape gets the module. As few as 1%
+    # may be noise, and splitting a module fits the profiles better.
+    np.testing.assert_allclose(fits(0.08), [0.64, 0.64, 0.64, 0.64, 1.0])
+    np.testing.assert_allclose(fits(0.04), [0.0, 0.64, 0.64, 1.0, 1.0], atol=0.05)
+
+
 def test_small_groups_average_every_profile_once():
     profiles = _gradual_profiles(700)
+    rows = np.arange(700)
 
-    groups, sizes = feature_modules._small_groups(profiles, 0)
+    groups, sizes = feature_modules._small_groups(profiles, rows, 0)
 
     assert len(groups) == len(sizes) <= 200
     assert sizes.sum() == 700
     np.testing.assert_allclose(sizes @ groups / 700, profiles.mean(0))
     # Another start draws other profiles, and few profiles stay as they are.
-    assert not np.array_equal(feature_modules._small_groups(profiles, 1)[0], groups)
-    few, ones = feature_modules._small_groups(profiles[:200], 0)
-    np.testing.assert_array_equal(few, profiles[:200])
+    other, _ = feature_modules._small_groups(profiles, rows, 1)
+    assert not np.array_equal(other, groups)
+    few, ones = feature_modules._small_groups(profiles[:200], rows[:200][::-1], 0)
+    np.testing.assert_array_equal(few, profiles[:200][::-1])
     np.testing.assert_array_equal(ones, np.ones(200))
 
 
@@ -415,7 +603,7 @@ def test_the_mean_over_the_starts_decides_the_number_of_modules(monkeypatch):
     basis = np.linalg.qr(np.column_stack([np.ones(10), rng.normal(size=(10, 3))]))[0]
     first, second, third = basis[:, 1:].T
 
-    def small_groups(profiles, seed):
+    def small_groups(profiles, order, seed):
         alike = [0.95, 0.9, 0.6][seed]
         mixed = alike * first + np.sqrt(1 - alike**2) * third
         return np.stack([first, second, mixed]), np.ones(3)
@@ -438,49 +626,40 @@ def test_averages_that_settle_too_close_become_one():
     # The last shape has three averages.
     split = np.vstack([centers, profiles[truth == 3][:2]])
 
-    _, apart, _ = feature_modules._settle_modules(profiles, split, 1.0, 50)
-    labels, averages, scatter = feature_modules._settle_modules(
-        profiles, split, 0.85, 50
-    )
+    _, apart, _ = feature_modules._settle_modules(profiles, split, 1.0)
+    labels, averages, scatter = feature_modules._settle_modules(profiles, split, 0.85)
 
     assert (len(apart), len(averages)) == (6, 4)
     assert _same_partition(labels, truth)
     assert scatter == pytest.approx(((profiles - centers[truth]) ** 2).sum())
     # An average that no profile joins is no module.
     unused = np.vstack([centers, -centers[:1]])
-    _, averages, _ = feature_modules._settle_modules(profiles, unused, 1.0, 50)
+    _, averages, _ = feature_modules._settle_modules(profiles, unused, 1.0)
     np.testing.assert_allclose(averages, centers)
     # Averages that are all alike leave one module.
     alike = profiles[truth == 3]
-    labels, averages, _ = feature_modules._settle_modules(alike, alike[:4], 0.85, 50)
+    labels, averages, _ = feature_modules._settle_modules(alike, alike[:4], 0.85)
     assert len(averages) == len(np.unique(labels)) == 1
 
 
-def test_the_start_with_the_most_modules_and_then_the_least_scatter_is_settled(
+def test_the_start_with_the_most_modules_and_then_the_least_scatter_is_returned(
     monkeypatch,
 ):
     profiles, truth = _planted_profiles(3, 100)
-    # The number of modules and the scatter of each start after a few steps.
-    trials = [(2, 1.0), (3, 9.0), (3, 5.0), (2, 0.5)] + [(3, 6.0)] * 11
-    settle = feature_modules._settle_modules
+    # The number of modules and the scatter that each start settles in.
+    starts = [(2, 1.0), (3, 9.0), (3, 5.0), (2, 0.5)] + [(3, 6.0)] * 11
     settled = []
 
-    def settle_modules(shapes, averages, limit, steps):
-        if len(settled) == len(trials):
-            settled.append((averages[0, 0], steps))
-            return settle(shapes, shapes[[0, 100, 200]], limit, steps)
-        count, scatter = trials[len(settled)]
-        settled.append((None, steps))
-        return truth, np.full((count, _BINS), float(len(settled))), scatter
+    def settle_modules(shapes, averages, limit):
+        count, scatter = starts[len(settled)]
+        settled.append(count)
+        labels = truth if len(settled) == 3 else np.zeros(300, dtype=np.int64)
+        return labels, np.empty((count, _BINS)), scatter
 
     monkeypatch.setattr(feature_modules, "_settle_modules", settle_modules)
 
     np.testing.assert_array_equal(distinct_modules(profiles, 0.85), truth + 1)
-    # The third start goes on, for more steps than the 15 were compared after.
-    start, steps = settled.pop()
-    assert start == 3.0
     assert len(settled) == 15
-    assert steps > settled[0][1]
 
 
 @pytest.mark.parametrize(
@@ -509,54 +688,102 @@ _COMPILED = pytest.mark.parametrize("compiled", [True, False], ids=["jit", "pyth
 
 
 def _kernel_arguments(weights: ProfileWeights) -> tuple[Any, ...]:
-    return (
-        weights.cells,
-        weights.first_cells,
-        weights.starts,
-        weights.weights,
-        weights.pair_shares,
-        weights.width,
+    return weights.edges, weights.first_cells, weights.starts, weights.weights
+
+
+_LAYOUTS = pytest.mark.parametrize(
+    ("n_cells", "window", "n_bins"),
+    [(60, 1, 10), (101, 20, 7), (120, 50, 40), (90, 90, 12), (3, 1, 3)],
+)
+
+
+@_COMPILED
+@_LAYOUTS
+def test_the_noise_of_features_matches_their_differences(
+    compiled, n_cells, window, n_bins
+):
+    rng = np.random.default_rng(9)
+    values = rng.gamma(1.0, size=(2, n_cells)) - 3.0
+    values[1, values[1] < -2.0] = -2.0
+    ordered = rng.permutation(n_cells)
+    weights = profile_weights(ordered, window, n_bins)
+
+    found = _kernel("_features_noise", compiled)(
+        values, ordered, *_kernel_arguments(weights)
+    )
+
+    for row, noise in zip(values[:, ordered], found, strict=True):
+        profile = _bins_by_cells(weights) @ row
+        halves = np.diff(row) ** 2 / 2
+        # The first and the last cell have one neighbor, the others two.
+        variances = np.r_[halves[0], (halves[1:] + halves[:-1]) / 2, halves[-1]]
+        above = row - row.min()
+        np.testing.assert_allclose(
+            noise,
+            [
+                np.square(profile - profile.mean()).sum(),
+                np.square(halves).sum(),
+                np.count_nonzero(above),
+                *(part.sum() for part in np.array_split(variances, n_bins)),
+                *(part.sum() for part in np.array_split(above, n_bins)),
+            ],
+            atol=1e-12,
+        )
+
+
+@_COMPILED
+@_LAYOUTS
+def test_the_covariance_of_the_bins_matches_the_one_written_out(
+    compiled, n_cells, window, n_bins
+):
+    levels = np.random.default_rng(10).gamma(1.0, size=n_bins)
+    weights = profile_weights(np.arange(n_cells), window, n_bins)
+    matrix = _bins_by_cells(weights)
+    parts = np.array_split(np.arange(n_cells), n_bins)
+    variances = np.repeat(levels, [len(part) for part in parts])
+    covariance = _centered((matrix * variances) @ matrix.T)
+
+    band = _kernel("_noise_band", compiled)(
+        levels, *_kernel_arguments(weights), weights.width
+    )
+    traces = _kernel("_band_traces", compiled)(band)
+
+    np.testing.assert_allclose(
+        traces,
+        [
+            np.trace(covariance),
+            np.trace(covariance @ covariance),
+            np.trace(covariance @ covariance @ covariance),
+        ],
+        atol=1e-12,
     )
 
 
 @_COMPILED
-@pytest.mark.parametrize(
-    ("n_cells", "window", "n_bins"),
-    [(60, 1, 10), (101, 20, 7), (120, 50, 40), (90, 90, 12), (3, 1, 3)],
-)
-def test_the_scatter_and_its_expectation_match_the_covariance_written_out(
-    compiled, n_cells, window, n_bins
-):
-    rng = np.random.default_rng(9)
-    values = rng.gamma(1.0, size=(2, n_cells))
-    ordered = rng.permutation(n_cells)
-    weights = profile_weights(ordered, window, n_bins)
-    matrix = _bins_by_cells(weights)
+def test_noise_levels_are_those_that_all_features_share(compiled):
+    # The noise of each feature is the product of its factor, its values and
+    # the level of the bin, of which the last has twice as many cells.
+    rng = np.random.default_rng(11)
+    edges = np.array([0, 10, 20, 30, 50])
+    levels = np.array([0.5, 2.0, 1.0, 0.75])
+    values = rng.gamma(2.0, size=(5000, 4)) * np.diff(edges)
+    factors = rng.lognormal(size=(5000, 1))
+    noise = np.hstack([np.ones((5000, 3)), factors * values * levels, values])
 
-    def covariance(halves: np.ndarray) -> np.ndarray:
-        """The covariance of centered bins whose cells differ by these squares from the next."""
-        inner = (halves[1:] + halves[:-1]) / 2
-        return _centered((matrix * np.r_[halves[0], inner, halves[-1]]) @ matrix.T)
+    found, variances = _kernel("_noise_levels", compiled)(noise, edges, 1e-9, 200)
 
-    scatters = _kernel("_profile_scatters", compiled)(
-        values, *_kernel_arguments(weights)
+    # One more feature's worth of even noise moves them by 1 in 5,000.
+    np.testing.assert_allclose(found, levels, rtol=1e-3)
+    # The variance at an even value, in cells whose levels average 1.
+    np.testing.assert_allclose(variances, factors[:, 0] * values.sum(1) / 50, rtol=1e-3)
+    # Where no feature has values the level is that of even noise.
+    blank = noise[:200].copy()
+    blank[:, [4, 8]] = 0.0
+    found, _ = _kernel("_noise_levels", compiled)(blank, edges, 1e-9, 200)
+    assert found[1] == pytest.approx(1.0, abs=0.2)
+    np.testing.assert_allclose(
+        found[[0, 2]] / found[3], levels[[0, 2]] / 0.75, rtol=0.02
     )
-
-    for row, found in zip(values, scatters, strict=True):
-        profile = matrix @ row[ordered]
-        halves = np.diff(row[ordered]) ** 2 / 2
-        noise = covariance(halves)
-        pairs = [np.trace(covariance(pair)) for pair in np.diag(halves)]
-        np.testing.assert_allclose(
-            found,
-            [
-                np.square(profile - profile.mean()).sum(),
-                np.trace(noise),
-                np.trace(noise @ noise),
-                np.trace(noise @ noise @ noise),
-                np.square(pairs).sum(),
-            ],
-        )
 
 
 @_COMPILED
@@ -579,14 +806,47 @@ def test_profiles_join_the_nearest_center_and_the_first_of_equal_ones(compiled):
     centers[3] = centers[1]
     squares = ((profiles[:, None] - centers) ** 2).sum(2)
     labels = np.full(300, -1)
-    distances = np.empty(300)
+    distances, margins = np.empty(300), np.empty(300)
     assign = _kernel("_assign_profiles", compiled)
+    state = (np.zeros(5), labels, distances, margins)
 
-    assert assign(profiles, centers, labels, distances) == 300
+    assert assign(profiles, centers, *state) == 300
     np.testing.assert_array_equal(labels, squares.argmin(1))
     assert 1 in labels and 3 not in labels
     np.testing.assert_allclose(distances, squares.min(1))
-    assert assign(profiles, centers, labels, distances) == 0
+    ranked = np.sort(np.sqrt(squares), axis=1)
+    np.testing.assert_allclose(margins, ranked[:, 1] - ranked[:, 0], atol=1e-12)
+    assert assign(profiles, centers, *state) == 0
+
+
+@_COMPILED
+def test_profiles_that_centers_hardly_move_for_are_measured_once(compiled):
+    rng = np.random.default_rng(12)
+    profiles = rng.normal(size=(300, 4))
+    centers = rng.normal(size=(6, 4))
+    labels = np.full(300, -1)
+    distances, margins = np.empty(300), np.empty(300)
+    assign = _kernel("_assign_profiles", compiled)
+    assign(profiles, centers, np.zeros(6), labels, distances, margins)
+
+    for step in (0.01, 0.3, 0.02, 1.0, 0.05):
+        before = labels.copy()
+        clear = margins.copy()
+        moves = step * rng.normal(size=(6, 4))
+        centers += moves
+        shifts = np.sqrt((moves**2).sum(1))
+
+        moved = assign(profiles, centers, shifts, labels, distances, margins)
+
+        squares = ((profiles[:, None] - centers) ** 2).sum(2)
+        np.testing.assert_array_equal(labels, squares.argmin(1))
+        np.testing.assert_allclose(distances, squares.min(1))
+        assert moved == np.count_nonzero(labels != before)
+        # A profile keeps the margin that the shifts leave it, if any.
+        left = clear - shifts[before] - shifts.max()
+        kept = left > 1e-6
+        assert 0 < np.count_nonzero(kept) or step == 1.0
+        np.testing.assert_allclose(margins[kept], left[kept])
 
 
 @_COMPILED
@@ -632,18 +892,28 @@ def test_added_centers_settle_on_the_groups_and_report_the_scatter(compiled):
 
 
 @_COMPILED
-def test_scatter_reductions_match_the_distances_to_the_centers(compiled):
+def test_the_gains_of_a_center_match_the_distances_to_the_others(compiled):
     rng = np.random.default_rng(11)
     groups = rng.normal(size=(30, 6))
     weights = rng.uniform(1.0, 5.0, size=30)
-    centers = rng.normal(size=(3, 6))
+    centers = 0.5 * rng.normal(size=(3, 6))
+    flat = (groups**2).sum(1)
     nearest = ((groups[:, None] - centers) ** 2).sum(2).min(1)
     between = ((groups[:, None] - groups) ** 2).sum(2)
-    expected = (weights * np.maximum(nearest - between, 0.0)).sum(1)
+    # Groups that no center explains, and those that a center at one of them
+    # would.
+    left_out = nearest >= flat
+    explains = left_out[:, None] & left_out & (between < flat)
 
-    np.testing.assert_allclose(
-        _kernel("_scatter_reductions", compiled)(groups, weights, centers), expected
+    reductions, explained = _kernel("_added_center_gains", compiled)(
+        groups, weights, centers
     )
+
+    assert 1 < np.count_nonzero(left_out) < 30
+    np.testing.assert_allclose(
+        reductions, (weights * np.maximum(nearest - between, 0.0)).sum(1)
+    )
+    np.testing.assert_allclose(explained, explains @ weights)
 
 
 @_COMPILED
@@ -690,9 +960,10 @@ def test_the_profile_test_holds_no_more_than_it_charges(window, nthreads):
     values = np.random.default_rng(10).normal(size=(8, 40_000))
 
     def test_profiles() -> None:
-        weights = profile_weights(ordered, window, 50)
-        changing_profile_p_values(values, weights, nthreads)
+        _p_values(values, profile_weights(ordered, window, 50), nthreads)
 
     peak = _peak_bytes(test_profiles)
 
-    assert held_within_charge(peak, profile_weights_bytes(40_000, window, 50, nthreads))
+    assert held_within_charge(
+        peak, profile_noise_bytes(8, 40_000, window, 50, nthreads)
+    )

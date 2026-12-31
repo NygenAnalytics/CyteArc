@@ -5849,16 +5849,20 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         ``n_clusters="auto"`` finds the number of modules from the profiles,
         in two steps. It first leaves out features that do not change along
         pseudotime. The differences between cells next to each other in
-        pseudotime give each feature's noise, and a feature is kept when its
-        profile varies more than that noise makes it vary, at a false
-        discovery rate of 1%. It then groups the kept features by the shape
-        of their profiles, adding one module at a time where the profiles fit
-        their module's average worst, and stops before the averages of two
-        modules correlate above ``max_module_correlation``. The mean over 15
-        seeded starts decides, so the same profiles give the same modules.
-        Gene profiles often change shape gradually, without gaps between
-        groups; the number then says how many shapes differ by that much, not
-        how many separate groups exist.
+        pseudotime show how noisy a feature is, and the features together
+        show which stretches of cells are noisier than others, such as those
+        with few counts. A feature is kept when its profile varies more than
+        this noise makes it vary, at a false discovery rate of 1%.
+
+        It then groups the kept features by the shape of their profiles,
+        adding one module at a time where the profiles fit their module's
+        average worst, and stops before the averages of two modules correlate
+        above ``max_module_correlation``. A shape shared by more than 1% of
+        the features that no module explains is added first. The mean over 15
+        seeded starts decides, so the same features give the same modules, in
+        any order. Gene profiles often change shape gradually, without gaps
+        between groups; the number then says how many shapes differ by that
+        much, not how many separate groups exist.
 
         Features that some source of a merged store's cells did not measure
         are left out, with a warning, as the DataStore API reference's

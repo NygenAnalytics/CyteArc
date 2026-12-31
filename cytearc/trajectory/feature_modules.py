@@ -26,8 +26,9 @@ __all__ = [
     "changing_profiles",
     "distinct_modules",
     "distinct_modules_bytes",
+    "profile_noise",
+    "profile_noise_bytes",
     "profile_weights",
-    "profile_weights_bytes",
     "require_profile_bins",
 ]
 
@@ -36,6 +37,12 @@ __all__ = [
 CHANGING_PROFILE_FDR = 0.01
 # With two bins every correlation of two profiles is 1 or -1.
 _MIN_BINS = 3
+# The least features that give noise levels together, where there are as many,
+# and the steps in which the levels are fitted, or fewer once none changes by
+# more than the tolerance.
+_LEVEL_FEATURES = 200
+_LEVEL_STEPS = 100
+_LEVEL_TOLERANCE = 1e-6
 # The small groups of alike profiles on which the modules are grown, so that
 # growing them costs the same for any number of features.
 _SEED_GROUPS = 200
@@ -45,10 +52,10 @@ _SEED_GROUP_STEPS = 5
 _STARTS = 15
 # The places tried for each added module.
 _CANDIDATES = 12
-# The steps after which the starts are compared, of the steps that the best
-# one then settles in.
-_TRIAL_STEPS = 10
 _SETTLING_STEPS = 50
+# A profile nearer to its center than to the others by more than this stays,
+# whatever the rounding of its distances, which are of the order of 1 to 10.
+_CLEAR_MARGIN = 1e-6
 _BLOCK_ROWS = 256
 
 
@@ -56,19 +63,18 @@ _BLOCK_ROWS = 256
 class ProfileWeights:
     """The weights that average ordered cells into the bins of a smoothed profile.
 
-    ``cells`` are the cells' positions in order of pseudotime. The bin ``b``
-    averages the ordered cells from ``first_cells[b]`` on with the weights
-    from ``starts[b]`` to ``starts[b + 1]`` of ``weights``. A bin shares cells
-    with fewer than ``width`` bins after it. ``pair_shares`` weighs half the
-    squared difference between each ordered cell and the next in the scatter
-    that noise is expected to give the bins about their mean.
+    ``cells`` are the cells' positions in order of pseudotime, and the bin
+    ``b`` holds the ordered cells from ``edges[b]`` to ``edges[b + 1]``. After
+    smoothing it averages the ordered cells from ``first_cells[b]`` on with
+    the weights from ``starts[b]`` to ``starts[b + 1]`` of ``weights``. A bin
+    shares cells with fewer than ``width`` bins after it.
     """
 
     cells: np.ndarray
+    edges: np.ndarray
     first_cells: np.ndarray
     starts: np.ndarray
     weights: np.ndarray
-    pair_shares: np.ndarray
     width: int
 
 
@@ -85,19 +91,21 @@ def require_profile_bins(n_bins: int) -> None:
         )
 
 
-def profile_weights_bytes(
-    n_cells: int, window_size: int, n_bins: int, nthreads: int
+def profile_noise_bytes(
+    n_features: int, n_cells: int, window_size: int, n_bins: int, nthreads: int
 ) -> int:
-    """Return the most bytes that :func:`profile_weights` and the test on its weights hold.
+    """Return the most bytes that testing the profiles of ``n_features`` holds.
 
-    The bins hold each cell once and, on both sides of each bin, the cells
-    that the smoothing window reaches; building them holds the weights twice
-    beside eight values for each cell. The test then holds each thread's
-    ordered values and their variances.
+    These are what :func:`profile_noise` returns for every feature, and the
+    weights: the bins hold each cell once and, on both sides of each bin, the
+    cells that the smoothing window reaches. Building the weights holds them
+    twice beside six values for each cell, and the test then holds each
+    thread's ordered values.
     """
     cells = int(n_cells)
     weights = cells + int(n_bins) * (int(window_size) + 2)
-    return max(2 * weights + 8 * cells, weights + 2 * cells * (1 + int(nthreads))) * 8
+    building = max(2 * weights + 6 * cells, weights + cells * (1 + int(nthreads)))
+    return (int(n_features) * (2 * int(n_bins) + 3) + building) * 8
 
 
 def profile_weights(
@@ -118,11 +126,10 @@ def profile_weights(
     rows = np.arange(n_cells)
     first = np.maximum(0, rows - (window - 1) // 2)
     stop = np.minimum(n_cells, rows + window // 2 + 1)
+    edges = np.zeros(n_bins + 1, dtype=np.int64)
     first_cells = np.empty(n_bins, dtype=np.int64)
     starts = np.zeros(n_bins + 1, dtype=np.int64)
     weights: list[np.ndarray] = []
-    totals = np.zeros(n_cells, dtype=np.float64)
-    squares = np.zeros(n_cells, dtype=np.float64)
     for index, part in enumerate(np.array_split(rows, n_bins)):
         low, high = int(first[part[0]]), int(stop[part[-1]])
         share = 1.0 / (stop[part] - first[part]) / len(part)
@@ -131,21 +138,17 @@ def profile_weights(
         np.subtract.at(steps, stop[part] - low, share)
         values = np.cumsum(steps)[:-1]
         weights.append(values)
+        edges[index + 1] = part[-1] + 1
         first_cells[index] = low
         starts[index + 1] = starts[index] + len(values)
-        totals[low:high] += values
-        squares[low:high] += values * values
     ends = first_cells + np.diff(starts)
     sharing = np.searchsorted(first_cells, ends, side="left") - np.arange(n_bins)
-    # A cell's variance is the mean of its two differences, or its only one.
-    shares = squares - totals * totals / n_bins
-    shares[1:-1] *= 0.5
     return ProfileWeights(
         cells=cells,
+        edges=edges,
         first_cells=first_cells,
         starts=starts,
         weights=np.concatenate(weights),
-        pair_shares=shares[:-1] + shares[1:],
         width=int(sharing.max()),
     )
 
@@ -194,130 +197,230 @@ def _band_traces(band: np.ndarray) -> tuple[float, float, float]:
 
 
 @njit(cache=True, nogil=True)
-def _profile_scatter(
-    values: np.ndarray,
-    cells: np.ndarray,
+def _noise_band(
+    levels: np.ndarray,
+    edges: np.ndarray,
     first_cells: np.ndarray,
     starts: np.ndarray,
     weights: np.ndarray,
-    pair_shares: np.ndarray,
     width: int,
-) -> tuple[float, float, float, float, float]:
-    """Return the scatter of one feature's profile and what its noise is expected to give.
+) -> np.ndarray:
+    """Return the covariance of the bins when a cell's variance is its bin's level.
 
-    The variance of a cell's value is half the squared difference to a
-    neighbor in pseudotime, averaged over its two neighbors.
-
-    Returns:
-        The sum of the squared distances of the bins to their mean; the trace
-        of the noise's covariance of the bins about their mean, which is the
-        sum expected from noise; the traces of that covariance's square and
-        cube; and the sum of the squared parts that the pairs of neighbors
-        contribute to the expected sum.
+    The value at ``[i, j]`` is that of the bins ``i`` and ``i + j``.
     """
-    n_cells = len(cells)
     n_bins = len(first_cells)
-    ordered = np.empty(n_cells, dtype=np.float64)
-    variances = np.empty(n_cells, dtype=np.float64)
-    # Measured from the first cell's value, so that equal values stay equal.
-    origin = values[cells[0]]
-    for index in range(n_cells):
-        ordered[index] = values[cells[index]] - origin
-    pairs = 0.0
-    before = 0.5 * (ordered[1] - ordered[0]) ** 2
-    variances[0] = before
-    for index in range(n_cells - 1):
-        after = 0.5 * (ordered[index + 1] - ordered[index]) ** 2
-        if index:
-            variances[index] = 0.5 * (before + after)
-        pairs += (pair_shares[index] * after) ** 2
-        before = after
-    variances[n_cells - 1] = before
-    profile = np.zeros(n_bins, dtype=np.float64)
+    variances = np.empty(edges[-1], dtype=np.float64)
+    for index in range(n_bins):
+        variances[edges[index] : edges[index + 1]] = levels[index]
     band = np.zeros((n_bins, width), dtype=np.float64)
     for left in range(n_bins):
-        # Where the weight of the ordered cell 0 would be.
-        left_start = starts[left] - first_cells[left]
         stop = first_cells[left] + starts[left + 1] - starts[left]
-        for index in range(first_cells[left], stop):
-            weight = weights[left_start + index]
-            profile[left] += weight * ordered[index]
-            band[left, 0] += weight * weight * variances[index]
-        for right in range(left + 1, min(n_bins, left + width)):
-            right_start = starts[right] - first_cells[right]
-            for index in range(first_cells[right], stop):
+        for right in range(left, min(n_bins, left + width)):
+            for cell in range(first_cells[right], stop):
                 band[left, right - left] += (
-                    weights[left_start + index]
-                    * weights[right_start + index]
-                    * variances[index]
+                    weights[starts[left] - first_cells[left] + cell]
+                    * weights[starts[right] - first_cells[right] + cell]
+                    * variances[cell]
                 )
-    center = profile.sum() / n_bins
-    scatter = 0.0
+    return band
+
+
+@njit(cache=True, nogil=True)
+def _feature_noise(
+    values: np.ndarray,
+    cells: np.ndarray,
+    edges: np.ndarray,
+    first_cells: np.ndarray,
+    starts: np.ndarray,
+    weights: np.ndarray,
+    noise: np.ndarray,
+) -> None:
+    """Fill ``noise`` with the values that :func:`profile_noise` returns for one feature."""
+    n_cells = len(cells)
+    n_bins = len(first_cells)
+    lowest = values.min()
+    ordered = np.empty(n_cells, dtype=np.float64)
+    for index in range(n_cells):
+        ordered[index] = values[cells[index]] - lowest
+    noise[:] = 0.0
+    noise[2] = np.count_nonzero(ordered)
+    before = 0.5 * (ordered[1] - ordered[0]) ** 2
     for index in range(n_bins):
-        scatter += (profile[index] - center) ** 2
-    trace, square, cube = _band_traces(band)
-    return scatter, trace, square, cube, pairs
+        for cell in range(edges[index], edges[index + 1]):
+            after = before
+            if cell < n_cells - 1:
+                after = 0.5 * (ordered[cell + 1] - ordered[cell]) ** 2
+                noise[1] += after * after
+            noise[3 + index] += 0.5 * (before + after)
+            noise[3 + n_bins + index] += ordered[cell]
+            before = after
+    center = 0.0
+    squares = 0.0
+    for index in range(n_bins):
+        average = 0.0
+        for offset in range(starts[index + 1] - starts[index]):
+            average += (
+                weights[starts[index] + offset] * ordered[first_cells[index] + offset]
+            )
+        # The mean and the sum of squares about it, updated by each bin.
+        step = average - center
+        center += step / (index + 1)
+        squares += step * (average - center)
+    noise[0] = squares
 
 
 @njit(cache=True, parallel=True, nogil=True)
-def _profile_scatters(
+def _features_noise(
     values: np.ndarray,
     cells: np.ndarray,
+    edges: np.ndarray,
     first_cells: np.ndarray,
     starts: np.ndarray,
     weights: np.ndarray,
-    pair_shares: np.ndarray,
-    width: int,
 ) -> np.ndarray:
-    """Return :func:`_profile_scatter` of each row, features by its five values."""
-    scatters = np.empty((values.shape[0], 5), dtype=np.float64)
+    """Return :func:`_feature_noise` of each row."""
+    noise = np.empty((values.shape[0], 2 * len(edges) + 1), dtype=np.float64)
     for row in prange(values.shape[0]):
-        scatters[row] = _profile_scatter(
-            values[row], cells, first_cells, starts, weights, pair_shares, width
+        _feature_noise(
+            values[row], cells, edges, first_cells, starts, weights, noise[row]
         )
-    return scatters
+    return noise
 
 
-def changing_profile_p_values(
+@njit(cache=True, nogil=True)
+def _noise_levels(
+    noise: np.ndarray, edges: np.ndarray, tolerance: float, steps: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return how noisy each bin's cells are, and each feature's mean variance at an even value.
+
+    A feature's variance in a cell is taken as the product of a factor of its
+    own, its value there and the level of the cell's bin. Factors and levels
+    are fitted in turn, each feature counting the same. One feature's worth of
+    even noise is added, which decides the level only where hardly any
+    feature has values. The levels average 1 over the cells.
+    """
+    n_features = noise.shape[0]
+    n_bins = len(edges) - 1
+    n_cells = edges[-1]
+    levels = np.ones(n_bins, dtype=np.float64)
+    variances = np.empty(n_features, dtype=np.float64)
+    for _ in range(steps):
+        fitted = np.diff(edges).astype(np.float64)
+        values = fitted.copy()
+        for row in range(n_features):
+            variance = 0.0
+            total = 0.0
+            leveled = 0.0
+            for index in range(n_bins):
+                variance += noise[row, 3 + index]
+                value = noise[row, 3 + n_bins + index]
+                total += value
+                leveled += value * levels[index]
+            variances[row] = variance * total / (leveled * n_cells)
+            for index in range(n_bins):
+                fitted[index] += noise[row, 3 + index] / variances[row]
+                values[index] += noise[row, 3 + n_bins + index] * n_cells / total
+        fitted /= values
+        fitted *= n_cells / (fitted * np.diff(edges)).sum()
+        change = np.abs(fitted / levels - 1.0).max()
+        levels = fitted
+        if change <= tolerance:
+            break
+    return levels, variances
+
+
+def profile_noise(
     values: np.ndarray, weights: ProfileWeights, nthreads: int = 1
 ) -> np.ndarray:
+    """Return what :func:`changing_profile_p_values` needs of each feature.
+
+    ``values`` is features by cells. The variance of a cell's value is half
+    the squared difference to a neighbor in pseudotime, averaged over its two
+    neighbors, which a gradual change leaves out.
+
+    Returns:
+        For each feature the sum of the squared distances of its profile's
+        bins to their mean, the sum of the squared halves above, the number of
+        cells whose value is above the feature's lowest, and for the cells of
+        each bin the sums of their variances and then of their values above
+        the lowest.
+    """
+    with numba_threads(nthreads):
+        return np.asarray(
+            _features_noise(
+                np.ascontiguousarray(values, dtype=np.float64),
+                weights.cells,
+                weights.edges,
+                weights.first_cells,
+                weights.starts,
+                weights.weights,
+            )
+        )
+
+
+def changing_profile_p_values(noise: np.ndarray, weights: ProfileWeights) -> np.ndarray:
     """Test whether each feature's profile varies more than noise makes it vary.
 
-    ``values`` is features by cells. A profile of cells without a pattern
-    still varies, because each bin averages a limited number of noisy cells.
-    The differences between neighbors in pseudotime, which a gradual change
-    leaves out, give the noise of each cell, and with the cells' weights the
-    covariance of the bins from noise alone. The variance of the profile over
-    the variance that this covariance expects is held against an F
-    distribution. Its degrees of freedom above match the first three moments
-    of a sum of squares with that covariance, and those below the precision of
-    the noise's estimate, so each feature has its own: noise that changes
-    along pseudotime, as with the cells' total counts, and values in a few
-    cells leave fewer of them.
+    ``noise`` is what :func:`profile_noise` returns for the features. A
+    profile of cells without a pattern still varies, because each bin averages
+    a limited number of noisy cells. The test asks how much it would vary if
+    the feature had the same expected value in every cell.
+
+    Some stretches of cells are noisier than others, such as those with few
+    counts. A feature without a count in such a stretch does not show that
+    noise itself, so features give the noise level of each bin's cells
+    together. Few counts matter most to features seen in few cells, whose
+    noise is mostly that of counting, so at least 200 features seen in about
+    as many cells share the levels, or all of fewer features. A feature's own
+    noise then sets the scale: its differences between neighbors, over its
+    values and the levels where it has them.
+
+    With the cells' weights in the bins, this noise has a covariance, and the
+    variance of the profile over the variance that the covariance expects is
+    held against an F distribution. Its degrees of freedom above match the
+    first three moments of a sum of squares with that covariance. Those below
+    are the precision of the feature's noise, so values in a few cells leave
+    fewer of them.
 
     Returns:
         The probability of at least the feature's variance without a pattern.
     """
-    rows = np.ascontiguousarray(values, dtype=np.float64)
-    with numba_threads(nthreads):
-        scatters = _profile_scatters(
-            rows,
-            weights.cells,
-            weights.first_cells,
-            weights.starts,
-            weights.weights,
-            weights.pair_shares,
-            weights.width,
-        )
+    totals = noise[:, 3 : 3 + len(weights.first_cells)].sum(axis=1)
     # Without noise all values are equal, which is no pattern.
-    p_values = np.ones(len(scatters), dtype=np.float64)
-    noisy = scatters[:, 1] > 0.0
-    scatter, trace, square, cube, pairs = scatters[noisy].T
-    spread = square / trace**2
-    above = spread**3 / (cube / trace**3) ** 2
-    ratio = 1.0 + (scatter / trace - 1.0) / np.sqrt(above * spread)
-    below = 2.0 * trace**2 / pairs
-    p_values[noisy] = f_distribution.sf(np.maximum(ratio, 0.0), above, below)
+    p_values = np.ones(len(noise), dtype=np.float64)
+    noisy = np.flatnonzero(totals > 0.0)
+    ordered = noisy[np.argsort(noise[noisy, 2], kind="stable")]
+    seen = noise[ordered, 2]
+    start = 0
+    while start < len(ordered):
+        # Features seen in equally many cells stay together, and too few that
+        # are left over join the last ones.
+        last = min(start + _LEVEL_FEATURES, len(ordered)) - 1
+        stop = int(np.searchsorted(seen, seen[last], side="right"))
+        if len(ordered) - stop < _LEVEL_FEATURES:
+            stop = len(ordered)
+        alike = ordered[start:stop]
+        levels, variances = _noise_levels(
+            noise[alike], weights.edges, _LEVEL_TOLERANCE, _LEVEL_STEPS
+        )
+        trace, square, cube = _band_traces(
+            _noise_band(
+                levels,
+                weights.edges,
+                weights.first_cells,
+                weights.starts,
+                weights.weights,
+                weights.width,
+            )
+        )
+        spread = square / trace**2
+        above = spread**3 / (cube / trace**3) ** 2
+        excess = noise[alike, 0] / (variances * trace) - 1.0
+        ratio = 1.0 + excess / np.sqrt(above * spread)
+        below = 2.0 * totals[alike] ** 2 / noise[alike, 1]
+        p_values[alike] = f_distribution.sf(np.maximum(ratio, 0.0), above, below)
+        start = stop
     return p_values
 
 
@@ -359,24 +462,45 @@ def _nearest_center(
 def _assign_profiles(
     profiles: np.ndarray,
     centers: np.ndarray,
+    shifts: np.ndarray,
     labels: np.ndarray,
     distances: np.ndarray,
+    margins: np.ndarray,
 ) -> int:
-    """Assign each profile to its nearest center and return how many moved."""
-    n_profiles = profiles.shape[0]
+    """Assign each profile to its nearest center and return how many moved.
+
+    ``margins`` are how much nearer a profile was to its center than to any
+    other. Since then the centers moved by ``shifts``, so a margin above its
+    own center's shift and the largest one means that the profile stays, and
+    only the distance to its center is measured. A label of -1 has no margin.
+    """
+    n_profiles, n_bins = profiles.shape
     n_blocks = (n_profiles + _BLOCK_ROWS - 1) // _BLOCK_ROWS
     bin_centers = centers.T.copy()
+    largest = shifts.max()
     moved = np.zeros(n_blocks, dtype=np.int64)
     for block in prange(n_blocks):
         scratch = np.empty(centers.shape[0], dtype=np.float64)
         for row in range(
             block * _BLOCK_ROWS, min(n_profiles, (block + 1) * _BLOCK_ROWS)
         ):
+            own = labels[row]
+            if own >= 0:
+                margins[row] -= shifts[own] + largest
+                if margins[row] > _CLEAR_MARGIN:
+                    distances[row] = 0.0
+                    for index in range(n_bins):
+                        distances[row] += (
+                            profiles[row, index] - centers[own, index]
+                        ) ** 2
+                    continue
             nearest = _nearest_center(profiles[row], bin_centers, scratch)
-            if labels[row] != nearest:
+            if own != nearest:
                 labels[row] = nearest
                 moved[block] += 1
             distances[row] = scratch[nearest]
+            scratch[nearest] = np.inf
+            margins[row] = np.sqrt(scratch.min()) - np.sqrt(distances[row])
     return int(moved.sum())
 
 
@@ -447,29 +571,46 @@ def _settle_candidates(
 
 
 @njit(cache=True, parallel=True, nogil=True)
-def _scatter_reductions(
+def _added_center_gains(
     groups: np.ndarray, weights: np.ndarray, centers: np.ndarray
-) -> np.ndarray:
-    """Return how far a center placed at each group would lower the weighted scatter."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return what one more center placed at each group would gain.
+
+    A center explains a group that is nearer to it than to zero, the profile
+    without a pattern.
+
+    Returns:
+        How far the center would lower the weighted scatter, and the weight of
+        the groups that it would explain while no center does. The latter is
+        zero for a group that a center explains already.
+    """
     n_groups, n_bins = groups.shape
+    flat = np.zeros(n_groups, dtype=np.float64)
     nearest = np.full(n_groups, np.inf, dtype=np.float64)
     for group in range(n_groups):
+        for index in range(n_bins):
+            flat[group] += groups[group, index] ** 2
         for center in range(centers.shape[0]):
             distance = 0.0
             for index in range(n_bins):
                 distance += (groups[group, index] - centers[center, index]) ** 2
             nearest[group] = min(nearest[group], distance)
-    reductions = np.empty(n_groups, dtype=np.float64)
+    reductions = np.zeros(n_groups, dtype=np.float64)
+    explained = np.zeros(n_groups, dtype=np.float64)
     for place in prange(n_groups):
-        reduction = 0.0
         for group in range(n_groups):
             distance = 0.0
             for index in range(n_bins):
                 distance += (groups[group, index] - groups[place, index]) ** 2
             if distance < nearest[group]:
-                reduction += weights[group] * (nearest[group] - distance)
-        reductions[place] = reduction
-    return reductions
+                reductions[place] += weights[group] * (nearest[group] - distance)
+            if (
+                nearest[place] >= flat[place]
+                and nearest[group] >= flat[group]
+                and distance < flat[group]
+            ):
+                explained[place] += weights[group]
+    return reductions, explained
 
 
 @njit(cache=True, nogil=True)
@@ -520,27 +661,34 @@ def _settle_profiles(
     ones = np.ones(len(profiles), dtype=np.float64)
     labels = np.full(len(profiles), -1, dtype=np.int64)
     distances = np.empty(len(profiles), dtype=np.float64)
+    margins = np.empty(len(profiles), dtype=np.float64)
+    shifts = np.zeros(len(centers), dtype=np.float64)
     for _ in range(steps):
-        if not _assign_profiles(profiles, centers, labels, distances):
+        if not _assign_profiles(profiles, centers, shifts, labels, distances, margins):
             break
+        before = centers.copy()
         _average_profiles(profiles, ones, labels, centers)
+        shifts = np.sqrt(np.square(centers - before).sum(axis=1))
     sizes = np.bincount(labels, minlength=len(centers))
     return labels, sizes, centers, float(np.add.accumulate(distances)[-1])
 
 
-def _small_groups(profiles: np.ndarray, seed: int) -> tuple[np.ndarray, np.ndarray]:
+def _small_groups(
+    profiles: np.ndarray, order: np.ndarray, seed: int
+) -> tuple[np.ndarray, np.ndarray]:
     """Return the averages and the sizes of small groups of alike profiles.
 
-    The groups start from profiles drawn with ``seed``. Few profiles are each
-    a group of their own.
+    The groups start from profiles drawn with ``seed`` from ``order``, the
+    rows by their profiles' values, so that the same profiles are drawn
+    however the rows are ordered. Few profiles are each a group of their own.
     """
     if len(profiles) <= _SEED_GROUPS:
-        return profiles, np.ones(len(profiles), dtype=np.float64)
+        return profiles[order], np.ones(len(profiles), dtype=np.float64)
     drawn = np.random.default_rng(seed).choice(
         len(profiles), _SEED_GROUPS, replace=False
     )
     _, sizes, groups, _ = _settle_profiles(
-        profiles, profiles[np.sort(drawn)], _SEED_GROUP_STEPS
+        profiles, profiles[order[np.sort(drawn)]], _SEED_GROUP_STEPS
     )
     return groups[sizes > 0], sizes[sizes > 0].astype(np.float64)
 
@@ -548,9 +696,19 @@ def _small_groups(profiles: np.ndarray, seed: int) -> tuple[np.ndarray, np.ndarr
 def _add_module(
     groups: np.ndarray, weights: np.ndarray, averages: np.ndarray
 ) -> np.ndarray:
-    """Return the settled averages with one more module, from the best of several places."""
-    reductions = _scatter_reductions(groups, weights, averages)
-    candidates = np.argsort(-reductions, kind="stable")[:_CANDIDATES]
+    """Return the settled averages with one more module, from the best of several places.
+
+    The places are the groups where a center would lower the scatter most. As
+    many of the profiles as pass the test of their change by chance may be
+    noise. While more than that share a shape that no average explains, the
+    places are among the groups of such shapes.
+    """
+    reductions, explained = _added_center_gains(groups, weights, averages)
+    places = np.flatnonzero(explained > CHANGING_PROFILE_FDR * weights.sum())
+    if not len(places):
+        places = np.arange(len(groups))
+    ranks = np.argsort(-reductions[places], kind="stable")
+    candidates = places[ranks[:_CANDIDATES]]
     settled, scatter = _settle_candidates(
         groups, weights, averages, candidates, _SETTLING_STEPS
     )
@@ -569,7 +727,8 @@ def _grow_modules(
     Returns:
         Each start's averages, with the last number of modules within the limit.
     """
-    starts = [_small_groups(profiles, seed) for seed in range(n_starts)]
+    order = np.lexsort(profiles.T)
+    starts = [_small_groups(profiles, order, seed) for seed in range(n_starts)]
     grown = []
     for groups, weights in starts:
         averages = np.empty((1, profiles.shape[1]), dtype=np.float64)
@@ -590,7 +749,7 @@ def _grow_modules(
 
 
 def _settle_modules(
-    profiles: np.ndarray, averages: np.ndarray, max_correlation: float, steps: int
+    profiles: np.ndarray, averages: np.ndarray, max_correlation: float
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Settle averages on every profile, within the limit.
 
@@ -604,7 +763,9 @@ def _settle_modules(
     """
     while True:
         shutdown_checkpoint()
-        labels, sizes, averages, scatter = _settle_profiles(profiles, averages, steps)
+        labels, sizes, averages, scatter = _settle_profiles(
+            profiles, averages, _SETTLING_STEPS
+        )
         averages = averages[sizes > 0]
         alike, _, dropped = _most_alike(averages)
         if alike <= max_correlation:
@@ -616,12 +777,13 @@ def distinct_modules_bytes(n_profiles: int, n_bins: int) -> int:
     """Return the bytes that :func:`distinct_modules` holds beside the profiles.
 
     These are the standardized copy of the profiles; for each profile its
-    weight, its distance, and its label in the grouping being settled and in
-    the one before it; and the small groups of every start.
+    weight, its distance, its margin, and its label in the grouping being
+    settled, in the one before it and in the best so far; and the small groups
+    of every start.
     """
     count, bins = max(0, int(n_profiles)), max(0, int(n_bins))
-    groups = _STARTS * _SEED_GROUPS if count > _SEED_GROUPS else 0
-    return (count * (bins + 4) + groups * bins) * 8
+    groups = _STARTS * _SEED_GROUPS if count > _SEED_GROUPS else count
+    return (count * (bins + 6) + groups * bins) * 8
 
 
 def distinct_modules(
@@ -632,17 +794,21 @@ def distinct_modules(
     Each profile is standardized over its bins, so only its shape counts.
     From one module, modules are added one at a time where that lowers the
     profiles' scatter about their modules' averages most, and every profile
-    joins the module of its nearest average, as in k-means. The number of
-    modules is the last before the averages of the two most alike correlate
-    above ``max_correlation``. How alike they are depends on the profiles that
-    a start is grown from, so 15 starts are grown together and the mean of
-    their highest correlations decides. Of the starts with the most modules
-    within the limit, the one with the least scatter is returned. No
-    two of its modules' averages correlate above the limit, and there are at
-    most 200 of them.
+    joins the module of its nearest average, as in k-means. A shape that no
+    average explains, being further from all of them than from a flat
+    profile, comes first if more than 1% of the profiles share it.
 
-    The starts are seeded and every sum runs in a fixed order, so the same
-    profiles give the same modules for any ``nthreads``.
+    The number of modules is the last before the averages of the two most
+    alike correlate above ``max_correlation``. How alike they are depends on
+    the profiles that a start is grown from, so 15 starts are grown together
+    and the mean of their highest correlations decides. Each start is then
+    settled on all profiles, and of those with the most modules within the
+    limit, the one with the least scatter is returned. No two of its modules'
+    averages correlate above the limit, and there are at most 200 of them.
+
+    The starts are seeded, and the profiles they draw do not depend on the
+    order of the rows, so the same profiles give the same modules in any
+    order and for any ``nthreads``.
 
     Args:
         profiles: The features' profiles, features by bins, finite.
@@ -675,17 +841,14 @@ def distinct_modules(
     n_starts = _STARTS if len(shapes) > _SEED_GROUPS else 1
     with numba_threads(nthreads):
         grown = _grow_modules(shapes, max_correlation, n_starts)
-        trials = (
-            _settle_modules(shapes, averages, max_correlation, _TRIAL_STEPS)[1:]
+        settled = (
+            _settle_modules(shapes, averages, max_correlation)
             for averages in iter_progress(
                 grown, desc="Grouping feature profiles", total=n_starts
             )
         )
         # The most modules, and of those the least scatter.
-        averages, _ = min(trials, key=lambda trial: (-len(trial[0]), trial[1]))
-        labels, _, _ = _settle_modules(
-            shapes, averages, max_correlation, _SETTLING_STEPS
-        )
+        labels, _, _ = min(settled, key=lambda start: (-len(start[1]), start[2]))
     # Numbering needs about the memory that these hold.
     del shapes, grown
     _, by_size = np.unique(labels, return_inverse=True)

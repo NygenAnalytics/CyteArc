@@ -1080,7 +1080,7 @@ class Assay:
         valid = np.empty(n_features, dtype=bool)
         ordering_idx = np.argsort(cell_ordering, kind="stable")
         weights = None
-        p_values = None
+        noise = np.empty((0, 0), dtype=np.float64)
         resident_bytes = (
             data.nbytes
             + feature_indices.nbytes
@@ -1091,17 +1091,19 @@ class Assay:
         if test_profiles:
             from ..trajectory.feature_modules import (
                 changing_profile_p_values,
+                profile_noise,
+                profile_noise_bytes,
                 profile_weights,
-                profile_weights_bytes,
             )
 
             window = effective_window if smoothen else 1
             weights = profile_weights(ordering_idx, window, effective_bins)
-            p_values = np.full(n_features, np.nan, dtype=np.float64)
-            resident_bytes += p_values.nbytes + profile_weights_bytes(
-                len(ordering_idx), window, effective_bins, self.nthreads
+            noise = np.empty((n_features, 2 * effective_bins + 3), dtype=np.float64)
+            resident_bytes += profile_noise_bytes(
+                n_features, len(ordering_idx), window, effective_bins, self.nthreads
             )
         offset = 0
+        tested = 0
         for item in self.iter_normed_feature_wise(
             cell_idx,
             feat_idx,
@@ -1114,10 +1116,10 @@ class Assay:
         ):
             values, labels = cast(tuple[np.ndarray, np.ndarray], item)
             del item
-            batch_p_values = (
+            batch_noise = (
                 None
                 if weights is None
-                else changing_profile_p_values(values, weights, self.nthreads)
+                else profile_noise(values, weights, self.nthreads)
             )
             aggregated, batch_valid = aggregate_feature_profiles(
                 values.T,
@@ -1134,9 +1136,15 @@ class Assay:
             data[offset:stop] = aggregated
             feature_indices[offset:stop] = labels
             valid[offset:stop] = batch_valid
-            if p_values is not None and batch_p_values is not None:
-                p_values[offset:stop][batch_valid] = batch_p_values[batch_valid]
+            if batch_noise is not None:
+                kept = batch_noise[batch_valid]
+                noise[tested : tested + len(kept)] = kept
+                tested += len(kept)
             offset = stop
+        p_values = None
+        if weights is not None:
+            p_values = np.full(n_features, np.nan, dtype=np.float64)
+            p_values[valid] = changing_profile_p_values(noise[:tested], weights)
         return data, feature_indices, valid, p_values
 
     def _write_aggregated_ordering_group(

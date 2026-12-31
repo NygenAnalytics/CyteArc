@@ -2314,8 +2314,8 @@ def test_aggregation_finds_modules_of_the_features_that_change(
     modules = np.asarray(group["feature_clusters"][:])
 
     # The same test from the raw counts: the bins are the means of rolling
-    # means, and the covariance that noise gives them is written out for each
-    # feature from the differences between neighbors in pseudotime.
+    # means, and the covariance that noise gives them is written out from the
+    # differences between neighbors in pseudotime.
     scored = datastore.trajectory.load_pseudotime(pseudotime_scoring)
     cells = read_stored_selection_indices(
         datastore.zw,
@@ -2345,24 +2345,52 @@ def test_aggregation_finds_modules_of_the_features_that_change(
         bins = np.stack([part.mean(0) for part in np.array_split(smooth, 20)])
         return bins - bins.mean(0)
 
-    unit = binned(np.eye(len(cells)))
+    n_cells = len(cells)
+    unit = binned(np.eye(n_cells))
     scatters = np.square(binned(values)).sum(0)
     halves = np.diff(values, axis=0) ** 2 / 2
+    # The first and the last cell have one neighbor, the others two.
+    variances = np.vstack([halves[:1], (halves[1:] + halves[:-1]) / 2, halves[-1:]])
+    above = values - values.min(0)
+    parts = np.array_split(np.arange(n_cells), 20)
+    sizes = np.array([len(part) for part in parts])
+    # What part of its noise, and how many cells' worth of its values, each
+    # feature has in each bin.
+    varied = halves.sum(0) > 0
+    noise = np.stack([variances[part].sum(0) for part in parts])
+    noise = np.divide(noise, variances.sum(0), where=varied, out=np.zeros_like(noise))
+    worth = np.stack([above[part].sum(0) for part in parts]) * n_cells
+    worth = np.divide(worth, above.sum(0), where=varied, out=np.zeros_like(worth))
     expressed = values.mean(0) > 1e-3
+    seen = np.count_nonzero(above, axis=0)
+    left = np.flatnonzero(expressed & varied)
     p_values = np.ones(len(selected))
-    for index in np.flatnonzero(expressed & (halves.sum(0) > 0)):
-        half = halves[:, index]
-        # The first and the last cell have one neighbor, the others two.
-        variances = np.r_[half[0], (half[1:] + half[:-1]) / 2, half[-1]]
-        spectrum = np.linalg.eigvalsh((unit * variances) @ unit.T)
+    groups = 0
+    while len(left):
+        # At least 200 features seen in the fewest cells share noise levels.
+        most = np.sort(seen[left])[min(200, len(left)) - 1]
+        group = left[seen[left] <= most]
+        if len(left) - len(group) < 200:
+            group = left
+        left = np.setdiff1d(left, group)
+        groups += 1
+        levels = np.ones(20)
+        for _ in range(100):
+            fitted = (noise[:, group] * (levels @ worth[:, group])).sum(1)
+            levels = (sizes + fitted) / (sizes + worth[:, group].sum(1))
+            levels *= n_cells / (sizes @ levels)
+        spectrum = np.linalg.eigvalsh((unit * np.repeat(levels, sizes)) @ unit.T)
         trace, square, cube = (np.sum(spectrum**power) for power in (1, 2, 3))
-        shares = np.square(unit).sum(0) * np.r_[1.0, np.full(len(cells) - 2, 0.5), 1.0]
-        pairs = np.square((shares[1:] + shares[:-1]) * half).sum()
-        above = square**3 / cube**2
-        ratio = 1 + (scatters[index] - trace) / np.sqrt(square * above)
-        p_values[index] = f_distribution.sf(
-            max(ratio, 0.0), above, 2 * trace**2 / pairs
+        # The variance of each cell if the feature had the same value in all.
+        even = variances[:, group].sum(0) / (levels @ worth[:, group])
+        degrees = square**3 / cube**2
+        excess = scatters[group] / even - trace
+        p_values[group] = f_distribution.sf(
+            np.maximum(1 + excess / np.sqrt(square * degrees), 0.0),
+            degrees,
+            2 * variances[:, group].sum(0) ** 2 / np.square(halves[:, group]).sum(0),
         )
+    assert groups > 1
     expected = np.zeros(len(selected), dtype=bool)
     expected[expressed] = false_discovery_control(p_values[expressed]) <= 0.01
 
