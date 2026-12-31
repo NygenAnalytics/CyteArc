@@ -117,6 +117,48 @@ def test_lineage_equal_mass_profiles(bench) -> None:
     bench("lineage.equal_mass_profiles", make, CELLS, check=check)
 
 
+def test_lineage_noise(bench) -> None:
+    from cytearc.trajectory.lineage_changes import lineage_weights, stream_lineage_noise
+    from cytearc.trajectory.lineages import (
+        bin_smoothing_matrix,
+        equal_mass_bin_operator,
+        lineage_profiles,
+    )
+
+    features = np.arange(N_FEATURES)
+
+    def make(n_cells: int):
+        ordering, fates, values = _lineage_inputs(n_cells)
+
+        def run():
+            weights = lineage_weights(ordering, fates, np.arange(N_LINEAGES), 50, 2.0)
+            return stream_lineage_noise(
+                [(values, features)], features, weights, nthreads=1
+            )
+
+        return run
+
+    def check(n_cells: int, noise) -> None:
+        ordering, fates, values = _lineage_inputs(n_cells)
+        np.testing.assert_allclose(
+            noise.lowest[:, np.newaxis] + noise.means,
+            values.T @ (fates / fates.sum(axis=0)),
+        )
+        np.testing.assert_allclose(noise.expressing, (values > 0.0).T @ fates)
+        operator, _, _ = equal_mass_bin_operator(ordering, fates, 50)
+        profiles = lineage_profiles(
+            values, operator, bin_smoothing_matrix(50, 2.0), N_LINEAGES
+        )
+        np.testing.assert_allclose(noise.extents[..., 2], profiles.max(axis=2))
+        # The features do not follow pseudotime, so the noise between
+        # neighbors is all of their variance.
+        assert noise.variances.sum() == pytest.approx(
+            n_cells * values.var(axis=0).sum(), rel=0.05
+        )
+
+    bench("lineage.noise", make, CELLS, check=check)
+
+
 def _curve_inputs(n_cells: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     ordering, weights, _values = _lineage_inputs(n_cells)
     coordinates, _labels = inputs.labeled_coordinates(n_cells)

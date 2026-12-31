@@ -292,7 +292,7 @@ To compute on a graph that you hold as arrays, without a store, call {py:func}`c
 .. autoexception:: cytearc.trajectory.SourceSinkLabelsError
 ```
 
-The lineage methods resolve one fate map into its lineages: each scored cell weighs in each lineage by its fate probability. `lineage_markers` and `lineage_aggregation` follow features along each lineage, `drivers` correlates features with fate probabilities, and `curves` fits one curve per lineage through the graph's coordinates. `lineage_tree` is a diagnostic that proposes candidate sinks from a cluster tree; check them before passing them to `fate`, or find terminal states from the walk itself with `states`. See [Resolve gene dynamics by lineage](../tutorials/lineage-dynamics) and [Draw lineage curves and check the trajectory](../tutorials/lineage-curves).
+The lineage methods resolve one fate map into its lineages: each scored cell weighs in each lineage by its fate probability. `lineage_markers` finds the features that follow pseudotime along each lineage or, with `method="any_shape"`, change along it in any way, `lineage_aggregation` groups their profiles into modules, `drivers` correlates features with fate probabilities, and `curves` fits one curve per lineage through the graph's coordinates. `lineage_tree` is a diagnostic that proposes candidate sinks from a cluster tree; check them before passing them to `fate`, or find terminal states from the walk itself with `states`. See [Resolve gene dynamics by lineage](../tutorials/lineage-dynamics) and [Draw lineage curves and check the trajectory](../tutorials/lineage-curves).
 
 Each trajectory call reads only the saved results that its arguments name, so a call made in a process of its own, from the refs of the calls before it, saves what the same call saves in a chain in one process, with the same provenance, and returns that result where the store already holds it ([Several processes on one store](../concepts/provenance#several-processes-on-one-store)).
 
@@ -726,6 +726,19 @@ output, and a flag that the normalizer cannot apply, such as `log_transform=True
 ATAC TF-IDF, raises `ValueError` ({doc}`assays`). The artifact records the resolved flags.
 
 {py:meth}`cytearc.datastore.namespaces.TrajectoryAccessor.markers` leaves untested features with `r_value` 0.0 and `NaN` for `p_value` and `p_value_adjusted`, and adjusts p-values over tested features only.
+
+(any_shape_markers)=
+
+`trajectory.markers` and `trajectory.lineage_markers` correlate features with pseudotime by default, which finds steady trends. A feature that rises and then falls can have a correlation near zero. With `method="any_shape"`, both find the features that change along pseudotime in any way:
+
+```python
+ref = ds.trajectory.lineage_markers(fate, features=genes, method="any_shape")
+table = ds.trajectory.load_lineage_markers(ref).table
+changing = table[table["status"] == "changes"]
+changing.sort_values("log2_fold_change", ascending=False).groupby("lineage").head(10)
+```
+
+A feature changes when its adjusted p-value is at most 0.01, a false discovery rate of 1%, along each lineage for `lineage_markers`. A change before two lineages part counts for both, and what the cells of other lineages bring into a lineage's profile does not make a feature change along it. The table has the columns of {py:class}`cytearc.PseudotimeAggregationResult`'s `table` except the module, among them the size of the change and the pseudotime of the peak. {ref}`trajectory_changes_method` describes the test and compares it with others. Each method keeps its own results, so asking for one never replaces those of the other.
 
 {py:meth}`cytearc.datastore.namespaces.CompareAccessor.test` computes Mann-Whitney
 p-values from the exact permutation null, ties included, when the two groups can be formed in at
