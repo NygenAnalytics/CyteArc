@@ -2523,6 +2523,42 @@ def test_found_modules_are_loaded_and_grouped_without_the_features_left_out(
     assert copied.FOUND_MODULES.feats.N == loaded.feature_clusters.max()
 
 
+def test_what_draws_found_modules_is_charged_beside_their_table(
+    datastore, pseudotime_scoring, detected_features, pseudotime_aggregation
+):
+    from cytearc.storage.budget import ResourceBudget
+    from cytearc.utils.memory_budget import MemoryBudgetError
+
+    # Modules of the same features and profiles, whose number was found or
+    # given. Only the first have a table, which stays loaded while a drawing
+    # holds a gigabyte.
+    trajectory = datastore.trajectory
+    found = trajectory.aggregation(
+        pseudotime_scoring,
+        features=detected_features,
+        n_clusters="auto",
+        window_size=50,
+        chunk_size=10,
+    )
+    table = trajectory.load_aggregation(found).table
+    assert trajectory.load_aggregation(pseudotime_aggregation).table is None
+    whole = datastore.memoryBytes, datastore.resources
+    datastore.memoryBytes, datastore.resources = 1, ResourceBudget(1, 1)
+    needed = []
+    try:
+        for ref in (found, pseudotime_aggregation):
+            with pytest.raises(MemoryBudgetError) as refusal:
+                datastore._load_aggregation_with_pseudotime(
+                    ref, drawing_bytes=lambda *_sizes: 10**9
+                )
+            needed.append(refusal.value.needed_bytes)
+    finally:
+        datastore.memoryBytes, datastore.resources = whole
+    size = int(table.memory_usage(deep=True).sum())
+    assert size > 1_000_000
+    assert needed[0] - needed[1] >= size
+
+
 def test_found_modules_saved_without_their_statistics_are_computed_anew(
     datastore, pseudotime_scoring, detected_features, tmp_path
 ):

@@ -1,14 +1,23 @@
-"""Session fixtures of lineage-resolved trajectory results on the 1K PBMC store.
+"""Session fixtures of lineage-resolved trajectory results.
 
-The session pseudotime runs from Leiden cluster 1 to cluster 2. Its fate map
-takes clusters 2, 3, and 4 as sinks, which gives three lineages that share
-the cells of the other clusters. The PBMC data hold no differentiation
-process; these results test mechanics, provenance, and reuse.
+Most are on the 1K PBMC store. Its session pseudotime runs from Leiden
+cluster 1 to cluster 2, and its fate map takes clusters 2, 3, and 4 as sinks,
+which gives three lineages that share the cells of the other clusters. The
+PBMC data hold no differentiation process; these results test mechanics,
+provenance, and reuse. ``simulated_lineages`` is a store of its own, of cells
+whose process and genes are known.
 """
 
 import pytest
 
+from tests.simulated_lineages import SimulatedLineages, simulate_lineages
+
 LINEAGE_SINKS = [2, 3, 4]
+
+
+@pytest.fixture(scope="session")
+def simulated_lineages(tmp_path_factory) -> SimulatedLineages:
+    return simulate_lineages(tmp_path_factory.mktemp("simulated_lineages"))
 
 
 @pytest.fixture(scope="session")

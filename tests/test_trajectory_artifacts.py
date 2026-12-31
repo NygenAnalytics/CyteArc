@@ -33,6 +33,7 @@ from cytearc.trajectory.artifacts import (
     PSEUDOTIME_PAYLOAD,
     aggregation_check_bytes,
     aggregation_load_bytes,
+    aggregation_table_bytes,
     aggregation_payload_is_valid,
     fate_payload_is_valid,
     lineage_aggregation_check_bytes,
@@ -957,6 +958,49 @@ def test_checking_a_saved_feature_analysis_holds_what_its_estimate_states(
     # Charged at the bound of their compressed bytes, the reads err high, by
     # no more than the decoded chunks they count once more.
     assert expected < 3 * held
+
+
+@pytest.mark.parametrize("every", [1, 10])
+def test_the_table_of_found_modules_holds_what_its_estimate_states(
+    tmp_path, every: int
+) -> None:
+    from cytearc.datastore._operations.trajectory import _aggregation_table
+
+    root = zarr.open_group(str(tmp_path / "store.zarr"), mode="w")
+    group, arguments = _feature_payload(
+        root,
+        "found_aggregation",
+        n_features=60_000,
+        identity_rows=60_000,
+        n_bins=2,
+        width=15,
+        every=every,
+    )
+    selected = arguments["selected_features"]
+
+    def built(candidate: zarr.Group) -> bool:
+        return len(_aggregation_table(candidate, selected)) == len(selected)
+
+    complete, held = _traced_check(built, group, {})
+    assert complete
+    expected = aggregation_table_bytes(group, n_selected=len(selected))
+    assert held_within_charge(held, expected)
+    assert expected < 3 * held
+    # A loader builds the table beside what it keeps of the valid features:
+    # their positions, modules, names and IDs, and all selected positions.
+    valid = selected[group["valid_features"][:]]
+    kept = selected.nbytes + sum(
+        group[name].dtype.itemsize * len(valid)
+        for name in (
+            "feature_indices",
+            "feature_clusters",
+            "feature_names",
+            "feature_ids",
+        )
+    )
+    assert held_within_charge(
+        held + kept, aggregation_load_bytes(group, n_selected=len(selected))
+    )
 
 
 @pytest.mark.parametrize("kind", list(_FEATURE_CHECKS))
