@@ -110,8 +110,10 @@ from ...trajectory.feature_dynamics import (
     validate_pseudotime_regressor,
 )
 from ...trajectory.feature_modules import (
-    ProfileChanges,
     distinct_modules_bytes as _distinct_modules_bytes_impl,
+)
+from ...trajectory.feature_changes import (
+    ProfileChanges,
     require_profile_bins as _require_profile_bins_impl,
 )
 from ...trajectory.parameters import (

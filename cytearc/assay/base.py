@@ -49,7 +49,7 @@ from .normalization import (
 )
 
 if TYPE_CHECKING:
-    from ..trajectory.feature_modules import ProfileChanges
+    from ..trajectory.feature_changes import ProfileChanges
 
 type PercentFeatures = dict[str, str]
 
@@ -1092,7 +1092,7 @@ class Assay:
             + max(0, int(held_bytes))
         )
         if test_profiles:
-            from ..trajectory.feature_modules import (
+            from ..trajectory.feature_changes import (
                 profile_changes,
                 profile_noise,
                 profile_noise_bytes,

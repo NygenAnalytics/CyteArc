@@ -22,7 +22,7 @@ from ..storage.geometry import array_geometry
 from ..storage.partition import row_band, scan_band
 from ..storage.selections import validate_cell_selection
 from ..storage.types import as_zarr_array
-from .feature_modules import CHANGING_PROFILE_FDR
+from .feature_changes import CHANGING_PROFILE_FDR
 from .parameters import (
     AGGREGATION_ANN_PARAMETER_NAMES,
     AGGREGATION_ANN_STATIC_PARAMETER_NAMES,
