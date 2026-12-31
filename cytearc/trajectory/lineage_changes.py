@@ -175,20 +175,17 @@ def _stretch_products(
     bins of every lineage. A cell is expected to hold the mean of the
     lineages' profiles at its place in each, weighted by its fate weights.
     """
-    n_lineages = weights.shape[1]
     for place in range(len(cells)):
         first = indptr[cells[place]]
         stop = indptr[cells[place] + 1]
-        totals = np.zeros(n_lineages, dtype=np.float64)
+        belonging = weights[place].sum()
+        totals = np.zeros(weights.shape[1], dtype=np.float64)
         for entry in range(first, stop):
             totals[indices[entry] // n_bins] += data[entry]
         for left in range(first, stop):
             row = indices[left]
             lineage = row // n_bins
-            others = 0.0
-            for other in range(n_lineages):
-                if other != lineage and totals[other] > 0.0:
-                    others += weights[place, other]
+            others = belonging - weights[place, lineage]
             for right in range(first, stop):
                 column = indices[right]
                 other = column // n_bins

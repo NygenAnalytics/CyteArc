@@ -309,6 +309,20 @@ def test_p_values_are_the_tail_of_the_scatter_that_the_noise_gives():
     assert abs(np.median(ratios)) < 0.1
 
 
+def test_p_values_allow_for_how_little_few_cells_tell_about_the_noise():
+    # 60 cells of uneven weight give a feature's noise to within a fifth.
+    rng = np.random.default_rng(1)
+    fates = rng.beta(2.0, 2.0, size=(60, 1))
+    weights = lineage_weights(np.arange(60.0), fates, np.array([0]), 20, 2.0)
+    noise = _noise(rng.normal(size=(40_000, 60)), weights)
+
+    p_values, _ = lineage_evidence(noise, weights, np.ones((40_000, 1), dtype=bool))
+
+    # The share would be 0.0066 if the noise counted as half as certain as it
+    # is, and 0.014 if it counted as twice as certain.
+    assert np.mean(p_values <= 0.01) == pytest.approx(0.01, rel=0.2)
+
+
 @pytest.mark.parametrize(
     "ends", [6, 25, 75, 300], ids=lambda cells: f"{cells} cells at the end"
 )
@@ -464,6 +478,8 @@ def test_the_table_of_changes_follows_from_the_profiles_that_are_returned():
         ]
     )
     values = _counts(rng, means)
+    # Some of the features have a value in every cell.
+    values[-20:] += 3.0
     operator, bin_pseudotime, _ = equal_mass_bin_operator(time, fates, 50)
     profiles = lineage_profiles(values.T, operator, bin_smoothing_matrix(50, 2.0), 2)
 
@@ -544,7 +560,8 @@ def test_a_feature_whose_values_do_not_differ_along_a_lineage_is_not_tested_ther
     values[0, ends == 1] = 0.0
     values[1, ends == 1] = 3.0
 
-    changes = _changes(values, time, fates, min_cells=1.0)
+    with np.errstate(divide="raise", invalid="raise"):
+        changes = _changes(values, time, fates, min_cells=1.0)
 
     np.testing.assert_array_equal(
         np.isfinite(changes.p_value[:3]), [[True, False], [True, False], [True, True]]

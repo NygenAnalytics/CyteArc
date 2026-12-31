@@ -317,6 +317,23 @@ def test_genes_that_change_along_pseudotime_are_those_an_aggregation_finds(
     assert set(status["rare"]) == {"not tested"}
 
 
+def test_a_gene_seen_in_exactly_the_fewest_cells_is_tested(simulated_lineages):
+    cells = simulated_lineages
+    seen = (cells.counts > 0).sum(axis=0)
+    fewest = int(np.sort(seen)[len(seen) // 2])
+
+    markers = cells.store.trajectory.load_markers(
+        cells.store.trajectory.markers(
+            cells.pseudotime,
+            features=cells.genes,
+            method="any_shape",
+            min_cells=fewest,
+        )
+    ).table
+
+    np.testing.assert_array_equal(markers["status"] != "not tested", seen >= fewest)
+
+
 @pytest.mark.parametrize("lineages", [False, True], ids=["one order", "lineages"])
 def test_each_method_keeps_its_own_result(simulated_lineages, lineages):
     cells = simulated_lineages
