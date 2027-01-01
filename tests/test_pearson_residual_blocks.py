@@ -5,10 +5,11 @@ shares of its own genes, in its own order. Each test reads genes in one block
 and in several, through ``iter_normed_feature_wise`` or through a search or an
 aggregation that calls it, and compares the results with the formula of Lause,
 Berens and Kobak (2021) applied to the dense counts, or with the residuals that
-scanpy computes.
+scanpy computes. The memory tests trace what computing residuals holds.
 """
 
 import json
+import tracemalloc
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -20,6 +21,7 @@ from scipy.stats import linregress, mannwhitneyu
 
 from cytearc import ArtifactRef, DataStore
 from cytearc.assay import RNAassay, norm_pearson_residuals
+from cytearc.assay.normalization import PearsonResidualFit, normalize_rows
 from cytearc.features.markers import find_markers_by_rank, find_markers_by_regression
 from cytearc.storage.budget import ResourceBudget
 from cytearc.storage.count_matrix import CountMatrixPolicy
@@ -27,6 +29,7 @@ from cytearc.storage.feature_selection import read_feature_selection_indices
 from cytearc.storage.selections import read_stored_selection_indices
 from cytearc.trajectory.artifacts import CHANGE_STATISTICS
 from cytearc.trajectory.lineages import equal_mass_bin_operator
+from tests.memory_helpers import held_within_charge, traced_reruns
 from tests.storage_helpers import copy_store, open_store, write_count_store
 
 _SCANPY_RESIDUALS = Path(__file__).with_name(
@@ -198,6 +201,68 @@ def test_the_residuals_of_one_cell_are_zero_in_every_block(rna) -> None:
             np.array([20]), _GENES["selected"], batch_size, None
         ):
             np.testing.assert_allclose(block, np.zeros(block.shape), atol=1e-12)
+
+
+def _most_held(call: Callable[[], object]) -> int:
+    """Return the bytes that ``call`` held at its peak."""
+
+    def held() -> int:
+        before, _ = tracemalloc.get_traced_memory()
+        call()
+        _, peak = tracemalloc.get_traced_memory()
+        return peak - before
+
+    return min(traced_reruns(held, runs=2))
+
+
+def test_blocks_of_residuals_hold_no_more_than_the_budget_that_splits_the_genes(
+    tmp_path, block_widths
+) -> None:
+    rng = np.random.default_rng(4)
+    counts = rng.poisson(rng.gamma(1.0, 1.0, size=800), size=(500, 800))
+    # A stored chunk holds every cell, so the residuals of a block of genes
+    # are computed at once.
+    write_count_store(
+        str(tmp_path / "counts.zarr"),
+        {"RNA": counts},
+        "uint16",
+        policy=CountMatrixPolicy(unitBytes=800_000, chunkBytes=100_000),
+    )
+    assay = open_store(tmp_path / "counts.zarr").RNA
+    assert assay.rawData._backing.chunks == (500, 100)
+    assay.normMethod = norm_pearson_residuals
+    budget = 4 * 1024**2
+    assay.resources = ResourceBudget(budget, 1)
+
+    def read_every_block() -> None:
+        block_widths.clear()
+        for block, _ in assay.iter_normed_feature_wise(
+            np.arange(500), np.arange(800), None, None, as_dataframe=False
+        ):
+            del block
+
+    held = _most_held(read_every_block)
+
+    assert len(block_widths) > 1
+    assert held_within_charge(held, budget)
+
+
+def test_residuals_of_dense_rows_hold_what_mapping_and_doublet_scoring_charge() -> None:
+    counts = np.random.default_rng(5).poisson(1.0, size=(400, 500)).astype(np.uint16)
+    totals = counts.sum(axis=1, dtype=np.float64)
+    fit = norm_pearson_residuals.fit(counts, totals)
+
+    held = _most_held(lambda: normalize_rows(fit, counts, totals, source="The test"))
+
+    assert held >= counts.size * 8
+    assert held_within_charge(held, fit.held_values * counts.size * 8)
+
+
+@pytest.mark.parametrize("shape", [(3, 5), (3, 3), (4, 4), (2, 4)])
+def test_residuals_refuse_shares_or_totals_of_other_genes_or_cells(shape) -> None:
+    fit = PearsonResidualFit(np.full(4, 0.25), theta=100.0, clip=2.0)
+    with pytest.raises(ValueError, match="cannot reshape array of size"):
+        fit.apply(np.ones(shape, dtype=np.uint16), np.full(3, 4.0))
 
 
 @pytest.mark.parametrize("renormalize_subset", [False, True])
