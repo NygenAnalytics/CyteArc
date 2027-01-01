@@ -147,55 +147,133 @@ def test_the_table_has_each_gene_along_each_lineage_with_its_module(
     )
 
 
+@pytest.mark.parametrize("log_transform", [False, True])
 def test_changes_over_lineages_are_those_that_a_marker_search_finds(
-    simulated_lineages, over_lineages
+    simulated_lineages, log_transform
 ):
     cells = simulated_lineages
     trajectory = cells.store.trajectory
+    settings = {"features": cells.genes, "log_transform": log_transform}
     markers = trajectory.load_lineage_markers(
-        trajectory.lineage_markers(cells.fate, features=cells.genes, method="any_shape")
+        trajectory.lineage_markers(cells.fate, method="any_shape", **settings)
+    ).table
+    found = trajectory.load_lineage_aggregation(
+        trajectory.lineage_aggregation(
+            cells.fate, n_clusters="auto", min_exp=0.005, **settings
+        )
     ).table
 
     # The searches leave out other genes, so only what each gene shows by
     # itself is the same.
-    both = (over_lineages.table["status"] != "not tested") & (
-        markers["status"] != "not tested"
-    )
+    both = (found["status"] != "not tested") & (markers["status"] != "not tested")
     assert both.sum() == 2 * (~np.isin(cells.kinds, ["rare"])).sum()
     columns = ["mean_expression", "p_value", "log2_fold_change", "peak_pseudotime"]
     pd.testing.assert_frame_equal(
-        over_lineages.table.loc[both, columns], markers.loc[both, columns], rtol=1e-9
+        found.loc[both, columns], markers.loc[both, columns], rtol=1e-9
     )
 
 
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {"n_bins": 20, "smoothing": 0.5, "z_scale": False}],
+    ids=["default", "other bins"],
+)
 def test_peaks_and_profiles_are_those_of_a_number_of_modules(
+    simulated_lineages, settings
+):
+    cells = simulated_lineages
+    trajectory = cells.store.trajectory
+    found, fixed = (
+        trajectory.load_lineage_aggregation(
+            trajectory.lineage_aggregation(
+                cells.fate,
+                features=cells.genes,
+                n_clusters=n_clusters,
+                min_exp=0.01,
+                **settings,
+            )
+        )
+        for n_clusters in ("auto", 5)
+    )
+
+    assert fixed.table is None
+    np.testing.assert_allclose(found.bin_pseudotime, fixed.bin_pseudotime)
+    np.testing.assert_allclose(found.lineage_weight, fixed.lineage_weight)
+    # A number of modules also groups the genes that do not change.
+    place = np.searchsorted(fixed.feature_indices, found.feature_indices)
+    assert len(fixed.feature_indices) > len(found.feature_indices)
+    np.testing.assert_array_equal(fixed.feature_indices[place], found.feature_indices)
+    np.testing.assert_allclose(found.data, fixed.data[place], rtol=1e-9, atol=1e-9)
+    for row, lineage in enumerate(LINEAGES):
+        peaks = _along(found, lineage)["peak_pseudotime"]
+        np.testing.assert_allclose(
+            peaks[found.feature_indices],
+            fixed.bin_pseudotime[row, fixed.data[place, row].argmax(axis=1)],
+        )
+
+
+def test_the_table_of_some_genes_names_each_by_its_own_index(
     simulated_lineages, over_lineages
 ):
     cells = simulated_lineages
     trajectory = cells.store.trajectory
-    fixed = trajectory.load_lineage_aggregation(
+    some = np.flatnonzero(cells.kinds != "steady")[10:]
+    table = trajectory.load_lineage_aggregation(
         trajectory.lineage_aggregation(
-            cells.fate, features=cells.genes, n_clusters=5, min_exp=0.01
+            cells.fate,
+            features=cells.store.features.snapshot(
+                from_assay="RNA", feature_indexes=some
+            ),
+            n_clusters="auto",
+            min_exp=0.01,
+        )
+    ).table
+
+    # The genes share their noise levels with others here, but their means and
+    # the places of their peaks are their own.
+    assert table["feature_index"].tolist() == np.tile(some, 2).tolist()
+    keys = ["lineage", "feature_index", "feature_name", "feature_id"]
+    columns = ["mean_expression", "peak_pseudotime"]
+    pd.testing.assert_frame_equal(
+        table[keys + columns],
+        over_lineages.table.merge(table[keys], on=keys)[keys + columns],
+    )
+
+
+def test_genes_are_tested_by_their_mean_over_all_cells(simulated_lineages):
+    # Genes of one end have a higher mean along its lineage than over all
+    # cells, and a lower one along the other.
+    cells = simulated_lineages
+    means = cells.normalized.mean(axis=0)
+    limit = float(np.median(means[np.isin(cells.kinds, ["a_rise", "b_rise"])]))
+    found = cells.store.trajectory.load_lineage_aggregation(
+        cells.store.trajectory.lineage_aggregation(
+            cells.fate, features=cells.genes, n_clusters="auto", min_exp=limit
         )
     )
 
-    assert fixed.table is None
-    np.testing.assert_allclose(over_lineages.bin_pseudotime, fixed.bin_pseudotime)
-    np.testing.assert_allclose(over_lineages.lineage_weight, fixed.lineage_weight)
-    # A number of modules also groups the genes that do not change.
-    place = np.searchsorted(fixed.feature_indices, over_lineages.feature_indices)
-    assert len(fixed.feature_indices) > len(over_lineages.feature_indices)
-    np.testing.assert_array_equal(
-        fixed.feature_indices[place], over_lineages.feature_indices
-    )
-    np.testing.assert_allclose(
-        over_lineages.data, fixed.data[place], rtol=1e-9, atol=1e-9
-    )
-    for row, lineage in enumerate(LINEAGES):
-        peaks = _along(over_lineages, lineage)["peak_pseudotime"]
-        np.testing.assert_allclose(
-            peaks[over_lineages.feature_indices],
-            fixed.bin_pseudotime[row, fixed.data[place, row].argmax(axis=1)],
+    for lineage in LINEAGES:
+        np.testing.assert_array_equal(
+            _along(found, lineage)["status"] != "not tested", means > limit
+        )
+
+
+@pytest.mark.parametrize("n_clusters", ["auto", 2])
+def test_the_lowest_mean_counts_every_value_of_a_gene(simulated_lineages, n_clusters):
+    # One gene is seen in every cell. Its mean passes, where the mean of what
+    # it has above its lowest value would not.
+    cells = simulated_lineages
+    values = cells.normalized[:, cells.kinds == "filler"][:, 0]
+    assert values.min() > 0.0
+    settings = {"n_neighbors": 1} if n_clusters == 2 else {}
+
+    with pytest.raises(ValueError, match="Only 1 of 521 selected features have mean"):
+        cells.store.trajectory.lineage_aggregation(
+            cells.fate,
+            features=cells.genes,
+            n_clusters=n_clusters,
+            min_exp=values.mean() - 0.5 * values.min(),
+            **settings,
         )
 
 

@@ -57,6 +57,7 @@ from cytearc.trajectory.curves import (
     project_onto_curve,
 )
 from cytearc.trajectory import build_cluster_tree
+from cytearc.trajectory.feature_modules import distinct_modules_bytes
 from cytearc.trajectory.lineage_changes import lineage_noise_bytes
 from cytearc.trajectory.lineage_tree import (
     cluster_distances,
@@ -1283,11 +1284,14 @@ def test_lineage_streams_reserve_the_arrays_their_callers_hold(
     datastore.trajectory.lineage_aggregation(
         lineage_fate, features=mark_hvgs, n_bins=11, n_clusters=5
     )
+    datastore.trajectory.lineage_aggregation(
+        lineage_fate, features=mark_hvgs, n_bins=11, n_clusters="auto"
+    )
 
     scored = _scored(datastore, lineage_fate)
     probabilities = scored["fate"].values.nbytes
     weights = scored["weights"].nbytes
-    markers, shapes, drivers, aggregation = reserved
+    markers, shapes, drivers, aggregation, found = reserved
     # The fate probabilities and the cells' weights stay allocated, and the
     # correlations also hold their regressors and a centered copy of them.
     assert markers >= probabilities + 3 * weights
@@ -1298,7 +1302,43 @@ def test_lineage_streams_reserve_the_arrays_their_callers_hold(
         len(features), len(scored["cells"]), len(LINEAGE_SINKS), 1, 50
     )
     assert drivers >= probabilities + weights
-    assert aggregation >= probabilities + weights
+    # An aggregation then holds three copies of the profiles, and the search
+    # for the number of modules what it needs of them.
+    n_lineages = len(LINEAGE_SINKS)
+    profiles = 3 * 8 * len(features) * n_lineages * 11
+    assert aggregation >= probabilities + weights + profiles
+    assert found >= probabilities + weights + profiles + lineage_noise_bytes(
+        len(features), len(scored["cells"]), n_lineages, n_lineages, 11
+    ) + distinct_modules_bytes(len(features), n_lineages * 11)
+
+
+def test_what_draws_found_modules_over_lineages_is_charged_beside_their_table(
+    datastore, lineage_fate, mark_hvgs, lineage_aggregation
+):
+    # Modules of the same features and profiles, whose number was found or
+    # given. Only the first have a table, which stays loaded while a drawing
+    # holds a gigabyte.
+    found = datastore.trajectory.lineage_aggregation(
+        lineage_fate, features=mark_hvgs, n_bins=12, n_clusters="auto"
+    )
+    load = datastore.trajectory.load_lineage_aggregation
+    table = load(found).table
+    assert load(lineage_aggregation).table is None
+    whole = datastore.memoryBytes, datastore.resources
+    datastore.memoryBytes, datastore.resources = 1, ResourceBudget(1, 1)
+    needed = []
+    try:
+        for ref in (found, lineage_aggregation):
+            with pytest.raises(MemoryBudgetError) as refusal:
+                datastore._load_lineage_aggregation(
+                    ref, drawing_bytes=lambda *_sizes: 10**9
+                )
+            needed.append(refusal.value.needed_bytes)
+    finally:
+        datastore.memoryBytes, datastore.resources = whole
+    size = int(table.memory_usage(deep=True).sum())
+    assert size > 50_000
+    assert needed[0] - needed[1] >= size
 
 
 def test_lineage_aggregation_checks_the_bin_operator_against_the_budget(

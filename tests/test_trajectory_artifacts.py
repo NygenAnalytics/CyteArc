@@ -41,6 +41,7 @@ from cytearc.trajectory.artifacts import (
     fate_payload_is_valid,
     lineage_aggregation_check_bytes,
     lineage_aggregation_load_bytes,
+    lineage_aggregation_table_bytes,
     lineage_aggregation_payload,
     lineage_aggregation_payload_is_valid,
     lineage_driver_payload_is_valid,
@@ -1121,6 +1122,68 @@ def test_the_table_of_found_modules_holds_what_its_estimate_states(
     )
     assert held_within_charge(
         held + kept, aggregation_load_bytes(group, names, n_selected=len(selected))
+    )
+
+
+@pytest.mark.parametrize(("every", "n_lineages"), [(1, 2), (10, 5)])
+def test_the_table_of_found_modules_over_lineages_holds_what_its_estimate_states(
+    tmp_path, every: int, n_lineages: int
+) -> None:
+    from types import SimpleNamespace
+
+    from cytearc.datastore._operations.trajectory import (
+        _module_column,
+        _TrajectoryFeatureOperationsMixin,
+    )
+
+    root = zarr.open_group(str(tmp_path / "store.zarr"), mode="w")
+    group, arguments = _feature_payload(
+        root,
+        "found_lineage_aggregation",
+        n_features=30_000,
+        identity_rows=30_000,
+        n_lineages=n_lineages,
+        n_bins=1,
+        width=15,
+        every=every,
+    )
+    selected = arguments["selected_features"]
+    lineages = tuple(f"end {number}" for number in range(n_lineages))
+
+    def built(candidate: zarr.Group) -> bool:
+        table = _TrajectoryFeatureOperationsMixin._lineage_feature_table(
+            SimpleNamespace(
+                group=candidate,
+                feature_indices=selected,
+                axes=SimpleNamespace(lineages=lineages),
+            ),
+            CHANGE_STATISTICS,
+            method="any_shape",
+            rows=np.arange(len(selected)),
+        )
+        table["module"] = _module_column(candidate, n_lineages)
+        return len(table) == n_lineages * len(selected)
+
+    complete, held = _traced_check(built, group, {})
+    assert complete
+    expected = lineage_aggregation_table_bytes(group, n_selected=len(selected))
+    assert held_within_charge(held, expected)
+    assert expected < 3 * held
+    # A loader builds the table beside what it keeps of the features that have
+    # a module: their positions, modules, names, IDs and profiles.
+    valid = selected[group["valid_features"][:]]
+    kept = selected.nbytes + sum(
+        group[name].dtype.itemsize * len(valid)
+        for name in (
+            "feature_indices",
+            "feature_clusters",
+            "feature_names",
+            "feature_ids",
+        )
+    )
+    assert held_within_charge(
+        held + kept + 8 * len(valid) * n_lineages,
+        lineage_aggregation_load_bytes(group, n_selected=len(selected)),
     )
 
 

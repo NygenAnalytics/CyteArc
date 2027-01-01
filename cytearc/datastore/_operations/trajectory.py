@@ -7045,8 +7045,8 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             axes=self._lineage_axes(fate_inputs, lineages),
         )
 
+    @staticmethod
     def _lineage_feature_table(
-        self,
         record: _LineageFeatureRecord,
         names: tuple[str, ...],
         *,
