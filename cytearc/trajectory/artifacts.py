@@ -2101,28 +2101,20 @@ def _changes_bytes(arrays: Mapping[str, zarr.Array], n_selected: int) -> int:
     )
 
 
-def saved_marker_payload(
-    group: Any, searches: Mapping[str, MarkerSearch]
-) -> tuple[str, ...]:
-    """Return the arrays of a saved marker search, by whether it saved correlations."""
-    return searches["correlation" if "r_value" in group else "any_shape"].payload
-
-
-def marker_check_bytes(group: Any, *, n_selected: int) -> int:
+def marker_check_bytes(group: Any, names: Sequence[str], *, n_selected: int) -> int:
     """Return the most bytes that :func:`marker_payload_is_valid` holds.
 
-    Beside fingerprinting the payload and stamping the frozen feature names
-    and IDs, the check reads the correlations, p-values and adjusted
+    ``names`` are the payload's arrays. Beside fingerprinting them and
+    stamping the frozen feature names and IDs, the check reads the correlations, p-values and adjusted
     p-values of the features a block of stored chunk rows at a time, and
     keeps the three blocks of one, which it checks together, while it reads
     those of the next. :func:`_changes_bytes` states what it holds instead
     where the search saved changes in any shape.
     """
-    payload = saved_marker_payload(group, MARKER_SEARCHES)
-    arrays = _payload_arrays(group, payload)
-    if len(arrays) < len(payload):
+    arrays = _payload_arrays(group, names)
+    if len(arrays) < len(names):
         return _check_bytes(arrays)
-    if payload == PROFILE_MARKER_PAYLOAD:
+    if names == PROFILE_MARKER_PAYLOAD:
         return _check_bytes(arrays, _changes_bytes(arrays, n_selected))
     statistics = [arrays[name] for name in MARKER_PAYLOAD[:3]]
     return _check_bytes(
@@ -2138,7 +2130,7 @@ def _read_rows_bytes(steps: _Steps, array: zarr.Array, n_rows: int) -> None:
     steps.step(max(0, row_read_bytes(geometry, int(n_rows)) - kept), keeping=kept)
 
 
-def marker_load_bytes(group: Any, *, n_selected: int) -> int:
+def marker_load_bytes(group: Any, names: Sequence[str], *, n_selected: int) -> int:
     """Return the most bytes that loading a saved pseudotime-marker table holds, beside its pseudotime.
 
     The payload is checked as :func:`marker_check_bytes` states, then the
@@ -2148,18 +2140,17 @@ def marker_load_bytes(group: Any, *, n_selected: int) -> int:
     positions, and with changes in any shape each feature's status and the
     code that picks it.
     """
-    payload = saved_marker_payload(group, MARKER_SEARCHES)
-    arrays = _payload_arrays(group, payload)
-    check = marker_check_bytes(group, n_selected=n_selected)
-    if len(arrays) < len(payload):
+    arrays = _payload_arrays(group, names)
+    check = marker_check_bytes(group, names, n_selected=n_selected)
+    if len(arrays) < len(names):
         return check
     steps = _Steps()
     steps.step(check)
-    for name in (*payload[-2:], *payload[:-2]):
+    for name in (*names[-2:], *names[:-2]):
         _read_rows_bytes(steps, arrays[name], n_selected)
     text = _row_bytes(arrays["feature_names"]) + _row_bytes(arrays["feature_ids"])
     # The features' positions stand beside the names and IDs of the payload.
-    columns = 8 * (len(payload) - 1) + (16 if payload == PROFILE_MARKER_PAYLOAD else 0)
+    columns = 8 * (len(names) - 1) + (16 if names == PROFILE_MARKER_PAYLOAD else 0)
     steps.step(int(n_selected) * (2 * text + 2 * STRING_BYTES + columns))
     return steps.most
 

@@ -191,7 +191,6 @@ from ...trajectory.artifacts import (
     marker_search as _marker_search,
     pseudotime_payload_is_valid as _pseudotime_payload_is_valid,
     recorded_marker_method as _recorded_marker_method,
-    saved_marker_payload as _saved_marker_payload,
     selection_size as _selection_size,
     states_payload_is_valid as _states_payload_is_valid,
     stored_states_bytes as _stored_states_bytes_impl,
@@ -5820,7 +5819,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 work="Pseudotime marker search",
                 held_bytes=axes.nbytes,
                 check_bytes=lambda group: _marker_check_bytes_impl(
-                    group, n_selected=len(feature_index)
+                    group, search.payload, n_selected=len(feature_index)
                 ),
                 check=lambda group: _marker_payload_is_valid(
                     group,
@@ -5906,8 +5905,14 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             input_names=_MARKER_INPUTS,
             validate_parameters=_validate_marker_parameters,
             work="Loading pseudotime markers",
-            load_bytes=lambda group, _parameters, n_selected, _n_cells: (
-                _marker_load_bytes_impl(group, n_selected=n_selected)
+            load_bytes=lambda group, parameters, n_selected, _n_cells: (
+                _marker_load_bytes_impl(
+                    group,
+                    _MARKER_SEARCHES[
+                        _recorded_marker_method(_MARKER_SEARCHES, parameters)
+                    ].payload,
+                    n_selected=n_selected,
+                )
             ),
         )
         group = record.group
@@ -6906,12 +6911,12 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         input_names: frozenset[str],
         validate_parameters: Callable[[Mapping[str, Any]], dict[str, Any]],
         work: str,
-        load_bytes: Callable[[Any, int, int], int],
+        load_bytes: Callable[[Any, Mapping[str, Any], int, int], int],
     ) -> _LineageFeatureRecord:
         """Validate a saved lineage feature analysis's record and load its fate map's cells.
 
-        ``load_bytes(group, n_selected, n_lineages)`` is what checking and
-        loading the saved payload holds, which the caller does once the fate
+        ``load_bytes(group, parameters, n_selected, n_lineages)`` is what checking
+        and loading the saved payload holds, which the caller does once the fate
         map is loaded, beside the positions of the selected features and the
         fate map's cells, as ``_lineage_cells_bytes`` counts them for each
         cell of its graph; the check of that graph names it, as the saved
@@ -6938,7 +6943,9 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             later_bytes=lambda cells, _load: (
                 positions
                 + _lineage_cells_bytes(cells, len(lineages), len(fate_record.sinks))
-                + load_bytes(group, len(head.feature_indices), len(lineages))
+                + load_bytes(
+                    group, head.parameters, len(head.feature_indices), len(lineages)
+                )
             ),
             later_item=_saved_table_item(len(head.feature_indices)),
             work=work,
@@ -7023,10 +7030,12 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             input_names=_LINEAGE_MARKER_INPUTS,
             validate_parameters=_validate_lineage_marker_parameters,
             work="Loading lineage markers",
-            load_bytes=lambda group, n_selected, n_lineages: (
+            load_bytes=lambda group, parameters, n_selected, n_lineages: (
                 _lineage_statistics_load_bytes_impl(
                     group,
-                    _saved_marker_payload(group, _LINEAGE_MARKER_SEARCHES),
+                    _LINEAGE_MARKER_SEARCHES[
+                        _recorded_marker_method(_LINEAGE_MARKER_SEARCHES, parameters)
+                    ].payload,
                     n_selected=n_selected,
                     n_lineages=n_lineages,
                 )
@@ -7306,7 +7315,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             input_names=_LINEAGE_DRIVER_INPUTS,
             validate_parameters=_validate_lineage_driver_parameters,
             work="Loading lineage drivers",
-            load_bytes=lambda group, n_selected, n_lineages: (
+            load_bytes=lambda group, _parameters, n_selected, n_lineages: (
                 _lineage_statistics_load_bytes_impl(
                     group,
                     _LINEAGE_DRIVER_PAYLOAD,
@@ -7746,7 +7755,9 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         names the call in refusals.
         """
 
-        def load_bytes(group: Any, n_selected: int, n_lineages: int) -> int:
+        def load_bytes(
+            group: Any, _parameters: Mapping[str, Any], n_selected: int, n_lineages: int
+        ) -> int:
             loading = _lineage_aggregation_load_bytes_impl(group, n_selected=n_selected)
             if drawing_bytes is None:
                 return loading

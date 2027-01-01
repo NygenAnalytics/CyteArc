@@ -551,10 +551,15 @@ def test_saved_feature_analyses_load_without_looking_for_arrays_that_they_lack(
     pseudotime_aggregation,
     detected_features,
     lineage_markers,
+    lineage_shape_markers,
     lineage_drivers,
     lineage_aggregation,
     monkeypatch,
 ) -> None:
+    trajectory = datastore.trajectory
+    shape_markers = trajectory.markers(
+        pseudotime_scoring, features=detected_features, method="any_shape"
+    )
     # Looking up an array that a Zarr group lacks reads the store in vain, and
     # the error keeps the arrays of each caller until the garbage collector runs.
     lookup = zarr.Group.__getitem__
@@ -568,10 +573,11 @@ def test_saved_feature_analyses_load_without_looking_for_arrays_that_they_lack(
             raise
 
     monkeypatch.setattr(zarr.Group, "__getitem__", recorded)
-    trajectory = datastore.trajectory
-    trajectory.load_markers(pseudotime_markers)
+    for markers in (pseudotime_markers, shape_markers):
+        trajectory.load_markers(markers)
+    for markers in (lineage_markers, lineage_shape_markers):
+        trajectory.load_lineage_markers(markers)
     trajectory.load_aggregation(pseudotime_aggregation)
-    trajectory.load_lineage_markers(lineage_markers)
     trajectory.load_drivers(lineage_drivers)
     trajectory.load_lineage_aggregation(lineage_aggregation)
     datastore.plots.pseudotime_heatmap(

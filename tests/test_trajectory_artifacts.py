@@ -31,6 +31,7 @@ from cytearc.trajectory.artifacts import (
     LINEAGE_MARKER_PAYLOAD,
     LINEAGE_MARKER_SEARCHES,
     MARKER_PAYLOAD,
+    PROFILE_MARKER_PAYLOAD,
     MARKER_SEARCHES,
     PSEUDOTIME_PAYLOAD,
     aggregation_check_bytes,
@@ -807,8 +808,18 @@ def _feature_payload(
 
 
 _FEATURE_CHECKS = {
-    "markers": (marker_payload_is_valid, marker_check_bytes),
-    "shape_markers": (marker_payload_is_valid, marker_check_bytes),
+    "markers": (
+        marker_payload_is_valid,
+        lambda group, n_selected: marker_check_bytes(
+            group, MARKER_PAYLOAD, n_selected=n_selected
+        ),
+    ),
+    "shape_markers": (
+        marker_payload_is_valid,
+        lambda group, n_selected: marker_check_bytes(
+            group, PROFILE_MARKER_PAYLOAD, n_selected=n_selected
+        ),
+    ),
     "aggregation": (
         aggregation_payload_is_valid,
         lambda group, n_selected: aggregation_check_bytes(
@@ -850,10 +861,10 @@ _FEATURE_CHECKS = {
 
 _FEATURE_LOADS = {
     "markers": lambda group, n_selected: marker_load_bytes(
-        group, n_selected=n_selected
+        group, MARKER_PAYLOAD, n_selected=n_selected
     ),
     "shape_markers": lambda group, n_selected: marker_load_bytes(
-        group, n_selected=n_selected
+        group, PROFILE_MARKER_PAYLOAD, n_selected=n_selected
     ),
     "aggregation": lambda group, n_selected: aggregation_load_bytes(
         group, AGGREGATION_PAYLOAD, n_selected=n_selected
