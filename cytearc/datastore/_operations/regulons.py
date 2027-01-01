@@ -656,6 +656,158 @@ class _RegulonOperationsMixin(_RegulonOperationsBase):
         profiles: pd.DataFrame = np.log1p(sums.div(totals, axis=0) * scale)
         return profiles
 
+    @validation_scoped
+    def _regulons_varying_genes(
+        self,
+        groups: ArtifactRef | str,
+        *,
+        fdr: float = 0.01,
+        min_cell_fraction: float = 0.01,
+        from_assay: str | None = None,
+        cell_selection: ArtifactRef | None = None,
+    ) -> pd.DataFrame:
+        """Test every gene for varying between groups of cells more than noise explains.
+
+        Gene programs need genes whose expression changes between the groups.
+        A list of the most variable genes leaves out many of them, and every
+        other gene only adds noise. This test keeps the genes that differ
+        between groups, such as those of ``clusters.metacells``, by more than
+        the variation between the cells of one group explains.
+
+        Each group's count of a gene is compared with the count expected at the
+        group's depth, as Pearson's chi-squared test does. The noise of a cell
+        grows with its depth and with the gene's own burstiness, so neither
+        groups of few counts nor bursty genes pass for a pattern, and a single
+        cell with many counts never makes a gene vary. The counts of a cell with
+        more than three times the median total are scaled down to that total, so
+        a few deep cells, such as those of plates among droplets, do not decide
+        the result.
+
+        Groups that are made from the same counts, such as metacells, follow a
+        little of the genes' noise. In cells without any structure, up to 3 in
+        100 genes pass where 10,000 are measured, too few to form a program,
+        and most genes of a panel of a few hundred do.
+
+        With many cells, most expressed genes vary a little. The test says that
+        a gene differs between groups, not by how much.
+
+        Args:
+            groups: Clustering artifact or cell metadata column that groups
+                the cells, as for ``compare.compute_bulk``. Cells without a
+                label are left out.
+            fdr: The false discovery rate at which genes are kept, above 0 and
+                at most 1, by Benjamini and Hochberg's method over the tested
+                genes.
+            min_cell_fraction: The least share of the cells with counts of a
+                gene for it to be tested, from 0 to 1. Genes of a rare cell type
+                need a share below that type's.
+            from_assay: RNA assay to read. The default assay when omitted.
+            cell_selection: Cells to read, as for ``compare.compute_bulk``.
+
+        Returns:
+            A table with a row for each gene, in the order of the assay, and
+            the columns ``gene``, ``cell_fraction`` (the share of the cells
+            with its counts), ``p_value``, ``adjusted_p_value`` and ``varies``,
+            whether the gene is kept. The p-values of genes in too few cells
+            are missing, and their ``varies`` is False. Genes that share their
+            name with another are left out, as from ``regulons.profiles``, so
+            ``profiles[table.loc[table["varies"], "gene"]]`` gives the profiles
+            of the kept genes.
+
+        Raises:
+            TypeError: If the assay is not an RNA assay or holds normalized
+                values, or ``fdr`` or ``min_cell_fraction`` is not a number.
+            ValueError: If ``fdr`` or ``min_cell_fraction`` is out of range, or
+                there are not two groups, or no group holds two cells.
+            MemoryBudgetError: If the memory budget cannot hold the cells'
+                labels, or the sums of a range of genes for each group.
+            UnmeasuredCellsError: If the assay did not measure a cell that is read.
+        """
+        from ...assay.hvg_statistics import cell_totals
+        from ...features.group_variation import group_variation
+        from ...features.statistical import adjust_pvalues
+        from ...metadata.membership import leave_out_unmeasured_features
+        from ...metadata.selection import category_codes
+        from ...quality_control.cell_calling import validated_fdr
+
+        fdr = validated_fdr(fdr)
+        min_cell_fraction = float_argument(min_cell_fraction, "min_cell_fraction")
+        if not 0 <= min_cell_fraction <= 1:
+            raise ValueError("min_cell_fraction must be from 0 to 1")
+        assay = self._get_assay(from_assay)
+        if not isinstance(assay, RNAassay):
+            raise TypeError("regulons.varying_genes can only be run on an RNAassay")
+        assay.require_counts(
+            "Testing which genes vary",
+            "the noise of a cell follows from its counts",
+            "Store the raw counts as an assay",
+        )
+        live_idx = (
+            self.cells.active_index("I").astype(np.int64, copy=False)
+            if isinstance(groups, str) and cell_selection is None
+            else None
+        )
+        ledger = MemoryLedger(
+            self.memoryBytes, "Testing which genes vary", codec_threads=self.nthreads
+        )
+        labels, _selection, cell_idx, labeled = cast(Any, self)._bulk_group_labels(
+            groups, cell_selection, live_idx, ledger=ledger
+        )
+        codes, names = category_codes(labels, ~labeled, ledger=ledger)
+        # The test holds the cells' codes, and no labels.
+        del labels, live_idx
+        codes, cell_idx = codes[labeled], cell_idx[labeled]
+        if len(names) < 2 or len(names) == len(codes):
+            raise ValueError(
+                "regulons.varying_genes compares the variation between groups of cells "
+                f"with that within them, so {len(codes)} labeled cells in "
+                f"{len(names)} groups cannot be tested"
+            )
+        self._require_measured_cells(
+            assay.name,
+            cell_idx,
+            operation="regulons.varying_genes",
+            remedy="cell_selection",
+        )
+        measured = leave_out_unmeasured_features(
+            assay.cells,
+            assay.feats,
+            cell_idx,
+            assay=assay.name,
+            analysis="regulons.varying_genes",
+            kind="gene",
+            of_cells="the cells that it reads",
+            remedy="Test the cells of the sources that measured them.",
+        )
+        detected, p_values = group_variation(
+            cast(zarr.Array, assay.rawDataT),
+            cell_idx,
+            codes,
+            len(names),
+            cell_totals(assay, cell_idx, measured),
+            resources=self.resources,
+            io=assay.storageIo,
+        )
+        cell_fraction = detected / len(cell_idx)
+        p_values[cell_fraction < min_cell_fraction] = np.nan
+        table = pd.DataFrame(
+            {
+                "gene": np.asarray(assay.feats.fetch_all("names")).astype(str),
+                "cell_fraction": cell_fraction,
+                "p_value": p_values,
+            }
+        )
+        if measured is not None:
+            table = table[measured]
+        table = table[~table["gene"].duplicated(keep=False)].reset_index(drop=True)
+        table["adjusted_p_value"] = adjust_pvalues(table["p_value"].to_numpy())
+        table["varies"] = table["adjusted_p_value"] <= fdr
+        logger.info(
+            f"{table['varies'].sum()} of {table['p_value'].notna().sum()} tested genes "
+            f"vary between {len(names)} groups of cells"
+        )
+        return table
+
     def _regulon_scores(
         self, scores: ArtifactRef, cell_selection: ArtifactRef | None
     ) -> tuple["EnrichmentResult", MemoryLedger]:

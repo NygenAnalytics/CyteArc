@@ -636,6 +636,7 @@ def test_extracted_domains_have_only_narrow_storage_dependencies():
             "aggregation.py",
             "enrichment/results.py",
             "genomic/melding.py",
+            "group_variation.py",
             "markers/search.py",
             "statistical.py",
         },

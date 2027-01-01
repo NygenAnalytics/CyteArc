@@ -683,13 +683,22 @@ def read_metadata_label_rows(
     metadata: _RowReadableMetaData,
     column: str,
     rows: np.ndarray,
+    *,
+    ledger: MemoryLedger | None = None,
 ) -> np.ndarray | pd.Categorical:
     """Read selected rows of a label column: a categorical column as a Categorical of its codes, another as its values.
 
     A categorical column's codes are read as :func:`read_metadata_rows`
-    reads values, and returned by :func:`categorical_rows`.
+    reads values, and returned by :func:`categorical_rows`. With ``ledger``,
+    distinct rows are read and stay charged as :func:`read_categorical_rows`
+    and :func:`read_rows` charge them.
     """
     array = metadata._get_array(column)
+    if ledger is not None:
+        read = (
+            read_categorical_rows if isinstance(array, CategoricalColumn) else read_rows
+        )
+        return read(ledger, array, rows, item=f"the cell column {column!r}")
     if isinstance(array, CategoricalColumn):
         return categorical_rows(array, _read_array_rows(array.codes, rows))
     return _read_array_rows(array, rows)

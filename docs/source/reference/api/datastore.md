@@ -207,9 +207,11 @@ ATAC assay; see {doc}`regulons` for building those networks.
 
 `grn` infers transcription-factor to target importances with GRNBoost2 on the assay's stored values, its raw counts or the values of an assay imported from normalized values, on `nthreads` threads with the code of `cytearc.regulons.infer_grn`; the functions in {doc}`regulons` turn them into regulons. `specificity` and `connection_specificity` give the regulon specificity scores of each group of cells and the connection specificity index of each pair of regulons from a stored score artifact, such as AUCell's, reading its scores a block of cells at a time, so their memory follows a block of scores and the groups and regulons rather than every cell's scores. They save nothing.
 
+`varying_genes(groups)` tests every gene for differing between groups of cells, such as metacells, by more than the noise of the cells explains, and returns a table with each gene's p-value and whether it is kept at a false discovery rate of 1%. Gene programs found in the kept genes cover genes that a list of the most variable ones leaves out. Groups may come from the same counts when those counts are of thousands of genes. Groups that follow a few hundred genes, as in a small targeted panel, also follow the noise of those genes, which then seem to vary.
+
 ```{eval-rst}
 .. autoclass:: cytearc.datastore.namespaces.RegulonsAccessor
-    :members: grn, load_grn, profiles, specificity, connection_specificity
+    :members: grn, load_grn, profiles, varying_genes, specificity, connection_specificity
 ```
 
 ### `ds.perturbation`

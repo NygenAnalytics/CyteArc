@@ -258,8 +258,9 @@ def test_datastore_namespace_bindings_cover_all_moved_methods_and_find():
     # trajectory.lineage_membership, trajectory.load_lineage_membership and
     # trajectory.branch_cells, then scores.potency and scores.load_potency,
     # then embeddings.localmap, then trajectory.states and
-    # trajectory.load_states, then trajectory.plan, then clusters.metacells.
-    assert len(_NAMESPACE_METHODS) == 166
+    # trajectory.load_states, then trajectory.plan, then clusters.metacells,
+    # then regulons.varying_genes.
+    assert len(_NAMESPACE_METHODS) == 167
     assert {
         "import_receptors",
         "load_receptors",
