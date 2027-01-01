@@ -1,10 +1,12 @@
 """Tests of which features change along each lineage of a fate map, by how much and where."""
 
+from dataclasses import replace
 from itertools import product
 from typing import Any
 
 import numpy as np
 import pytest
+from scipy.optimize import minimize_scalar
 from scipy.stats import spearmanr
 
 from cytearc.trajectory import lineage_changes
@@ -72,19 +74,19 @@ def _changes(
 
 
 def _branching(
-    n_cells: int, sizes: tuple[float, ...], *, seed: int = 0
+    n_cells: int, sizes: tuple[float, ...], *, seed: int = 0, settled: float = 0.9
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Cells of a trunk that parts at 0.5 into ends of the given shares.
 
     Returns the pseudotime, the end of each cell (-1 in the trunk) and the
     fate probabilities. Those of a cell near the branch point are uncertain,
-    and a tenth is still shared by the others at the ends.
+    and at the ends all but ``settled`` is still shared by the others.
     """
     rng = np.random.default_rng(seed)
     time = np.sort(rng.random(n_cells))
     ends = np.where(time < 0.5, -1, rng.choice(len(sizes), n_cells, p=sizes))
     base = np.asarray(sizes)
-    certain = np.clip((time - 0.5) / 0.2, 0.0, 1.0)[:, np.newaxis] * 0.9
+    certain = np.clip((time - 0.5) / 0.2, 0.0, 1.0)[:, np.newaxis] * settled
     own = np.eye(len(sizes))[np.maximum(ends, 0)]
     return time, ends, (1.0 - certain) * base + certain * own
 
@@ -168,9 +170,30 @@ def test_the_noise_of_a_cell_is_its_expected_difference_to_the_one_before(
             )
 
 
+def _written_out_excess(
+    own: np.ndarray, shares: np.ndarray, fates: np.ndarray
+) -> np.ndarray:
+    """What the cells of each bin hold beyond cells of its lineage alone.
+
+    ``own`` holds the lineages' own profiles, lineages by bins, and ``shares``
+    the cells' weights in them, lineages by bins by cells.
+    """
+    places = shares / shares.sum(1, keepdims=True)
+    excess = np.zeros_like(own)
+    for cell, belonging in enumerate(fates):
+        held = [places[lineage, :, cell] @ own[lineage] for lineage in range(len(own))]
+        for lineage in range(len(own)):
+            beyond = sum(
+                share * (other - held[lineage])
+                for share, other in zip(belonging, held, strict=True)
+            )
+            excess[lineage] += shares[lineage, :, cell] * beyond
+    return excess
+
+
 @pytest.mark.parametrize("smoothing", [0.0, 1.5])
 @_COMPILED
-def test_what_other_lineages_bring_in_is_the_excess_that_their_cells_are_expected_to_hold(
+def test_a_bin_may_hold_any_part_of_what_the_cells_of_other_lineages_bring_in(
     monkeypatch, compiled, smoothing
 ):
     if not compiled:
@@ -180,7 +203,9 @@ def test_what_other_lineages_bring_in_is_the_excess_that_their_cells_are_expecte
     # The third lineage has fewer cells than bins, whose cells they share.
     assert fates[:, 2].sum() < 7
     rng = np.random.default_rng(3)
-    values = rng.gamma(1.0, size=(4, 130))
+    # Genes of one lineage each, and one that changes before they part.
+    levels = np.vstack([np.ones(130) * 0.2 + 4 * fates.T**2, 3 * (ordering < 0.4)])
+    values = rng.gamma(4.0, 0.25, size=(4, 130)) * levels
 
     weights = lineage_weights(ordering, fates, np.array([1, 2]), n_bins, smoothing)
     noise = _noise(values, weights)
@@ -189,31 +214,78 @@ def test_what_other_lineages_bring_in_is_the_excess_that_their_cells_are_expecte
     kernel = np.eye(n_bins) if kernel is None else kernel
     shares = weights.operator.toarray().reshape(3, n_bins, 130)
     np.testing.assert_allclose(shares.sum(2), 1.0)
-    places = shares / shares.sum(1, keepdims=True)
+    precisions = 1.0 / np.square(kernel @ shares).sum(2)
+    precisions /= precisions.mean(1, keepdims=True)
+    assert precisions[2].max() > 2 * precisions[2].min()
+    explained = []
     for row, feature in enumerate(values):
-        profiles = kernel @ (shares @ feature).T
+        measured = (shares @ feature) @ kernel.T
+        own = measured
+        for _ in range(5):
+            own = measured - _written_out_excess(own, shares, fates) @ kernel.T
         for column, lineage in enumerate([1, 2]):
-            brought = np.zeros(n_bins)
-            for cell in range(130):
-                at_place = [places[m, :, cell] @ profiles[:, m] for m in range(3)]
-                excess = sum(
-                    fates[cell, m] * (at_place[m] - at_place[lineage]) for m in range(3)
+            np.testing.assert_allclose(noise.profiles[row, column], measured[lineage])
+            lows = np.minimum(measured[lineage], own[lineage])
+            highs = np.maximum(measured[lineage], own[lineage])
+            for way, counts in enumerate((np.ones(n_bins), precisions[lineage])):
+
+                def scatter(level, lows=lows, highs=highs, counts=counts) -> float:
+                    return counts @ np.square(np.clip(level, lows, highs) - level)
+
+                least = minimize_scalar(
+                    scatter,
+                    bounds=(lows.min(), highs.max()),
+                    method="bounded",
+                    options={"xatol": 1e-12},
+                ).fun
+                assert noise.scatters[row, column, way] == pytest.approx(
+                    least, rel=1e-9, abs=1e-12
                 )
-                brought += shares[lineage, :, cell] * excess
-            brought = kernel @ brought
-            profile = profiles[:, lineage]
-            for version, expected in enumerate((profile, profile - brought, brought)):
-                assert noise.scatters[row, column, version] == pytest.approx(
-                    np.square(expected - expected.mean()).sum()
+                whole = np.average(measured[lineage], weights=counts)
+                explained.append(
+                    least / (counts @ np.square(measured[lineage] - whole))
                 )
-            np.testing.assert_allclose(
-                noise.extents[row, column],
-                [profile.mean(), profile.min(), profile.max()],
-            )
-            assert noise.peaks[row, column] == profile.argmax()
+    # The cells of other lineages explain most of a scatter, or little of it.
+    assert min(explained) < 0.4
+    assert max(explained) > 0.7
     np.testing.assert_allclose(
         weights.bin_pseudotime, (shares @ ordering)[[1, 2]], rtol=1e-12
     )
+
+
+@_COMPILED
+def test_the_least_scatter_is_that_of_the_best_level(monkeypatch, compiled):
+    if not compiled:
+        use_python_kernels(monkeypatch, lineage_changes)
+    rng = np.random.default_rng(4)
+    ranges = [np.sort(rng.normal(size=(2, 12)), axis=0) for _ in range(20)]
+    # A level between the two halves is pulled as much by either.
+    ranges.append(np.repeat([[0.0, 2.0], [1.0, 3.0]], 6, axis=1))
+    # One level lies in every range, and a range can be a single value.
+    ranges.append(np.array([[-1.0, 0.0, 0.2], [2.0, 0.4, 0.2]]))
+    ranges.append(np.full((2, 4), 7.0))
+
+    for lows, highs in ranges:
+        for counts in (np.ones(len(lows)), rng.gamma(1.0, size=len(lows))):
+
+            def scatter(level, lows=lows, highs=highs, counts=counts) -> float:
+                return counts @ np.square(np.clip(level, lows, highs) - level)
+
+            # Between two ends of ranges the same ranges pull at every level,
+            # and the best of these is the mean of the ends they pull to.
+            ends = np.unique([lows, highs])
+            levels = list(ends)
+            for level in (ends[1:] + ends[:-1]) / 2:
+                pulls = (level < lows) | (level > highs)
+                if pulls.any():
+                    nearest = np.clip(level, lows, highs)[pulls]
+                    levels.append(np.average(nearest, weights=counts[pulls]))
+
+            least = lineage_changes._least_scatter(lows, highs, counts, 60)
+
+            assert least == pytest.approx(
+                min(scatter(level) for level in levels), rel=1e-9, abs=1e-12
+            )
 
 
 def test_cells_that_belong_to_one_lineage_bring_nothing_into_the_others():
@@ -230,79 +302,132 @@ def test_bins_share_the_noise_of_the_cells_in_both(monkeypatch, compiled):
     if not compiled:
         use_python_kernels(monkeypatch, lineage_changes)
     ordering, _, fates = _branching(220, (0.7, 0.3))
-    weights = lineage_weights(ordering, fates, np.arange(2), 8, 1.0)
+    weights = lineage_weights(ordering, fates, np.array([1]), 8, 1.0)
     levels = np.random.default_rng(0).gamma(2.0, size=50)
 
     by_cell = np.repeat(levels, np.diff(weights.edges))
-    bins = weights.operator.toarray()[:, np.argsort(ordering)]
+    bins = weights.operator.toarray()[8:, np.argsort(ordering)]
 
-    np.testing.assert_allclose(
-        weights.bin_covariance(levels), (bins * by_cell) @ bins.T, atol=1e-15
+    covariances = weights.bin_covariances(levels)
+
+    assert covariances.shape == (1, 8, 8)
+    np.testing.assert_allclose(covariances[0], (bins * by_cell) @ bins.T, atol=1e-15)
+
+
+def test_cells_of_equal_pseudotime_come_in_no_stored_order():
+    # Four collection days, whose cells are stored donor by donor.
+    rng = np.random.default_rng(21)
+    days = rng.integers(0, 4, 1200).astype(float)
+    donors = np.repeat([0, 1], 600)
+    fates = rng.dirichlet([3.0, 1.0], 1200)
+    rates = np.vstack(
+        [np.where(donors == 1, 2.0, 0.5) * np.ones((60, 1)), np.ones((240, 1200))]
     )
+    rates[60:120] = 0.5 + days
+    values = rng.poisson(rates).astype(float)
+
+    weights = lineage_weights(days, fates, np.arange(2), 50, 2.0)
+    changes = _changes(values, days, fates)
+
+    assert (np.diff(days[weights.cells]) >= 0).all()
+    for day in range(4):
+        stored = donors[weights.cells][days[weights.cells] == day]
+        # The two donors alternate about as often as chance has them.
+        assert np.mean(np.diff(stored) != 0) == pytest.approx(0.5, abs=0.1)
+    np.testing.assert_array_equal(
+        weights.cells, lineage_weights(days, fates, np.arange(2), 50, 2.0).cells
+    )
+    found = np.array(
+        [changes.changing[rows].mean() for rows in np.split(np.arange(300), [60, 120])]
+    )
+    np.testing.assert_allclose(found, [0.0, 1.0, 0.0], atol=0.02)
+    # Bins within a day have its pseudotime.
+    assert np.isin(weights.bin_pseudotime, range(4)).mean() > 0.9
 
 
 # The test
 
 
-def test_the_larger_p_value_of_the_profile_and_of_what_others_leave_counts():
+def test_the_harmonic_mean_of_both_ways_to_count_the_bins_counts():
     rng = np.random.default_rng(5)
-    ordering, _, fates = _branching(900, (0.6, 0.4))
-    weights = lineage_weights(ordering, fates, np.array([0]), 30, 2.0)
-    noise = _noise(_counts(rng, np.full((300, 900), 2.0)), weights)
+    ordering, _, fates = _branching(4000, (0.9, 0.1))
+    weights = lineage_weights(ordering, fates, np.array([1]), 30, 2.0)
+    noise = _noise(_counts(rng, np.full((300, 4000), 2.0)), weights)
     tested = np.ones((300, 1), dtype=bool)
-    small = noise.scatters[0, 0, 0]
-    scatters = np.array(
-        [[small, small, 0.0], [small, 30 * small, 0.0], [30 * small, small, 0.0]]
-    )
-    noise.scatters[:4, 0] = [*scatters, [30 * small, 30 * small, 0.0]]
-    # The four features differ in nothing else.
-    for name in (
-        "lineage_variances",
-        "lineage_squares",
-        "lineage_values",
-        "means",
-        "seen",
-        "variances",
-        "values",
-    ):
-        getattr(noise, name)[:4] = getattr(noise, name)[0]
+    alike, precise = np.median(noise.scatters[:, 0], axis=0)
+    # Without a scatter, without one in either way, and with two in both.
+    scatters = [
+        (0.0, 0.0),
+        (9 * alike, 0.0),
+        (0.0, 4 * precise),
+        (9 * alike, 4 * precise),
+        (1e6 * alike, 1e6 * precise),
+        (1e9 * alike, 1e9 * precise),
+    ]
+    noise.scatters[:6, 0] = scatters
+    # The features differ in nothing else.
+    for name in LineageNoise.__dataclass_fields__:
+        if name != "scatters":
+            getattr(noise, name)[:6] = getattr(noise, name)[0]
 
-    p_values, patterns = lineage_evidence(noise, weights, tested)
+    p_values, extents = lineage_evidence(noise, weights, tested)
 
-    neither, removed_only, plain_only, both = p_values[:4, 0]
-    assert both < 1e-6 < 0.01 < min(neither, removed_only, plain_only)
-    assert patterns[3, 0] > 0.8
-    assert max(patterns[:3, 0]) < 0.5
-    # What others bring in is an estimate, so its scatter counts as noise.
-    noise.scatters[3, 0, 2] = 30 * small
-    assert lineage_evidence(noise, weights, tested)[0][3, 0] > 0.01
+    none, first, second, both, extreme, most_extreme = p_values[:6, 0]
+    assert none == pytest.approx(1.0, abs=1e-3)
+    # With a p-value of 1 the mean is 2 p / (1 + p).
+    first, second = first / (2 - first), second / (2 - second)
+    assert first < 1e-3 < 2 * second < 0.1
+    assert both == pytest.approx(2 / (1 / first + 1 / second), rel=0.01)
+    assert min(first, second) < both < 2 * min(first, second)
+    assert 0.0 <= most_extreme <= extreme < 1e-30
+    spans = np.diff(extents[:6, 0], axis=1)[:, 0]
+    # Either way shows a pattern, and the larger one sets its size.
+    assert spans[0] == 0.0
+    assert min(spans[1:3]) > 0.0
+    assert spans[3] == max(spans[1:3])
 
 
 def test_p_values_are_the_tail_of_the_scatter_that_the_noise_gives():
-    # Normal noise twice as wide in the first third of the cells, of which
-    # each counts by a weight of its own.
+    # Normal noise twice as wide in the first third of the cells. Cells of the
+    # first half belong to the lineage with small probabilities, and a tenth of
+    # the later ones with large ones, so its bins differ in how many cells they
+    # average.
     rng = np.random.default_rng(6)
-    n_cells = 3000
+    n_cells = 20_000
     ordering = np.arange(n_cells, dtype=float)
     fates = rng.beta(0.7, 0.7, size=(n_cells, 1))
+    fates[: n_cells // 2] *= 0.1
+    fates[n_cells // 2 :] *= rng.random((n_cells - n_cells // 2, 1)) < 0.1
     spread = np.where(ordering < n_cells // 3, 2.0, 1.0)
-    weights = lineage_weights(ordering, fates, np.array([0]), 50, 2.0)
-    bins = weights.smoothing @ weights.operator.toarray()
-    centered = (bins - bins.mean(0)) * spread
-    draws = rng.chisquare(1.0, size=(400_000, 50)) @ np.linalg.eigvalsh(
-        centered @ centered.T
+    weights = lineage_weights(
+        ordering, np.hstack([fates, 1.0 - fates]), np.array([0]), 50, 2.0
     )
-    wave = 0.12 * np.sin(np.linspace(0.0, 2 * np.pi, n_cells))
-    values = rng.normal(size=(400, n_cells)) * spread + wave
+    # The other lineage is the same, and nothing is taken from it here.
+    weights = replace(weights, leaks=np.zeros_like(weights.leaks))
+    wave = 0.1 * np.sin(np.linspace(0.0, 2 * np.pi, n_cells))
+    values = rng.normal(size=(300, n_cells)) * spread + wave
 
     noise = _noise(values, weights)
-    p_values, _ = lineage_evidence(noise, weights, np.ones((400, 1), dtype=bool))
+    p_values, _ = lineage_evidence(noise, weights, np.ones((300, 1), dtype=bool))
 
-    scatters = np.square(values @ bins.T - (values @ bins.T).mean(1)[:, None]).sum(1)
-    exact = 1.0 - np.searchsorted(np.sort(draws), scatters) / len(draws)
-    seen = exact > 2e-4
-    ratios = np.log(p_values[seen, 0] / exact[seen])
-    assert seen.sum() > 300
+    # Each way to count the bins has a tail of its own.
+    bins = weights.smoothing @ weights.operator.toarray()[:50]
+    precisions = 1.0 / np.square(bins).sum(1)
+    assert precisions.max() > 10 * precisions.min()
+    tails = []
+    for counts in (np.ones(50), precisions):
+        distances = bins - counts @ bins / counts.sum()
+        rows = np.sqrt(counts)[:, np.newaxis] * distances * spread
+        draws = rng.chisquare(1.0, size=(400_000, 50)) @ np.linalg.eigvalsh(
+            rows @ rows.T
+        )
+        scatters = np.square(values @ distances.T) @ counts
+        tails.append(1.0 - np.searchsorted(np.sort(draws), scatters) / len(draws))
+    seen = np.minimum(*tails) > 2e-4
+    assert np.abs(np.log(tails[0][seen] / tails[1][seen])).mean() > 0.5
+    exact = 2.0 / (1.0 / tails[0][seen] + 1.0 / tails[1][seen])
+    ratios = np.log(p_values[seen, 0] / exact)
+    assert seen.sum() > 200
     assert np.median(exact) < 0.1
     # The noise is estimated for each feature, so features scatter about the
     # exact tail, on neither side.
@@ -410,7 +535,7 @@ def test_a_feature_that_rises_and_falls_is_found_where_its_correlation_is_not():
     assert np.mean(adjust_lineage_p_values(p_values, status)[:50] <= 0.01) < 0.1
 
 
-def test_strong_markers_pass_along_other_lineages_unless_what_they_bring_is_removed():
+def test_strong_markers_pass_along_other_lineages_unless_what_they_bring_is_allowed():
     # Their own cells belong to the other lineage with a twentieth.
     rng = np.random.default_rng(8)
     time, ends, fates = _branching(12_000, (0.5, 0.5))
@@ -418,20 +543,75 @@ def test_strong_markers_pass_along_other_lineages_unless_what_they_bring_is_remo
     base = np.exp(rng.uniform(np.log(0.05), np.log(0.5), 40))[:, np.newaxis]
     markers = [base * (1 + 150 * late * (ends == end)) for end in range(2)]
     flat = np.repeat(base, 4, axis=0) * np.ones(12_000)
+    values = _counts(rng, np.vstack([*markers, flat]))
     weights = lineage_weights(time, fates, np.arange(2), 50, 2.0)
-    noise = _noise(_counts(rng, np.vstack([*markers, flat])), weights, nthreads=2)
 
-    def called() -> np.ndarray:
+    def called(weights: LineageWeights) -> np.ndarray:
+        noise = _noise(values, weights, nthreads=2)
         changes = lineage_profile_changes(
             noise, weights, tested=noise.expressing >= 10, log_transform=False
         )
         parts = np.split(changes.changing, [40, 80])
         return np.array([part.mean(0) for part in parts])
 
-    np.testing.assert_allclose(called(), [[1, 0], [0, 1], [0, 0]], atol=0.02)
-    noise.scatters[..., 1] = noise.scatters[..., 0]
-    noise.scatters[..., 2] = 0.0
-    np.testing.assert_allclose(called(), [[1, 1], [1, 1], [0, 0]], atol=0.02)
+    unaware = replace(weights, leaks=np.zeros_like(weights.leaks))
+    np.testing.assert_allclose(called(weights), [[1, 0], [0, 1], [0, 0]], atol=0.03)
+    np.testing.assert_allclose(called(unaware), [[1, 1], [1, 1], [0, 0]], atol=0.03)
+
+
+def test_a_feature_that_changes_along_two_lineages_is_found_along_both():
+    # Cells of uncertain fate bring the change of one lineage into the other,
+    # where it hides one that runs against it.
+    rng = np.random.default_rng(22)
+    time, ends, fates = _branching(9000, (0.5, 0.3, 0.2), settled=1.0)
+    late = np.clip((time - 0.55) / 0.2, 0.0, 1.0)
+    rise = 1 + 7 * late * (ends == 0)
+    kinds = [
+        rise * (1 - 0.75 * late * (ends == 1)),
+        rise * (1 + 3 * late * (ends == 1)),
+        rise,
+    ]
+    base = np.exp(rng.uniform(np.log(0.2), np.log(1.0), 60))[:, np.newaxis]
+    flat = np.repeat(base, 5, axis=0) * np.ones(9000)
+    values = _counts(rng, np.vstack([*(base * kind for kind in kinds), flat]))
+
+    changes = _changes(values, time, fates)
+
+    found = changes.changing[:180].reshape(3, 60, 3).mean(1)
+    np.testing.assert_allclose(found, [[1, 1, 0], [1, 1, 0], [1, 0, 0]], atol=0.1)
+    sizes = np.median(changes.log2_fold_change[:120].reshape(2, 60, 3), axis=1)
+    np.testing.assert_allclose(sizes[:, 0], 3.0, atol=0.5)
+    np.testing.assert_allclose(sizes[:, 1], 2.0, atol=0.7)
+
+
+def test_a_small_lineage_shows_changes_before_it_parts_and_at_its_end():
+    # About 30 cells reach the end of the second lineage.
+    rng = np.random.default_rng(23)
+    time, ends, fates = _branching(4000, (0.985, 0.015))
+    assert 20 < (fates[:, 1] > 0.9).sum() < 40
+    early = np.exp(-0.5 * ((time - 0.25) / 0.08) ** 2)
+    late = np.clip((time - 0.55) / 0.2, 0.0, 1.0)
+    base = np.exp(rng.uniform(np.log(0.2), np.log(1.0), 80))[:, np.newaxis]
+    values = _counts(
+        rng,
+        np.vstack(
+            [
+                base * (1 + 3 * early),
+                base * (1 + 19 * late * (ends == 1)),
+                np.repeat(base, 5, axis=0) * np.ones(4000),
+            ]
+        ),
+    )
+
+    changes = _changes(values, time, fates)
+
+    parts = np.split(changes.changing, [80, 160])
+    found = np.array([part.mean(0) for part in parts])
+    np.testing.assert_allclose(found, [[1, 1], [0, 1], [0, 0]], atol=0.1)
+    # The few noisy bins of its end do not add to the size of what both share.
+    sizes = np.median(changes.log2_fold_change[:80], axis=0)
+    assert sizes[1] == pytest.approx(sizes[0], abs=0.3)
+    assert (changes.log2_fold_change[changes.changing] > 0.1).all()
 
 
 def test_one_lineage_of_every_cell_is_tested_as_one_order_of_cells_is():
@@ -467,6 +647,80 @@ def test_one_lineage_of_every_cell_is_tested_as_one_order_of_cells_is():
 # What is reported
 
 
+@_COMPILED
+def test_each_bin_is_drawn_toward_the_mean_by_its_own_noise(monkeypatch, compiled):
+    if not compiled:
+        use_python_kernels(monkeypatch, lineage_changes)
+    profiles = np.array(
+        [[[9.0] * 3, [1, 2, 6]], [[9.0] * 3] * 2, [[9.0] * 3, [0, 1, 2]]]
+    )
+    extents = np.full((3, 2, 2), -1.0)
+
+    lineage_changes._draw_in(
+        profiles,
+        np.array([2.0, 0.0]),
+        np.array([2.0, 1.0]),
+        np.array([1.0, 0.0, 3.0]),
+        np.array([0, 2]),
+        1,
+        extents,
+    )
+
+    # A half, all and a quarter of the distances -2, -1 and 3 to the mean are
+    # left, and none of them without a pattern.
+    np.testing.assert_allclose(extents[0, 1], [2.0, 3.75])
+    np.testing.assert_allclose(extents[2, 1], [1.0, 1.0])
+    np.testing.assert_array_equal(extents[[0, 1, 1, 2], [0, 0, 1, 0]], -1.0)
+
+
+def test_sizes_are_those_of_the_profiles_without_the_noise_of_each_bin():
+    # Poisson counts, whose variance is their mean, of a lineage that one in
+    # 20 of the later cells follow, and each of the earlier ones with as small
+    # a probability. The others follow a second one, which is the same.
+    rng = np.random.default_rng(24)
+    time = np.sort(rng.random(8000))
+    follows = (rng.random(8000) < 0.05).astype(float)
+    fates = np.where(time < 0.5, 0.05, follows)[:, np.newaxis]
+    early = np.exp(-0.5 * ((time - 0.25) / 0.08) ** 2)
+    late = np.clip((time - 0.5) / 0.2, 0.0, 1.0)
+    shapes = np.vstack([np.ones(8000), 1 + 3 * early, 1 + 5 * late])
+    base = np.exp(rng.uniform(np.log(0.3), np.log(3.0), 400))[:, np.newaxis]
+    values = rng.poisson(base * np.repeat(shapes, [200, 100, 100], axis=0))
+
+    weights = lineage_weights(
+        time, np.hstack([fates, 1.0 - fates]), np.array([0]), 50, 2.0
+    )
+    weights = replace(weights, leaks=np.zeros_like(weights.leaks))
+    changes = lineage_profile_changes(
+        _noise(values.astype(float), weights),
+        weights,
+        tested=np.ones((400, 1), dtype=bool),
+        log_transform=False,
+    )
+
+    operator, _, _ = equal_mass_bin_operator(time, fates, 50)
+    bins = bin_smoothing_matrix(50, 2.0) @ operator.toarray()
+    profiles = values @ bins.T
+    means = values @ fates / fates.sum()
+    patterns = np.zeros((400, 1))
+    for counts in (np.ones(50), 1.0 / np.square(bins).sum(1)):
+        distances = bins - counts @ bins / counts.sum()
+        scatters = np.square(values @ distances.T) @ counts
+        expected = means[:, 0] * (np.square(distances).sum(1) @ counts)
+        found = np.maximum(scatters - expected, 0.0) / counts.sum()
+        patterns = np.maximum(patterns, found[:, np.newaxis])
+    noise = means * np.square(bins - bins.mean(0)).sum(1)
+    centers = profiles.mean(1, keepdims=True)
+    drawn = centers + patterns / (patterns + noise) * (profiles - centers)
+    sizes = np.log2(drawn.max(1) / drawn.min(1))
+    errors = np.abs(changes.log2_fold_change[:, 0] - sizes)
+    assert np.median(errors) < 0.02
+    assert np.quantile(errors, 0.95) < 0.2
+    # So they are close to the changes that the features have.
+    found = [np.median(part) for part in np.split(sizes, [200, 300])]
+    np.testing.assert_allclose(found, np.log2([1.0, 4.0, 6.0]), atol=0.25)
+
+
 def test_the_table_of_changes_follows_from_the_profiles_that_are_returned():
     rng = np.random.default_rng(10)
     time, ends, fates = _branching(2000, (0.6, 0.4))
@@ -494,19 +748,15 @@ def test_the_table_of_changes_follows_from_the_profiles_that_are_returned():
         bin_pseudotime[np.arange(2), profiles.argmax(2)],
         rtol=1e-12,
     )
-    # A profile is drawn toward its mean by the share that noise explains, the
-    # same for its highest and lowest bin, so its size gives the share.
-    centers, lows, highs = profiles.mean(2), profiles.min(2), profiles.max(2)
-    ratios = 2.0**changes.log2_fold_change
-    kept = centers * (ratios - 1) / (highs - centers + ratios * (centers - lows))
-    assert ((kept >= -1e-12) & (kept < 1.0)).all()
-    order = np.argsort(changes.p_value[:, 0])
-    varied = kept[:, 0] > 1e-9
-    assert 40 < varied.sum() < 300
-    assert spearmanr(changes.p_value[varied, 0], -kept[varied, 0]).statistic > 0.95
-    assert (kept[order[:40], 0] > 0.5).all()
-    assert np.median(changes.log2_fold_change[:40, 0]) == pytest.approx(3.0, abs=0.5)
-    assert np.median(changes.log2_fold_change[40:]) < 0.2
+    # No size exceeds the ratio of the profile as it is, and the smallest are
+    # those of features that noise explains.
+    ratios = np.log2(profiles.max(2) / profiles.min(2))
+    sizes = changes.log2_fold_change
+    assert ((sizes >= 0.0) & (sizes < ratios)).all()
+    assert (changes.p_value[sizes == 0.0] > 0.3).all()
+    assert 0.3 < np.mean(sizes[40:] == 0.0) < 0.8
+    assert np.median(sizes[:40, 0]) == pytest.approx(3.0, abs=0.5)
+    assert np.median(sizes[40:]) < 0.2
 
 
 def test_log_transformed_profiles_have_differences_as_sizes():
@@ -521,7 +771,7 @@ def test_log_transformed_profiles_have_differences_as_sizes():
         noise, weights, tested=noise.expressing > 0, log_transform=True
     )
 
-    spans = (noise.extents[..., 2] - noise.extents[..., 1]) / np.log(2.0)
+    spans = np.ptp(noise.profiles, axis=2) / np.log(2.0)
     shares = changes.log2_fold_change / spans
     assert ((shares > 0.8) & (shares < 1.0)).all()
 

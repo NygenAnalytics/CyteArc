@@ -1,11 +1,14 @@
 """Which features change along each lineage of a fate map, by how much, and where their profiles peak.
 
 The test of :mod:`~cytearc.trajectory.feature_changes` for cells that may
-belong to several lineages, each by its fate probability. Two things differ
+belong to several lineages, each by its fate probability. Three things differ
 from one order of cells. The noise of a cell is measured against the cells
-before it in the lineages that it may belong to. And a cell enters the profile
-of every lineage that it may belong to, so what the cells of other lineages
-bring into a profile is estimated from their own profiles and removed.
+before it in the lineages that it may belong to. A cell enters the profile of
+every lineage that it may belong to, so what the cells of other lineages may
+bring into a profile is estimated, and does not count as a change. And the
+bins of a small lineage average many cells before it parts from the others and
+few at its end, so they are tested twice, counting alike and by how precisely
+each is known.
 """
 
 from collections.abc import Iterable, Sequence
@@ -46,6 +49,10 @@ __all__ = [
 
 # The stretches of cells along pseudotime, each as noisy as its cells are.
 _STRETCHES = 50
+# How often what the lineages bring into each other's profiles is estimated.
+_ESTIMATES = 5
+# Halving the values of a profile this often finds its level to the last digits.
+_HALVINGS = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,13 +67,16 @@ class LineageWeights:
     ``operator`` averages the cells, in their given order, into the bins of
     every lineage, one lineage after the other. ``smoothing`` averages the
     bins of a lineage. For the tested lineages, ``bin_pseudotime`` holds the
-    mean pseudotime of each bin, and ``totals`` the weight. ``leaks`` gives
-    what the cells of other lineages bring into the smoothed bins of the
-    tested lineages, one after the other, from the bins of every lineage.
+    mean pseudotime of each bin, and ``totals`` the weight. ``precisions`` is
+    one over the variance of each smoothed bin when all cells are as noisy, 1
+    on average. ``leaks`` gives what the cells of other lineages bring into
+    the smoothed bins of the tested lineages, one after the other, from the
+    bins of every lineage.
 
-    Two bins ``left * n_rows + right`` of the operator's ``n_rows`` share the
-    noise of the cells that are in both. ``pairs`` holds those that share any,
-    with the stretch of the cells and the sum of their products of weights.
+    Two bins of a tested lineage share the noise of the cells that are in
+    both. ``pairs`` holds those that share any, as their position in an array
+    of tested lineages by bins by bins, with the stretch of the cells and the
+    sum of their products of weights.
     """
 
     cells: np.ndarray
@@ -77,18 +87,19 @@ class LineageWeights:
     smoothing: np.ndarray
     bin_pseudotime: np.ndarray
     totals: np.ndarray
+    precisions: np.ndarray
     leaks: np.ndarray
     pairs: np.ndarray
     pair_stretches: np.ndarray
     pair_products: np.ndarray
 
-    def bin_covariance(self, levels: np.ndarray) -> np.ndarray:
-        """Return the covariance of all bins when a cell's variance is the level of its stretch."""
-        rows = self.operator.shape[0]
+    def bin_covariances(self, levels: np.ndarray) -> np.ndarray:
+        """Return the covariance of each tested lineage's bins when a cell's variance is the level of its stretch."""
+        n_tested, n_bins = self.precisions.shape
         shared = self.pair_products * levels[self.pair_stretches]
-        return np.bincount(self.pairs, shared, minlength=rows * rows).reshape(
-            rows, rows
-        )
+        return np.bincount(
+            self.pairs, shared, minlength=n_tested * n_bins * n_bins
+        ).reshape(n_tested, n_bins, n_bins)
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,11 +117,11 @@ class LineageNoise:
     variance of a mean, and ``lineage_squares`` the squares of these.
     ``lineage_values`` sums the values with the same weights over each stretch.
 
-    ``scatters`` holds the sums of the squared distances of a profile's bins
-    to their mean: of the smoothed profile, of the same without what the cells
-    of other lineages bring in, and of what they bring in. ``extents`` holds
-    the mean, the lowest and the highest bin of the smoothed profile, and
-    ``peaks`` its highest bin's position.
+    ``profiles`` holds the smoothed profile, bin by bin, and ``scatters`` the
+    least sum of the squared distances between one level and its bins, from
+    each of which any part of what the cells of other lineages bring in may be
+    taken: first with bins that count alike, then with bins that count by
+    their precision.
     """
 
     lowest: np.ndarray
@@ -122,12 +133,13 @@ class LineageNoise:
     lineage_variances: np.ndarray
     lineage_squares: np.ndarray
     lineage_values: np.ndarray
+    profiles: np.ndarray
     scatters: np.ndarray
-    extents: np.ndarray
-    peaks: np.ndarray
 
     @classmethod
-    def zeros(cls, n_features: int, n_tested: int, n_stretches: int) -> Self:
+    def zeros(
+        cls, n_features: int, n_tested: int, n_stretches: int, n_bins: int
+    ) -> Self:
         """Return the record of ``n_features`` features before any is read."""
         tested = (n_features, n_tested)
         return cls(
@@ -140,9 +152,8 @@ class LineageNoise:
             lineage_variances=np.zeros(tested),
             lineage_squares=np.zeros(tested),
             lineage_values=np.zeros((*tested, n_stretches)),
-            scatters=np.zeros((*tested, 3)),
-            extents=np.zeros((*tested, 3)),
-            peaks=np.zeros(tested, dtype=np.int64),
+            profiles=np.zeros((*tested, n_bins)),
+            scatters=np.zeros((*tested, 2)),
         )
 
     def rows(self, start: int, stop: int) -> Self:
@@ -168,12 +179,13 @@ def _stretch_products(
 ) -> None:
     """Add to ``shared`` and ``brought`` what the ``cells`` of one stretch give.
 
-    ``shared`` sums over the cells the products of their weights in two bins,
-    the rows of the operator that ``indptr``, ``indices`` and ``data`` store
-    by cell. ``brought`` gives for each bin how much more its cells are
-    expected to hold than cells of its own lineage would, as weights of the
-    bins of every lineage. A cell is expected to hold the mean of the
-    lineages' profiles at its place in each, weighted by its fate weights.
+    ``shared`` sums over the cells the products of their weights in two bins
+    of each lineage, as ``indptr``, ``indices`` and ``data`` store them by
+    cell in the rows of the operator. ``brought`` gives for each bin how much
+    more its cells are expected to hold than cells of its own lineage would,
+    as weights of the bins of every lineage. A cell is expected to hold the
+    mean of the lineages' profiles at its place in each, weighted by its fate
+    weights.
     """
     for place in range(len(cells)):
         first = indptr[cells[place]]
@@ -189,9 +201,10 @@ def _stretch_products(
             for right in range(first, stop):
                 column = indices[right]
                 other = column // n_bins
-                shared[row, column] += data[left] * data[right]
-                share = data[left] * data[right] / totals[other]
+                product = data[left] * data[right]
+                share = product / totals[other]
                 if other == lineage:
+                    shared[lineage, row % n_bins, column % n_bins] += product
                     brought[row, column] -= share * others
                 else:
                     brought[row, column] += share * weights[place, other]
@@ -208,11 +221,23 @@ def lineage_weights(
 
     ``fates`` holds the probability of every cell for every lineage of the
     map, and ``tested`` the columns of the lineages to test. All of them take
-    part, because what a lineage's profile holds of the cells of another is
-    removed whether the other is tested or not. The bins and their smoothing
+    part, because what a lineage's profile holds of the cells of another
+    matters whether the other is tested or not. The bins and their smoothing
     are those of :func:`~cytearc.trajectory.lineages.equal_mass_bin_operator`
     and :func:`~cytearc.trajectory.lineages.bin_smoothing_matrix`, also for a
     lineage of fewer cells than bins, where neighboring bins share a cell.
+
+    Cells of equal pseudotime, such as those of one collection day, are put in
+    a random order, the same in every call. The order in which they are stored
+    can follow their donors or batches, whose differences would pass for
+    changes.
+
+    What the cells of other lineages bring into a profile follows from how
+    the others' profiles differ from it. Every profile holds a part of the
+    others, so the differences are first too small. They are taken again from
+    the profiles without what the last estimate found, five estimates in all.
+    Where the lineages can't be told apart yet, every cell brings the same
+    into all of them, and nothing is found.
 
     Raises:
         ValueError: If a tested lineage has no weight.
@@ -222,11 +247,16 @@ def lineage_weights(
         raise ValueError("Every lineage needs a positive total weight")
     if len(present) < fates.shape[1]:
         fates = fates[:, present]
-    operator, bin_pseudotime, totals = equal_mass_bin_operator(
-        ordering, fates, n_bins, least_weight=0.0
+    shuffled = np.random.default_rng(0).permutation(len(ordering))
+    cells = shuffled[np.argsort(ordering[shuffled], kind="stable")]
+    places = np.empty(len(cells), dtype=np.float64)
+    places[cells] = np.arange(len(cells))
+    operator, _, totals = equal_mass_bin_operator(
+        places, fates, n_bins, least_weight=0.0
     )
+    del shuffled, places
+    bin_pseudotime = (operator @ ordering).reshape(len(present), n_bins)
     columns = np.searchsorted(present, tested)
-    cells = np.argsort(ordering, kind="stable")
     weights = np.ascontiguousarray(fates[cells], dtype=np.float64)
     parts = np.array_split(np.arange(len(cells)), min(_STRETCHES, len(cells)))
     edges = np.array([0, *(part[-1] + 1 for part in parts)], dtype=np.int64)
@@ -234,9 +264,10 @@ def lineage_weights(
     if kernel is None:
         kernel = np.eye(n_bins)
 
-    n_rows = operator.shape[0]
+    n_lineages, n_rows = len(present), operator.shape[0]
     brought = np.zeros((n_rows, n_rows), dtype=np.float64)
-    shared = np.empty_like(brought)
+    shared = np.empty((n_lineages, n_bins, n_bins), dtype=np.float64)
+    even = np.zeros((len(columns), n_bins, n_bins), dtype=np.float64)
     pairs: list[np.ndarray] = []
     products: list[np.ndarray] = []
     for start, stop in zip(edges[:-1], edges[1:], strict=True):
@@ -251,12 +282,20 @@ def lineage_weights(
             shared,
             brought,
         )
-        pairs.append(np.flatnonzero(shared))
-        products.append(shared.ravel()[pairs[-1]])
-    by_lineage = brought.reshape(-1, n_bins, len(present), n_bins)[columns]
-    # The profiles that the others bring in are smoothed, and so is what they
-    # bring into the bins.
-    leaks = np.einsum("ab,tbmc,cd->tamd", kernel, by_lineage, kernel, optimize=True)
+        of_tested = shared[columns]
+        even += of_tested
+        pairs.append(np.flatnonzero(of_tested))
+        products.append(of_tested.ravel()[pairs[-1]])
+    precisions = 1.0 / np.einsum("ab,tbc,ac->ta", kernel, even, kernel, optimize=True)
+    precisions /= precisions.mean(axis=1, keepdims=True)
+    # What the smoothed profiles bring into the bins is smoothed with them.
+    by_lineage = (n_lineages, n_bins, n_rows)
+    brought = (kernel @ brought.reshape(by_lineage)).reshape(n_rows, n_rows)
+    first = brought.reshape(by_lineage)[columns].reshape(-1, n_rows)
+    leaks = first
+    for _ in range(_ESTIMATES - 1):
+        leaks = first - leaks @ brought
+    leaks = (leaks.reshape(-1, n_lineages, n_bins) @ kernel).reshape(-1, n_rows)
     return LineageWeights(
         cells=cells,
         weights=weights,
@@ -266,7 +305,8 @@ def lineage_weights(
         smoothing=kernel,
         bin_pseudotime=bin_pseudotime[columns],
         totals=totals[columns],
-        leaks=leaks.reshape(len(columns) * n_bins, n_rows),
+        precisions=precisions,
+        leaks=leaks,
         pairs=np.concatenate(pairs),
         pair_stretches=np.repeat(np.arange(len(pairs)), [len(part) for part in pairs]),
         pair_products=np.concatenate(products),
@@ -383,25 +423,82 @@ def _features_noise(
         )
 
 
-def _scatter(profiles: np.ndarray) -> np.ndarray:
-    """Return the sum of the squared distances of each profile's bins to their mean."""
-    distances = profiles - profiles.mean(axis=-1, keepdims=True)
-    return np.asarray(np.einsum("...b,...b->...", distances, distances))
+@njit(cache=True, nogil=True)
+def _least_scatter(
+    lows: np.ndarray, highs: np.ndarray, counts: np.ndarray, halvings: int
+) -> float:
+    """Return the least sum of squared distances between one level and the ranges of a profile's bins.
+
+    The range of a bin runs from ``lows`` to ``highs``, no distance separates
+    it from a level inside, and its squared distance counts ``counts`` times.
+    The sum falls toward the best level and rises after it, so the sign of its
+    slope tells in which half of the values that level lies.
+    """
+    low = lows.min()
+    high = highs.max()
+    level = low
+    for _ in range(halvings):
+        level = 0.5 * (low + high)
+        slope = 0.0
+        for place in range(len(lows)):
+            above = max(level - highs[place], 0.0)
+            below = max(lows[place] - level, 0.0)
+            slope += counts[place] * (above - below)
+        if slope > 0.0:
+            high = level
+        else:
+            low = level
+    scatter = 0.0
+    for place in range(len(lows)):
+        distance = max(level - highs[place], 0.0) + max(lows[place] - level, 0.0)
+        scatter += counts[place] * distance * distance
+    return scatter
+
+
+@njit(cache=True, parallel=True, nogil=True)
+def _least_scatters(
+    profiles: np.ndarray,
+    leaks: np.ndarray,
+    counts: np.ndarray,
+    halvings: int,
+    scatters: np.ndarray,
+) -> None:
+    """Fill ``scatters``, features by lineages by ways to count the bins.
+
+    Each bin of ``profiles``, features by lineages by bins, may hold any part
+    of its ``leaks``. ``counts`` holds how much it counts, for each lineage
+    and way to count.
+    """
+    for feature in prange(profiles.shape[0]):
+        for lineage in range(profiles.shape[1]):
+            measured = profiles[feature, lineage]
+            cleared = measured - leaks[feature, lineage]
+            lows = np.minimum(measured, cleared)
+            highs = np.maximum(measured, cleared)
+            for way in range(counts.shape[1]):
+                scatters[feature, lineage, way] = _least_scatter(
+                    lows, highs, counts[lineage, way], halvings
+                )
+
+
+def _bin_counts(weights: LineageWeights) -> np.ndarray:
+    """Return how much each bin of the tested lineages counts when all count alike, and by their precision."""
+    return np.stack([np.ones_like(weights.precisions), weights.precisions], axis=1)
 
 
 def _fill_profiles(
     noise: LineageNoise, bins: np.ndarray, weights: LineageWeights
 ) -> None:
     """Fill the parts of ``noise`` that follow from the unsmoothed bins of every lineage."""
-    profiles = np.einsum("ab,ftb->fta", weights.smoothing, bins[:, weights.tested])
-    leaks = (bins.reshape(len(bins), -1) @ weights.leaks.T).reshape(profiles.shape)
-    noise.scatters[..., 0] = _scatter(profiles)
-    noise.scatters[..., 1] = _scatter(profiles - leaks)
-    noise.scatters[..., 2] = _scatter(leaks)
-    noise.extents[..., 0] = profiles.mean(axis=2)
-    noise.extents[..., 1] = profiles.min(axis=2)
-    noise.extents[..., 2] = profiles.max(axis=2)
-    noise.peaks[:] = profiles.argmax(axis=2)
+    noise.profiles[:] = np.einsum(
+        "ab,ftb->fta", weights.smoothing, bins[:, weights.tested]
+    )
+    leaks = (bins.reshape(len(bins), -1) @ weights.leaks.T).reshape(
+        noise.profiles.shape
+    )
+    _least_scatters(
+        noise.profiles, leaks, _bin_counts(weights), _HALVINGS, noise.scatters
+    )
 
 
 def stream_lineage_noise(
@@ -421,7 +518,12 @@ def stream_lineage_noise(
     """
     order = np.asarray(feature_order)
     names = order if feature_names is None else np.asarray(feature_names)
-    noise = LineageNoise.zeros(len(order), len(weights.tested), len(weights.edges) - 1)
+    noise = LineageNoise.zeros(
+        len(order),
+        len(weights.tested),
+        len(weights.edges) - 1,
+        len(weights.smoothing),
+    )
     n_lineages = weights.weights.shape[1]
     start = 0
     for values, labels in blocks:
@@ -451,8 +553,8 @@ def stream_lineage_noise(
                 block.lineage_squares,
                 block.lineage_values,
             )
+            _fill_profiles(block, bins, weights)
         block.means[:] /= weights.totals
-        _fill_profiles(block, bins, weights)
         start = stop
     if start != len(order):
         raise RuntimeError("Normalized feature batches must cover every feature")
@@ -469,10 +571,51 @@ def _traces(covariance: np.ndarray) -> tuple[float, float, float]:
     )
 
 
+def _harmonic_mean(first: np.ndarray, second: np.ndarray) -> np.ndarray:
+    """Return the harmonic mean of two p-values, 0 where both are."""
+    smaller, larger = np.minimum(first, second), np.maximum(first, second)
+    ratio = np.divide(smaller, larger, out=np.zeros_like(smaller), where=larger > 0.0)
+    return np.asarray(2.0 * smaller / (1.0 + ratio))
+
+
+@njit(cache=True, nogil=True)
+def _draw_in(
+    profiles: np.ndarray,
+    patterns: np.ndarray,
+    scales: np.ndarray,
+    spread: np.ndarray,
+    rows: np.ndarray,
+    lineage: int,
+    extents: np.ndarray,
+) -> None:
+    """Fill ``extents`` with the lowest and the highest value of each profile without what noise adds to it.
+
+    A profile's bins vary by its pattern, whose variance ``patterns`` holds,
+    and each by its own noise, whose variance is the feature's value in
+    ``scales`` times the bin's in ``spread``. Each bin is drawn toward the
+    mean of its profile until the pattern's share of the two is left of its
+    distance, so a bin of few cells moves further than one of many.
+    """
+    for place in range(len(rows)):
+        profile = profiles[rows[place], lineage]
+        pattern = patterns[place]
+        mean = profile.mean()
+        lowest = mean
+        highest = mean
+        if pattern > 0.0:
+            for position in range(len(profile)):
+                share = pattern / (pattern + scales[place] * spread[position])
+                drawn = mean + share * (profile[position] - mean)
+                lowest = min(lowest, drawn)
+                highest = max(highest, drawn)
+        extents[rows[place], lineage, 0] = lowest
+        extents[rows[place], lineage, 1] = highest
+
+
 def lineage_evidence(
     noise: LineageNoise, weights: LineageWeights, tested: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Test whether each feature's profile varies more along each lineage than noise makes it vary.
+    """Test whether each feature's profile varies more along each lineage than noise and the cells of other lineages make it vary.
 
     ``tested`` marks the features to test in each tested lineage of
     ``weights``. As in :func:`~cytearc.trajectory.feature_changes.profile_evidence`,
@@ -491,35 +634,45 @@ def lineage_evidence(
     those cells as it is.
 
     A cell that may belong to several lineages brings what the others express
-    into a lineage's profile. The profile is therefore tested as it is, and
-    again after that part is removed, whose own scatter is then added to what
-    noise explains, because the part is an estimate. The larger of the two
-    p-values counts, so neither the cells of other lineages nor their removal
-    make a feature change.
+    into a lineage's profile. What they bring into a bin is an estimate, so the
+    lineage's own value there is taken to lie anywhere between the measured
+    one and the one without that part. A feature changes if no single level
+    fits all bins but for noise, and its scatter is the least that a level
+    leaves. Where the estimate reaches what the others really bring in, a
+    feature that does not change scatters no more than noise makes it, so
+    neither the cells of other lineages nor their removal make it change.
+
+    The bins of a small lineage average many cells before it parts from the
+    others and few at its end. When all count alike, the noise of the last
+    ones hides a change among the first. When each counts by its precision, a
+    change among the last ones counts for little. Both ways are tested, and
+    the harmonic mean of the two p-values counts. It is at most twice the
+    smaller one, and equal to both where they agree, as they do when every
+    cell belongs to one lineage. The larger of the two estimates of how much
+    the bins vary beyond noise then tells how far :func:`_draw_in` draws a
+    profile in, so every feature with little chance of being noise keeps a
+    difference between its lowest and its highest value.
 
     Returns:
-        For each feature and tested lineage the p-value, and the share of the
-        profile's variance that noise does not explain, the smaller of the two
-        tests. Both are NaN where ``tested`` is false.
+        For each feature and tested lineage the p-value, and the lowest and the
+        highest value of its profile without what noise adds to them. They are
+        NaN where ``tested`` is false.
     """
     p_values = np.full(tested.shape, np.nan, dtype=np.float64)
-    patterns = np.full(tested.shape, np.nan, dtype=np.float64)
-    n_bins = len(weights.smoothing)
-    n_lineages = weights.weights.shape[1]
-    # Each smoothed profile and what others leave of it, as weights of the
-    # bins of every lineage, less the mean over the profile.
-    by_lineage = np.zeros((len(weights.tested), n_bins, n_lineages, n_bins))
-    by_lineage[np.arange(len(weights.tested)), :, weights.tested] = weights.smoothing
-    smoothed = by_lineage.reshape(len(weights.tested), n_bins, -1)
-    cleared = smoothed - weights.leaks.reshape(smoothed.shape)
-    versions = [rows - rows.mean(axis=1, keepdims=True) for rows in (smoothed, cleared)]
+    extents = np.full((*tested.shape, 2), np.nan, dtype=np.float64)
+    # The bins less the level that fits them best, times the root of how much
+    # each counts, from the unsmoothed bins.
+    counts = _bin_counts(weights)[..., np.newaxis]
+    levels_of = (counts * weights.smoothing).sum(axis=2, keepdims=True)
+    centered = np.sqrt(counts) * (
+        weights.smoothing - levels_of / counts.sum(axis=2, keepdims=True)
+    )
     varied = np.flatnonzero(noise.variances.sum(axis=1) > 0.0)
     for alike in alike_features(noise.seen, varied):
         if not tested[alike].any():
             continue
         levels, _ = noise_levels(noise.variances, noise.values, alike, weights.edges)
-        covariance = weights.bin_covariance(levels)
-        for lineage in range(len(weights.tested)):
+        for lineage, covariance in enumerate(weights.bin_covariances(levels)):
             rows = alike[tested[alike, lineage]]
             if not len(rows):
                 continue
@@ -527,24 +680,29 @@ def lineage_evidence(
             values = noise.lineage_values[rows, lineage] @ levels
             at_mean = variances / values * noise.means[rows, lineage]
             precision = 2.0 * variances**2 / noise.lineage_squares[rows, lineage]
+            # By each way to count the bins: their covariance about the level.
+            about = centered[lineage] @ covariance @ centered[lineage].swapaxes(1, 2)
             tests = []
-            for version, profile_rows in enumerate(versions):
-                centered = profile_rows[lineage]
-                traces = _traces(centered @ covariance @ centered.T)
-                expected = at_mean * traces[0]
-                if version == 1:
-                    expected = expected + noise.scatters[rows, lineage, 2]
-                tests.append(
-                    scatter_evidence(
-                        noise.scatters[rows, lineage, version],
-                        expected,
-                        traces,
-                        precision,
-                    )
+            varying = np.zeros(len(rows), dtype=np.float64)
+            for way, of_bins in enumerate(about):
+                scatters = noise.scatters[rows, lineage, way]
+                traces = _traces(of_bins)
+                chances, unexplained = scatter_evidence(
+                    scatters, at_mean * traces[0], traces, precision
                 )
-            p_values[rows, lineage] = np.maximum(tests[0][0], tests[1][0])
-            patterns[rows, lineage] = np.minimum(tests[0][1], tests[1][1])
-    return p_values, patterns
+                tests.append(chances)
+                varying = np.maximum(varying, unexplained * scatters / len(of_bins))
+            p_values[rows, lineage] = _harmonic_mean(*tests)
+            _draw_in(
+                noise.profiles,
+                varying,
+                at_mean,
+                np.diag(about[0]).copy(),
+                rows,
+                lineage,
+                extents,
+            )
+    return p_values, extents
 
 
 def lineage_profile_changes(
@@ -560,13 +718,15 @@ def lineage_profile_changes(
     marks the features to test, features by tested lineages. A feature whose
     values do not differ along a lineage is not tested there. The arrays of
     the result are features by tested lineages. The p-values are adjusted by
-    Benjamini-Hochberg within each lineage over its tested features, and the
-    peaks are those of the smoothed profiles.
+    Benjamini-Hochberg within each lineage over its tested features. The peaks
+    are those of the smoothed profiles, and the sizes of the changes follow
+    from the same profiles without what noise adds to them.
     """
     tested = tested & (noise.lineage_variances > 0.0) & (noise.means > 0.0)
-    p_values, patterns = lineage_evidence(noise, weights, tested)
-    centers, lows, highs = np.moveaxis(noise.extents, 2, 0)
-    peaks = weights.bin_pseudotime[np.arange(tested.shape[1]), noise.peaks]
+    p_values, extents = lineage_evidence(noise, weights, tested)
+    peaks = weights.bin_pseudotime[
+        np.arange(tested.shape[1]), noise.profiles.argmax(axis=2)
+    ]
     return ProfileChanges(
         mean_expression=noise.lowest[:, np.newaxis] + noise.means,
         p_value=p_values,
@@ -574,7 +734,10 @@ def lineage_profile_changes(
             p_values, np.full(tested.shape, LINEAGE_OK, dtype=np.int8)
         ),
         log2_fold_change=log2_fold_changes(
-            centers, lows, highs, patterns, log_transform=log_transform
+            extents[..., 0],
+            extents[..., 1],
+            noise.profiles.min(axis=2),
+            log_transform=log_transform,
         ),
         peak_pseudotime=np.where(tested, peaks, np.nan),
     )
@@ -597,5 +760,5 @@ def lineage_noise_bytes(
     operator = bin_operator_bytes(cells, int(n_lineages), int(n_bins))
     ordered = 8 * cells * (int(n_lineages) + 1)
     bins = 8 * rows * (4 * rows + 4 * tested * int(n_bins))
-    each = 2 + 2 * _STRETCHES + tested * (_STRETCHES + 4 + 3 + 3 + 1 + 5)
+    each = 2 + 2 * _STRETCHES + tested * (_STRETCHES + int(n_bins) + 4 + 2 + 2 + 5)
     return operator + ordered + bins + 8 * int(n_features) * each

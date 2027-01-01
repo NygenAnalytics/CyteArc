@@ -22,7 +22,12 @@ from cytearc.trajectory.lineage_changes import (
 )
 from cytearc.utils.memory_budget import MemoryBudgetError
 from tests.memory_helpers import held_within_charge
-from tests.simulated_lineages import KINDS, LINEAGES, SimulatedLineages
+from tests.simulated_lineages import (
+    KINDS,
+    LINEAGES,
+    SimulatedLineages,
+    simulate_lineages,
+)
 
 _STATISTICS = [
     "mean_expression",
@@ -295,7 +300,8 @@ def test_genes_that_change_along_pseudotime_are_those_an_aggregation_finds(
         along_pseudotime["mean_expression"], cells.normalized.mean(axis=0), rtol=1e-6
     )
 
-    # An aggregation of these genes tests them all, and says the same of them.
+    # An aggregation of these genes tests them all, and says the same of them
+    # with a window of a tenth of the 1,500 cells.
     found = trajectory.load_aggregation(
         trajectory.aggregation(
             cells.pseudotime,
@@ -303,7 +309,7 @@ def test_genes_that_change_along_pseudotime_are_those_an_aggregation_finds(
                 from_assay="RNA", feature_indexes=np.flatnonzero(tested)
             ),
             n_clusters="auto",
-            window_size=200,
+            window_size=150,
             chunk_size=50,
             min_exp=0.0,
         )
@@ -315,6 +321,20 @@ def test_genes_that_change_along_pseudotime_are_those_an_aggregation_finds(
         assert (status[kind] == "changes").mean() >= 0.9, kind
     assert (status["steady"] == "changes").mean() <= 0.02
     assert set(status["rare"]) == {"not tested"}
+
+
+def test_genes_that_peak_midway_are_found_among_few_cells(tmp_path):
+    # A mean over 200 of the 250 cells would level their peaks.
+    cells = simulate_lineages(tmp_path, n_cells=250)
+    trajectory = cells.store.trajectory
+
+    found = trajectory.load_markers(
+        trajectory.markers(cells.pseudotime, features=cells.genes, method="any_shape")
+    ).table
+
+    status = cells.by_kind(found["status"])
+    assert (status["wave"] == "changes").mean() >= 0.9
+    assert (status["steady"] == "changes").mean() <= 0.02
 
 
 def test_a_gene_seen_in_exactly_the_fewest_cells_is_tested(simulated_lineages):

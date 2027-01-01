@@ -396,21 +396,20 @@ def test_the_pattern_is_the_share_of_the_variance_that_noise_does_not_explain():
 
 
 def test_fold_changes_are_those_of_the_profile_without_its_noise():
-    # The mean, lowest and highest bin of a profile, and the share of it that is
-    # a pattern.
+    # The lowest and the highest value of a profile without its noise, and its
+    # lowest as measured.
     profiles = np.array(
         [
-            [4.0, 2.0, 8.0, 1.0],
-            # Drawn halfway toward 4, the profile runs from 3 to 6.
-            [4.0, 2.0, 8.0, 0.5],
+            [2.0, 8.0, 2.0],
+            [3.0, 6.0, 2.0],
             # A profile that falls to zero has a ratio, 6 over 2, by its noise.
-            [4.0, 0.0, 8.0, 0.5],
-            [4.0, 0.0, 8.0, 0.0],
+            [2.0, 6.0, 0.0],
+            [4.0, 4.0, 0.0],
             # Without noise the ratio is infinite, and below zero there is none,
             # also where the profile is drawn above it.
-            [4.0, 0.0, 8.0, 1.0],
-            [4.0, -2.0, 8.0, 0.5],
-            [-0.1, -0.3, 0.2, 0.0],
+            [0.0, 8.0, 0.0],
+            [1.0, 6.0, -2.0],
+            [-0.1, -0.1, -0.3],
         ]
     ).T
 
@@ -424,14 +423,11 @@ def test_fold_changes_are_those_of_the_profile_without_its_noise():
 def test_fold_changes_of_log_transformed_profiles_are_differences():
     # Averages of log1p of the values: a difference of ln 4 is a fourfold change
     # of the values plus 1, and also has one where the profile falls to zero.
-    centers = np.log([4.0, 4.0, 2.0])
-    lows = np.log([2.0, 2.0, 1.0])
-    highs = np.log([8.0, 8.0, 4.0])
+    lowest = np.log([2.0, 3.0, 1.0])
+    highest = np.log([8.0, 6.0, 4.0])
 
     np.testing.assert_allclose(
-        log2_fold_changes(
-            centers, lows, highs, np.array([1.0, 0.5, 1.0]), log_transform=True
-        ),
+        log2_fold_changes(lowest, highest, np.log([2.0, 2.0, 1.0]), log_transform=True),
         [2.0, 1.0, 2.0],
     )
 

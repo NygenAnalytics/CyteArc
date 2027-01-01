@@ -1435,6 +1435,7 @@ _SHAPE_MARKER_RECORD = {
     "association_method": "profile_variance",
     "p_value_method": "f_distribution",
     "window_size": 200,
+    "window_fraction": 0.1,
     "n_bins": 50,
 }
 _AGGREGATION_RECORD = {
@@ -1604,6 +1605,7 @@ def test_an_unknown_marker_method_is_refused_by_name(method: Any) -> None:
     [
         (_SHAPE_MARKER_RECORD, {"n_bins": 40}, "n_bins must be 50"),
         (_SHAPE_MARKER_RECORD, {"window_size": 100}, "window_size must be 200"),
+        (_SHAPE_MARKER_RECORD, {"window_fraction": 1}, "window_fraction must be 0.1"),
         (
             _SHAPE_MARKER_RECORD,
             {"p_value_method": "student_t"},
@@ -1621,7 +1623,15 @@ def test_an_unknown_marker_method_is_refused_by_name(method: Any) -> None:
             "association_method must be 'pearson' or 'profile_variance'",
         ),
     ],
-    ids=["bins", "window", "p-values", "correlation", "bins-of-one", "neither"],
+    ids=[
+        "bins",
+        "window",
+        "fraction",
+        "p-values",
+        "correlation",
+        "bins-of-one",
+        "neither",
+    ],
 )
 def test_marker_record_rejects_settings_of_the_other_method(
     record: dict[str, Any], changes: dict[str, Any], message: str

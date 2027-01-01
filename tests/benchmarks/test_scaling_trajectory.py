@@ -149,7 +149,7 @@ def test_lineage_noise(bench) -> None:
         profiles = lineage_profiles(
             values, operator, bin_smoothing_matrix(50, 2.0), N_LINEAGES
         )
-        np.testing.assert_allclose(noise.extents[..., 2], profiles.max(axis=2))
+        np.testing.assert_allclose(noise.profiles, profiles)
         # The features do not follow pseudotime, so the noise between
         # neighbors is all of their variance.
         assert noise.variances.sum() == pytest.approx(

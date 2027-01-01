@@ -169,7 +169,9 @@ class MarkerSearch:
 
 
 #: The marker searches along one order of cells. The profiles that
-#: ``"any_shape"`` tests are those of the pseudotime aggregation's defaults.
+#: ``"any_shape"`` tests are those of the pseudotime aggregation's defaults,
+#: whose window is held to a fraction of the cells, so that it does not level a
+#: peak where there are few.
 MARKER_SEARCHES = {
     "correlation": MarkerSearch(
         {
@@ -187,6 +189,7 @@ MARKER_SEARCHES = {
             "adjustment_method": "fdr_bh",
             "adjustment_scope": "tested_features",
             "window_size": 200,
+            "window_fraction": 0.1,
             "n_bins": 50,
         },
         PROFILE_MARKER_PAYLOAD,

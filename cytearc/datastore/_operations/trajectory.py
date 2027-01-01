@@ -5634,12 +5634,12 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         ``method="any_shape"`` finds features that change along pseudotime in
         any way, such as those that rise and then fall, whose correlation can
         be near zero. It averages each feature in 50 bins of cells along
-        pseudotime, after a rolling mean over 200 cells, and asks whether this
-        profile varies more than the noise of the cells makes it vary. The
-        differences between cells next to each other in pseudotime show how
-        noisy a feature is, as :meth:`aggregation` describes for
-        ``n_clusters="auto"``. The saved table also says by how much each
-        feature changes and where it peaks.
+        pseudotime, after a rolling mean over 200 cells or a tenth of them,
+        whichever is fewer, and asks whether this profile varies more than the
+        noise of the cells makes it vary. The differences between cells next to
+        each other in pseudotime show how noisy a feature is, as
+        :meth:`aggregation` describes for ``n_clusters="auto"``. The saved
+        table also says by how much each feature changes and where it peaks.
 
         P-values are adjusted by Benjamini-Hochberg over the tested features.
         They treat cells as independent and are not inference across
@@ -5743,6 +5743,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             adjustment_scope=validated_parameters["adjustment_scope"],
             min_cells=min_cells,
             window_size=validated_parameters.get("window_size"),
+            window_fraction=validated_parameters.get("window_fraction"),
             n_bins=validated_parameters.get("n_bins"),
             gene_batch_size=gene_batch_size,
             nthreads=int(
@@ -5816,13 +5817,17 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 )
             markers = {name: correlated[name].values for name in search.payload[:-2]}
         else:
+            window = min(
+                validated_parameters["window_size"],
+                max(1, int(validated_parameters["window_fraction"] * n_cells)),
+            )
             _, _, _, changes = assay._aggregate_ordering_profiles(
                 cell_idx=axes.cell_indices,
                 cell_ordering=axes.ordering,
                 feat_idx=feature_index,
                 min_exp=-np.inf,
                 min_cells=min_cells,
-                effective_window=min(validated_parameters["window_size"], n_cells),
+                effective_window=window,
                 effective_bins=min(validated_parameters["n_bins"], n_cells),
                 smoothen=True,
                 z_scale=False,
@@ -6647,10 +6652,11 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         cell before it in the lineages that it may belong to, which shows how
         noisy the feature is. A cell that may belong to two lineages also
         brings what it expresses into both profiles, so a strong marker of one
-        lineage would seem to change along the other. What the cells of other
-        lineages bring is estimated from the profiles of those lineages, and
-        a feature must change both with and without it. A change before two
-        lineages part is one of both. The saved table also says by how much
+        lineage would seem to change along the other. How much the cells of
+        other lineages bring is estimated from the profiles of those lineages,
+        and a feature changes only if neither this nor any part of it explains
+        its profile. A change before two lineages part is one of both, also if
+        few cells reach the end of one. The saved table also says by how much
         each feature changes along each lineage and where it peaks.
 
         P-values are adjusted by Benjamini-Hochberg within each lineage over

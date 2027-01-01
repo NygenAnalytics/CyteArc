@@ -69,7 +69,9 @@ class SimulatedLineages:
         return float(np.median(values[near]))
 
 
-def _simulated_counts() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _simulated_counts(
+    n_cells: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return each cell's time and stage, the counts, and each gene's kind.
 
     Cells spread evenly over [0, 1]. After ``_BRANCH_POINT``, three in five go
@@ -80,9 +82,9 @@ def _simulated_counts() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     gene never changes, and a ``rare`` gene has a count in four cells.
     """
     rng = np.random.default_rng(5)
-    time = rng.random(_N_CELLS)
+    time = rng.random(n_cells)
     ends = np.where(
-        time < _BRANCH_POINT, "", np.where(rng.random(_N_CELLS) < 0.6, "A", "B")
+        time < _BRANCH_POINT, "", np.where(rng.random(n_cells) < 0.6, "A", "B")
     )
     kinds = np.repeat(list(KINDS), list(KINDS.values()))
     since = np.clip((time - _BRANCH_POINT) / (1.0 - _BRANCH_POINT), 0.0, 1.0)
@@ -92,8 +94,8 @@ def _simulated_counts() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
         "a_rise": np.where(ends == "A", 0.1 + 0.9 * since, 0.1),
         "b_rise": np.where(ends == "B", 0.1 + 0.9 * since, 0.1),
         "a_wave": np.where(ends == "A", 0.1 + 0.9 * np.sin(np.pi * since) ** 2, 0.1),
-        "steady": np.ones(_N_CELLS),
-        "rare": np.zeros(_N_CELLS),
+        "steady": np.ones(n_cells),
+        "rare": np.zeros(n_cells),
     }
     # The share of the counts that each gene has where it is highest.
     highest = np.where(
@@ -106,10 +108,10 @@ def _simulated_counts() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     # the same total.
     shares = np.column_stack([shares, 1.0 - shares.sum(axis=1)])
     noisy = shares * rng.gamma(4.0, 0.25, size=shares.shape)
-    depths = 2000.0 * rng.lognormal(0.0, 0.3, (_N_CELLS, 1))
+    depths = 2000.0 * rng.lognormal(0.0, 0.3, (n_cells, 1))
     counts = rng.poisson(noisy * depths)
     for gene in np.flatnonzero(kinds == "rare"):
-        counts[rng.choice(_N_CELLS, 4, replace=False), gene] = 1
+        counts[rng.choice(n_cells, 4, replace=False), gene] = 1
     stages = np.where(
         time < 0.1, "root", np.where(time < _BRANCH_POINT, "trunk", ends)
     ).astype(object)
@@ -118,14 +120,14 @@ def _simulated_counts() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     return time, stages.astype(str), counts, np.append(kinds, "filler")
 
 
-def simulate_lineages(folder: Path) -> SimulatedLineages:
+def simulate_lineages(folder: Path, n_cells: int = _N_CELLS) -> SimulatedLineages:
     """Store the simulated cells and the fate map of their own graph."""
     from cytearc.writers import SparseToZarr
     from tests.fixtures_datastore import build_neighborhood_graph
 
-    time, stages, counts, kinds = _simulated_counts()
+    time, stages, counts, kinds = _simulated_counts(n_cells)
     path = str(folder / "lineages.zarr")
-    ids = pd.Index([f"cell{cell}" for cell in range(_N_CELLS)])
+    ids = pd.Index([f"cell{cell}" for cell in range(n_cells)])
     SparseToZarr(
         csr_matrix(counts.astype(np.uint32)),
         path,

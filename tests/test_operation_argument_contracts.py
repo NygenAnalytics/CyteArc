@@ -769,6 +769,7 @@ _CONTRACTS = (
             "adjustment_method",
             "adjustment_scope",
             "window_size",
+            "window_fraction",
             "n_bins",
         )
         | _classified("execution", "nthreads"),

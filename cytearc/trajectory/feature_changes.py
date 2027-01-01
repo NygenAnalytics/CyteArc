@@ -509,10 +509,9 @@ def profile_evidence(
 
 
 def log2_fold_changes(
-    centers: np.ndarray,
-    lows: np.ndarray,
-    highs: np.ndarray,
-    patterns: np.ndarray,
+    lowest: np.ndarray,
+    highest: np.ndarray,
+    measured: np.ndarray,
     *,
     log_transform: bool,
 ) -> np.ndarray:
@@ -520,11 +519,10 @@ def log2_fold_changes(
 
     Noise alone spreads a profile, and the more so the fewer cells have a
     count, so the ratio of the highest bin to the lowest is large for rarely
-    seen features that do not change, or infinite. Each profile, whose bins
-    average ``centers`` and run from ``lows`` to ``highs``, is therefore drawn
-    toward its average until its distances from it are ``patterns`` times what
-    they were, the share of its variance that noise does not explain. A
-    profile that noise explains has a ratio of 1, whose logarithm is 0.
+    seen features that do not change, or infinite. ``lowest`` and ``highest``
+    are therefore those of a profile drawn toward its average by what noise
+    explains of it, and ``measured`` is its lowest value as measured. A profile
+    that noise explains has a ratio of 1, whose logarithm is 0.
 
     With ``log_transform`` the profiles average ``log1p`` of the values, whose
     difference is the logarithm of a ratio already, that of the values plus 1.
@@ -533,13 +531,11 @@ def log2_fold_changes(
         The logarithms, NaN for profiles that fall below zero, such as those
         of Pearson residuals, which have no ratio.
     """
-    lowest = centers + patterns * (lows - centers)
-    highest = centers + patterns * (highs - centers)
     if log_transform:
         return np.asarray((highest - lowest) / np.log(2.0))
-    changes = np.full(lows.shape, np.nan, dtype=np.float64)
+    changes = np.full(lowest.shape, np.nan, dtype=np.float64)
     # A profile that reaches zero keeps a ratio while noise explains a part of it.
-    positive = (lows >= 0.0) & (lowest > 0.0)
+    positive = (measured >= 0.0) & (lowest > 0.0)
     changes[positive] = np.log2(highest[positive] / lowest[positive])
     return changes
 
@@ -569,13 +565,18 @@ def profile_changes(
 
     p_values, patterns = profile_evidence(noise, weights)
     centers, lows, highs = noise[:, -3:].T
+    # Every bin averages about as many cells, so noise explains the same share
+    # of each bin's distance from the average.
     return ProfileChanges(
         mean_expression=mean_expression,
         p_value=over_all(p_values),
         p_value_adjusted=over_all(adjust_pvalues(p_values)),
         log2_fold_change=over_all(
             log2_fold_changes(
-                centers, lows, highs, patterns, log_transform=log_transform
+                centers + patterns * (lows - centers),
+                centers + patterns * (highs - centers),
+                lows,
+                log_transform=log_transform,
             )
         ),
         peak_pseudotime=over_all(peak_pseudotime[tested]),

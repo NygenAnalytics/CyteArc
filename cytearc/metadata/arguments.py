@@ -327,6 +327,7 @@ class PseudotimeMarkerArguments(OperationArguments):
     # The profiles that method="any_shape" tests, recorded only with it, so that
     # records of correlations keep their identity.
     window_size: int | None = parameter(None, omit_if_none=True)
+    window_fraction: float | None = parameter(None, omit_if_none=True)
     n_bins: int | None = parameter(None, omit_if_none=True)
 
 
