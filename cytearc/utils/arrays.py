@@ -716,5 +716,5 @@ def rolling_window(a: np.ndarray, w: int) -> np.ndarray:
     if _rollingWindowImpl is None:
         from .numba import njit
 
-        _rollingWindowImpl = njit(cache=True)(_rolling_window_kernel)
+        _rollingWindowImpl = njit(cache=True, nogil=True)(_rolling_window_kernel)
     return np.asarray(_rollingWindowImpl(a, w))

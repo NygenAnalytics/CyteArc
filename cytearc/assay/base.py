@@ -1135,6 +1135,7 @@ class Assay:
                 n_bins=effective_bins,
                 smooth=smoothen,
                 z_scale=z_scale,
+                nthreads=self.nthreads,
             )
             if min_cells:
                 batch_valid &= np.count_nonzero(values > 0.0, axis=1) >= min_cells

@@ -97,21 +97,65 @@ def aggregate_feature_profiles(
     n_bins: int,
     smooth: bool,
     z_scale: bool,
+    nthreads: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Order, smooth, filter, and bin normalized feature profiles.
 
     ``values`` is cells by features and is not modified. Besides the input,
     the calculation holds at most :data:`AGGREGATION_SCRATCH_ITEMSIZE` bytes
-    per value, because smoothing and scaling reuse one ordered copy.
+    per value, because smoothing and scaling reuse one ordered copy. The
+    features are divided among ``nthreads`` threads, whose number does not
+    change the result.
     """
     values = np.asarray(values, dtype=float)
+    feature_indices = np.asarray(feature_indices)
+    n_features = values.shape[1]
+    # NumPy adds up several columns row by row but a single one pairwise, which
+    # rounds differently, so each thread takes at least two.
+    n_parts = max(1, min(int(nthreads), n_features // 2))
+    edges = [n_features * part // n_parts for part in range(n_parts + 1)]
+
+    def profiles(first: int, stop: int) -> tuple[np.ndarray, np.ndarray]:
+        return _binned_profiles(
+            values[:, first:stop],
+            ordering_indices,
+            feature_indices[first:stop],
+            min_expression=min_expression,
+            window_size=window_size,
+            n_bins=n_bins,
+            smooth=smooth,
+            z_scale=z_scale,
+        )
+
+    if n_parts == 1:
+        return profiles(0, n_features)
+    with ThreadPoolExecutor(n_parts, thread_name_prefix="cytearc-profiles") as pool:
+        parts = list(pool.map(profiles, edges[:-1], edges[1:]))
+    return (
+        np.concatenate([binned for binned, _ in parts]),
+        np.concatenate([valid for _, valid in parts]),
+    )
+
+
+def _binned_profiles(
+    values: np.ndarray,
+    ordering_indices: np.ndarray,
+    feature_indices: np.ndarray,
+    *,
+    min_expression: float,
+    window_size: int,
+    n_bins: int,
+    smooth: bool,
+    z_scale: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the profiles of :func:`aggregate_feature_profiles`, and which features pass its filter."""
     mean_expression = values.mean(axis=0)
     # Fancy indexing returns a new C-order array, which can be updated in
     # place and gives the column reductions a fixed summation order.
     ordered = np.ascontiguousarray(values[ordering_indices])
     finite_columns = np.isfinite(ordered).all(axis=0)
     if not finite_columns.all():
-        invalid_columns = np.asarray(feature_indices)[~finite_columns]
+        invalid_columns = feature_indices[~finite_columns]
         raise ValueError(
             f"Normalized features contain non-finite values: {invalid_columns.tolist()}"
         )
