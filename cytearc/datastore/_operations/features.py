@@ -165,7 +165,7 @@ from ...utils.arrays import (
     sort_categories,
 )
 from ...utils.logging import logger
-from ...utils.memory_budget import MemoryBudgetError
+from ...utils.memory_budget import MemoryBudgetError, MemoryLedger
 from ...utils.numba import numba_threads
 from ...utils.warnings import warn
 from .enrichment_store import (
@@ -3357,6 +3357,8 @@ class _FeatureOperationsMixin(_FeatureOperationsBase):
         source: ArtifactRef | str,
         expected_selection: ArtifactRef | None,
         live_idx: NDArray[np.int64] | None,
+        *,
+        ledger: MemoryLedger | None = None,
     ) -> tuple[
         NDArray[Any] | pd.Categorical,
         ArtifactRef | None,
@@ -3364,6 +3366,8 @@ class _FeatureOperationsMixin(_FeatureOperationsBase):
         NDArray[np.bool_],
     ]:
         """Read the cells of a grouping, for ``compare.compute_bulk`` and what reads groups as it does.
+
+        With ``ledger``, the labels are read within it and stay charged.
 
         Returns:
             The cells' labels, their selection, or None for the cells of the
@@ -3380,7 +3384,9 @@ class _FeatureOperationsMixin(_FeatureOperationsBase):
         else:
             raise TypeError("groups must be an ArtifactRef or column name")
         if live_idx is not None and isinstance(source, str):
-            labels = read_metadata_label_rows(self.cells, source, live_idx)
+            labels = read_metadata_label_rows(
+                self.cells, source, live_idx, ledger=ledger
+            )
             if not isinstance(labels, pd.Categorical):
                 labels = np.asarray(labels)
             missing = read_metadata_missing_rows(self.cells, source, live_idx)
@@ -3392,6 +3398,7 @@ class _FeatureOperationsMixin(_FeatureOperationsBase):
             grouping,
             cell_selection=expected_selection,
             categorical=True,
+            ledger=ledger,
         )
         valid = valid_category_mask(
             resolved.labels,

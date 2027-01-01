@@ -678,7 +678,10 @@ class _RegulonOperationsMixin(_RegulonOperationsBase):
         group's depth, as Pearson's chi-squared test does. The noise of a cell
         grows with its depth and with the gene's own burstiness, so neither
         groups of few counts nor bursty genes pass for a pattern, and a single
-        cell with many counts never makes a gene vary.
+        cell with many counts never makes a gene vary. The counts of a cell with
+        more than three times the median total are scaled down to that total, so
+        a few deep cells, such as those of plates among droplets, do not decide
+        the result.
 
         Groups that are made from the same counts, such as metacells, follow a
         little of the genes' noise. In cells without any structure, 1 to 5 in
@@ -716,12 +719,15 @@ class _RegulonOperationsMixin(_RegulonOperationsBase):
                 values, or ``fdr`` or ``min_cell_fraction`` is not a number.
             ValueError: If ``fdr`` or ``min_cell_fraction`` is out of range, or
                 there are not two groups, or no group holds two cells.
+            MemoryBudgetError: If the memory budget cannot hold the cells'
+                labels, or the sums of a range of genes for each group.
             UnmeasuredCellsError: If the assay did not measure a cell that is read.
         """
         from ...assay.hvg_statistics import cell_totals
         from ...features.group_variation import group_variation
         from ...features.statistical import adjust_pvalues
         from ...metadata.membership import leave_out_unmeasured_features
+        from ...metadata.selection import category_codes
         from ...quality_control.cell_calling import validated_fdr
 
         fdr = validated_fdr(fdr)
@@ -741,11 +747,16 @@ class _RegulonOperationsMixin(_RegulonOperationsBase):
             if isinstance(groups, str) and cell_selection is None
             else None
         )
-        labels, _selection, cell_idx, labeled = cast(Any, self)._bulk_group_labels(
-            groups, cell_selection, live_idx
+        ledger = MemoryLedger(
+            self.memoryBytes, "Testing which genes vary", codec_threads=self.nthreads
         )
-        codes, names = pd.factorize(labels[labeled])
-        cell_idx = cell_idx[labeled]
+        labels, _selection, cell_idx, labeled = cast(Any, self)._bulk_group_labels(
+            groups, cell_selection, live_idx, ledger=ledger
+        )
+        codes, names = category_codes(labels, ~labeled, ledger=ledger)
+        # The test holds the cells' codes, and no labels.
+        del labels, live_idx
+        codes, cell_idx = codes[labeled], cell_idx[labeled]
         if len(names) < 2 or len(names) == len(codes):
             raise ValueError(
                 "regulons.varying_genes compares the variation between groups of cells "
@@ -771,7 +782,7 @@ class _RegulonOperationsMixin(_RegulonOperationsBase):
         detected, p_values = group_variation(
             cast(zarr.Array, assay.rawDataT),
             cell_idx,
-            codes.astype(np.int64, copy=False),
+            codes,
             len(names),
             cell_totals(assay, cell_idx, measured),
             resources=self.resources,

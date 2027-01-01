@@ -1,5 +1,7 @@
 """Tests of the test for genes that vary between groups of cells more than noise explains."""
 
+import tracemalloc
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -10,7 +12,7 @@ from cytearc.features import group_variation
 from cytearc.storage.budget import ResourceBudget
 from cytearc.storage.count_matrix import CountMatrixPolicy
 from cytearc.utils.memory_budget import MemoryBudgetError
-from tests.memory_helpers import climb_refusals
+from tests.memory_helpers import climb_refusals, held_within_charge, traced_reruns
 from tests.storage_helpers import by_cell_id, write_count_store
 
 N_GROUPS = 24
@@ -124,40 +126,57 @@ def test_cells_shuffled_between_groups_give_no_varying_genes(simulated):
     assert table["p_value"].median() == pytest.approx(0.5, abs=0.05)
 
 
+def _counted_depths(totals):
+    """The depth that each cell counts for: its total, and no more than three times the median."""
+    return np.minimum(totals, 3 * np.median(totals))
+
+
 def _moments(counts, groups, totals):
-    """The sums that the test keeps, and the moments that it computes from them."""
+    """The moments that the test computes from the sums that it keeps."""
     n_groups = groups.max() + 1
+    depths = _counted_depths(totals)
+    scales = depths / totals
     sums = np.zeros((counts.shape[1], n_groups, 3))
     detected = np.zeros(counts.shape[1], dtype=np.int64)
     by_gene = np.ascontiguousarray(counts.T)
     cells = np.arange(len(counts))
-    group_variation._add_counts(by_gene, cells, groups, totals, sums, detected)
+    group_variation._add_counts(by_gene, cells, groups, scales, depths, sums, detected)
     np.testing.assert_array_equal(detected, (counts > 0).sum(axis=0))
-    depths = np.array(
-        [np.bincount(groups, totals**power, n_groups) for power in range(1, 7)]
-    ).T
-    return sums, depths, group_variation._variation_moments(sums, depths)
+    noise = depths * scales
+    of_cells = [
+        depths,
+        depths**2,
+        noise,
+        noise * depths,
+        depths**3,
+        noise**2,
+        noise * depths**2,
+        depths**4,
+    ]
+    table = np.array([np.bincount(groups, v, n_groups) for v in of_cells]).T
+    return group_variation._variation_moments(sums, table)
 
 
 def _pair_statistic(counts, groups, totals):
     """The statistic of each gene from its definition, over every pair of cells of a group."""
-    sums, depths, _ = _moments(counts, groups, totals)
+    depths = _counted_depths(totals)
+    scales = depths / totals
     same = (groups[:, None] == groups) & ~np.eye(len(groups), dtype=bool)
     statistics = []
-    for gene, gene_sums in zip(counts.T, sums, strict=True):
-        rate = gene.sum() / totals.sum()
-        counted = min(rate, ((gene - rate * totals) ** 2).sum() / totals.sum())
-        bursts = group_variation._burstiness(gene_sums, depths, rate, counted)
-        variance = counted * totals + bursts * totals**2
+    for gene in (counts * scales[:, None]).T:
+        rate = gene.sum() / depths.sum()
+        excess = gene - rate * depths
+        noise = (excess**2).sum()
+        # The variance of a count is in proportion to the total, and its square
+        # root to the scale.
+        counting = scales**2 * totals
+        bursts = max(0.0, noise - rate * counting.sum()) / (depths**2).sum()
+        variance = min(rate, noise / counting.sum()) * counting + bursts * depths**2
         group_variance = np.bincount(groups, variance)[groups]
-        # The rate of best fit weighs the cells of each group alike.
-        weight = np.bincount(groups, totals)[groups] / group_variance
-        weight /= (weight * totals).sum()
-        excess = gene - (weight * gene).sum() * totals
         # The mean product of two cells, since the rate comes from the cells.
-        shared = np.outer(weight * variance, totals)
-        rate_variance = (weight**2 * variance).sum()
-        mean = rate_variance * np.outer(totals, totals) - shared - shared.T
+        shared = np.outer(variance, depths) / depths.sum()
+        rate_variance = variance.sum() / depths.sum() ** 2
+        mean = rate_variance * np.outer(depths, depths) - shared - shared.T
         statistics.append(
             (same * (np.outer(excess, excess) - mean) / group_variance).sum()
         )
@@ -223,13 +242,23 @@ def test_p_values_agree_with_shuffled_cells(alike_cells):
     )
 
 
-def _droplets_beside_plates(rng, n_genes, burstiness, n_deep=120):
-    """Genes without a pattern in groups of 30 cells: 600 shallow ones, and others about a hundred times as deep."""
-    totals = np.r_[rng.lognormal(9, 0.4, 600), rng.lognormal(13.5, 0.8, n_deep)]
-    rates = 10 ** rng.uniform(-5, -3.3, n_genes)
-    bursts = rng.gamma(1 / burstiness, burstiness, size=(len(totals), n_genes))
+def _droplets_beside_plates(rng, n_genes, burstiness, level_of_plates=1.0):
+    """Counts in 20 groups of shallow cells and four of cells about a hundred times as deep."""
+    totals = np.r_[rng.lognormal(9, 0.4, 600), rng.lognormal(13.5, 0.8, 120)]
+    rates = 10 ** rng.uniform(-5, -3.3, n_genes) * np.ones((720, 1))
+    rates[600:] *= level_of_plates
+    bursts = rng.gamma(1 / burstiness, burstiness, size=(720, n_genes))
     counts = rng.poisson(totals[:, None] * rates * bursts)
-    return counts.astype(float), np.arange(len(totals)) // 30, totals, rates
+    return counts.astype(float), np.arange(720) // 30, totals
+
+
+def _write_with_totals(path, counts, totals, groups):
+    """A store of these genes, with one more gene whose counts make up the totals."""
+    rest = np.maximum(0, totals - counts.sum(axis=1)).round()[:, None]
+    write_count_store(str(path), {"RNA": np.hstack([counts, rest])}, "uint32")
+    store = _open(path)
+    _label(store, groups)
+    return store
 
 
 @pytest.mark.parametrize("design", ["alike", "uneven"])
@@ -239,66 +268,42 @@ def test_the_statistic_leaves_out_each_cells_own_square(alike_cells, design):
         totals = counts.sum(axis=1).astype(float)
     else:
         rng = np.random.default_rng(4)
-        counts, groups, totals, _ = _droplets_beside_plates(rng, 40, 1.5)
+        counts, groups, totals = _droplets_beside_plates(rng, 40, 1.5)
 
-    statistic, variance, _, _ = _moments(counts, groups, totals)[2].T
+    statistic, variance, _, _ = _moments(counts, groups, totals).T
 
     np.testing.assert_allclose(
         statistic, _pair_statistic(counts, groups, totals), rtol=1e-7, atol=1e-7
     )
     # The degrees of freedom are one below the number of groups, less what small
-    # groups and single deep cells lack.
+    # groups lack.
     freedom = 8 if design == "alike" else 23
-    assert np.all((variance > 1.4 * freedom) & (variance < 2 * freedom))
-
-
-def test_the_burstiness_of_a_gene_is_found_from_cells_of_any_depth():
-    rng = np.random.default_rng(9)
-    counts, groups, totals, rates = _droplets_beside_plates(rng, 300, 0.8, n_deep=30)
-    sums, depths, _ = _moments(counts, groups, totals)
-    noise = ((counts - totals[:, None] * rates) ** 2).sum(axis=0)
-    # All cells together tell what the deepest of them do.
-    together = (noise - counts.sum(axis=0)) / (totals**2).sum() / rates**2
-
-    found = np.array(
-        [
-            group_variation._burstiness(of_gene, depths, rate, rate) / rate**2
-            for of_gene, rate in zip(sums, rates, strict=True)
-        ]
-    )
-
-    assert np.median(found) == pytest.approx(0.8, rel=0.06)
-    error = np.median(np.abs(found - 0.8))
-    assert error < 0.65 * np.median(np.abs(together - 0.8))
+    assert np.all((variance > 1.5 * freedom) & (variance < 2.3 * freedom))
 
 
 @pytest.mark.parametrize("burstiness", [0.01, 1.5])
 def test_the_moments_are_those_of_counts_without_a_pattern(burstiness):
     rng = np.random.default_rng(12)
-    counts, groups, totals, _ = _droplets_beside_plates(rng, 3000, burstiness)
+    counts, groups, totals = _droplets_beside_plates(rng, 3000, burstiness)
 
-    statistic, variance, normal, whole = _moments(counts, groups, totals)[2].T
+    statistic, variance, normal, whole = _moments(counts, groups, totals).T
 
     standard = statistic / np.sqrt(variance)
     assert abs(standard.mean()) < 0.08
-    assert standard.var() == pytest.approx(1, abs=0.15)
-    expected = np.median(whole / variance**1.5)
-    assert np.median(normal / variance**1.5) < expected < 1
-    clipped = np.clip(standard, -4, 4)
-    assert (clipped**3).mean() == pytest.approx(expected, abs=0.25)
+    assert standard.var() == pytest.approx(1, abs=0.1)
+    # Groups of few counts are skewed, more so than normal noise makes them.
+    expected = (whole / variance**1.5).mean()
+    assert 8 / np.sqrt(8 * 23) < (normal / variance**1.5).mean() < expected
+    assert (standard**3).mean() == pytest.approx(expected, abs=0.35)
 
 
 @pytest.mark.parametrize("burstiness", [0.01, 0.5, 2])
 def test_cells_of_very_different_depth_give_no_pattern(tmp_path, burstiness):
     rng = np.random.default_rng(9)
-    counts, groups, totals, _ = _droplets_beside_plates(rng, 1500, burstiness)
-    # Counts of other genes make up the totals.
-    rest = np.maximum(0, totals - counts.sum(axis=1)).round()[:, None]
-    path = tmp_path / "depths.zarr"
-    write_count_store(str(path), {"RNA": np.hstack([counts, rest])}, "uint32")
-    store = _open(path)
+    counts, groups, totals = _droplets_beside_plates(rng, 1500, burstiness)
+    store = _write_with_totals(tmp_path / "depths.zarr", counts, totals, groups)
 
-    table = store.regulons.varying_genes(_label(store, groups)).iloc[:1500]
+    table = store.regulons.varying_genes("group").iloc[:1500]
 
     tested = table["p_value"].dropna()
     assert len(tested) > 1000
@@ -307,31 +312,70 @@ def test_cells_of_very_different_depth_give_no_pattern(tmp_path, burstiness):
     assert table["varies"].sum() <= 2
 
 
+def test_genes_of_the_deep_cells_alone_vary_only_where_these_have_groups(tmp_path):
+    rng = np.random.default_rng(10)
+    level = rng.choice([0.15, 6], 600)
+    counts, groups, totals = _droplets_beside_plates(rng, 600, 1, level)
+    store = _write_with_totals(tmp_path / "levels.zarr", counts, totals, groups)
+
+    apart = store.regulons.varying_genes("group").iloc[:600]
+    _label(store, rng.permutation(groups), "shuffled")
+    shuffled = store.regulons.varying_genes("shuffled").iloc[:600]
+
+    assert apart["varies"].sum() > 300
+    assert (shuffled["p_value"] <= 0.01).mean() < 0.03
+    # A single gene passes in about one of 40 such sets.
+    assert shuffled["varies"].sum() <= 1
+
+
 def test_single_cells_with_many_counts_give_no_pattern_at_any_depth(tmp_path):
     rng = np.random.default_rng(14)
     groups = np.arange(900) // 30
     depth = rng.lognormal(0, 1, 30)[groups] * rng.lognormal(0, 0.3, 900)
     counts = rng.poisson(depth[:, None] * rng.uniform(0.02, 0.3, 400))
     counts[rng.integers(0, 900, 400), np.arange(400)] += rng.integers(20, 2000, 400)
-    rest = rng.poisson(3000 * depth)[:, None]
-    path = tmp_path / "lone.zarr"
-    write_count_store(str(path), {"RNA": np.hstack([counts, rest])}, "uint32")
-    store = _open(path)
+    store = _write_with_totals(tmp_path / "lone.zarr", counts, 3000 * depth, groups)
 
-    table = store.regulons.varying_genes(_label(store, groups)).iloc[:400]
+    table = store.regulons.varying_genes("group").iloc[:400]
 
     assert (table["p_value"] <= 0.05).mean() < 0.02
     assert not table["varies"].any()
 
 
-def test_one_group_with_counts_leaves_nothing_to_compare(tmp_path):
-    counts = np.random.default_rng(1).poisson(2, size=(40, 30))
-    counts[20:] = 0
-    path = tmp_path / "half.zarr"
+def test_cells_in_groups_of_their_own_change_little(tmp_path):
+    # A group of one cell holds no pair of cells, so it says nothing about what
+    # the cells of a group share.
+    rng = np.random.default_rng(17)
+    groups = np.r_[np.arange(1200) // 30, 40 + np.arange(400)]
+    fold = np.ones((440, 1000))
+    for gene in range(200):
+        fold[rng.choice(40, 4, replace=False), gene] = 4
+    rates = np.exp(rng.normal(np.log(0.08), 1, 1000)) * fold[groups]
+    depth = rng.lognormal(0, 0.4, 1600)[:, None]
+    counts = rng.poisson(depth * rates * rng.gamma(2, 0.5, size=(1600, 1000)))
+    path = tmp_path / "single.zarr"
     write_count_store(str(path), {"RNA": counts}, "uint16")
     store = _open(path)
 
-    table = store.regulons.varying_genes(_label(store, np.arange(40) // 20))
+    both = store.regulons.varying_genes(_label(store, groups))["varies"]
+    names = np.where(groups < 40, groups.astype(str), "")
+    large = store.regulons.varying_genes(_label(store, names, "large"))["varies"]
+
+    assert large[:200].sum() > 100
+    assert both[:200].sum() > 0.9 * large[:200].sum()
+    assert both[200:].sum() <= 4 and large[200:].sum() <= 4
+
+
+@pytest.mark.parametrize("empty", [20, 40])
+def test_one_group_with_counts_leaves_nothing_to_compare(tmp_path, empty):
+    counts = np.random.default_rng(1).poisson(2, size=(40, 30))
+    counts[40 - empty :] = 0
+    path = tmp_path / "half.zarr"
+    write_count_store(str(path), {"RNA": counts}, "uint16")
+    store = _open(path)
+    _label(store, np.arange(40) // 20)
+
+    table = store.regulons.varying_genes("group", min_cell_fraction=0)
 
     assert table["p_value"].tolist() == [1] * 30
 
@@ -489,14 +533,16 @@ def test_cells_without_counts_change_nothing(simulated, table, tmp_path):
 
 
 def test_a_gene_in_proportion_to_the_totals_does_not_vary(tmp_path):
-    counts = np.repeat(np.arange(1, 41)[:, None] * 7, 3, axis=1)
+    # What is left of their differences is rounding, which is not noise.
+    depth = np.r_[np.arange(1, 37), 150, 230, 310, 410]
+    counts = depth[:, None] * np.array([1, 3, 6, 11, 29, 31])
     path = tmp_path / "even.zarr"
     write_count_store(str(path), {"RNA": counts}, "uint16")
     store = _open(path)
 
-    table = store.regulons.varying_genes(_label(store, np.arange(40) // 20))
+    table = store.regulons.varying_genes(_label(store, np.arange(40) % 8))
 
-    assert table["p_value"].tolist() == [1, 1, 1]
+    assert table["p_value"].tolist() == [1] * 6
 
 
 @pytest.mark.parametrize(
@@ -556,3 +602,36 @@ def test_a_small_memory_budget_is_refused_and_named(simulated, table):
     assert refusals and all(isinstance(e, MemoryBudgetError) for e in refusals)
     tested = table["p_value"].notna().to_numpy()
     np.testing.assert_allclose(p_values[tested], table["p_value"][tested], rtol=1e-9)
+
+
+@pytest.mark.parametrize("kind", ["text", "category", "number"])
+def test_the_labels_of_the_cells_count_toward_the_memory_budget(tmp_path, kind):
+    n_cells = 60_000
+    rng = np.random.default_rng(0)
+    counts = rng.poisson(0.5, size=(n_cells, 6)).astype(np.uint16)
+    path = tmp_path / "cells.zarr"
+    policy = CountMatrixPolicy(unitBytes=200_000, chunkBytes=50_000)
+    write_count_store(str(path), {"RNA": counts}, "uint16", policy=policy)
+    groups = rng.integers(0, 20, n_cells)
+    names = np.array([f"donor {g} of a study with long names of cells" for g in groups])
+    labels = {"text": names, "category": pd.Categorical(names), "number": groups}
+    store = _open(path)
+    store.cells.insert("group", by_cell_id(store.cells, labels[kind]), overwrite=True)
+
+    budgets = []
+
+    def run(budget: int) -> pd.DataFrame:
+        budgets.append(budget)
+        limited = _open(path, mem_budget=budget, nthreads=1)
+        return limited.regulons.varying_genes("group")
+
+    def held() -> int:
+        before, _ = tracemalloc.get_traced_memory()
+        run(budgets[-1])
+        return tracemalloc.get_traced_memory()[1] - before
+
+    _, table = climb_refusals(run, start=1024**2)
+
+    assert len(budgets) > 1
+    assert held_within_charge(min(traced_reruns(held)), budgets[-1])
+    pd.testing.assert_frame_equal(table, store.regulons.varying_genes("group"))
