@@ -123,6 +123,22 @@ class LeidenArguments(OperationArguments):
 
 
 @dataclass(frozen=True, slots=True)
+class MetacellArguments(OperationArguments):
+    operation: ClassVar[str] = "find_metacells"
+    artifact_kind: ClassVar[str] = "cluster_labels"
+    # The Leiden resolution that the search found, and the number and median
+    # size of the groups that it gives.
+    diagnostics: ClassVar[tuple[str, ...]] = ("resolution", "metacells", "medianCells")
+    call: ClassVar[str | None] = "ds.clusters.metacells"
+
+    graph: ArtifactRef = artifact_input()
+    cells_per_metacell: int = parameter()
+    max_metacells: int = parameter()
+    random_seed: int = parameter()
+    invalidate_cache: bool = execution()
+
+
+@dataclass(frozen=True, slots=True)
 class DoubletScoreArguments(OperationArguments):
     operation: ClassVar[str] = "run_doublet_detection"
     artifact_kind: ClassVar[str] = "doublet_score"

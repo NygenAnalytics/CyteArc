@@ -40,9 +40,7 @@ gene programs. Docs: <https://docs.nygen.io/CyteArc/tutorials/regulons>,
   `motif_annotations(motifs)` annotates JASPAR or MEME motifs by name (upper-cased, dimers split);
   a cisTarget `.tbl` uses its own IDs (`jaspar__MA0080.6`) and gives an empty table for JASPAR
   scans. `binding_cistromes({"SPI1": "peaks.narrowPeak"}, peak_ids)` for CUT&RUN/ChIP peaks.
-- Metacells: `ds.regulons.profiles(groups, from_assay=...)` gives groups x features log counts per
-  million, genes named by name and peaks by id. Group with a fine Leiden clustering
-  (`resolution=15` gave 117 metacells for about 2,600 PBMCs).
+- Metacells: `ds.clusters.metacells(graph)` groups similar cells, about 30 in each, by searching for the Leiden resolution that gives that size, with at most `max_metacells` groups; `ds.artifacts.inspect(metacells).diagnostics` gives the `resolution`, the number of `metacells` and `medianCells`. `ds.regulons.profiles(metacells, from_assay=...)` gives metacells x features log counts, genes named by name and peaks by id. `size_factor="median"` adds one count at the metacells' median depth before the logarithm, which suits small groups, where the default, log counts per million, makes genes with few counts jump between zero and a high value.
 - Gene programs: `gene_programs(rna[genes])`; `program_regulators(programs, database, annotations,
   profiles=rna)` runs cisTarget on each program and correlates each factor's expression with it;
   `set_overlaps(programs, regulons, genes)` relates programs to regulons.
@@ -101,9 +99,9 @@ spi1 = ds.scores.chromvar(binding, cells, from_assay="ATAC", features=peaks,
 ### Gene programs and region-to-gene links (multiome)
 
 ```python
-metacells = ds.clusters.leiden(run["connectivity_map"], resolution=15)
-rna = ds.regulons.profiles(metacells, from_assay="RNA")
-atac = ds.regulons.profiles(metacells, from_assay="ATAC")
+metacells = ds.clusters.metacells(run["connectivity_map"])  # about 30 cells each
+rna = ds.regulons.profiles(metacells, from_assay="RNA", size_factor="median")
+atac = ds.regulons.profiles(metacells, from_assay="ATAC", size_factor="median")
 names = np.asarray(ds.RNA.feats.fetch_all("names")).astype(str)
 variable = np.asarray(run.features.fetch_all("highly_variable_features"), dtype=bool)
 genes = [gene for gene in names[variable] if gene in rna.columns]

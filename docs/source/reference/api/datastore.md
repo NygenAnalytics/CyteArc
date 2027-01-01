@@ -167,11 +167,13 @@ backend is part of the artifact identity: a clustering saved with `"igraph"`, th
 earlier releases, is reused only by a call that passes `backend="igraph"`, and reusing it does not
 need the packages.
 
+`clusters.metacells(graph)` groups similar cells into metacells of about 30 cells, whose summed counts average out the noise of single cells. `regulons.profiles` sums them for gene programs and region-to-gene links. The groups are Leiden clusters, and the call finds the resolution that gives their size: a median of `cells_per_metacell` cells. With a fixed resolution, the groups would grow with the number of cells. `max_metacells` limits their number, so on large data the groups hold as many cells as that takes. The call returns a `cluster_labels` artifact, whose diagnostics, `ds.artifacts.inspect(ref).diagnostics`, hold the `resolution` found, the number of `metacells` and their median size, `medianCells`.
+
 `clusters.connectivity(graph, groups)` sums the graph's weight between each pair of clusters and returns the tables that `plots.cluster_connectivity` draws, without a layout or a figure, as a {py:class}`~cytearc.clustering.connectivity.ClusterConnectivity`: `nodes` holds each cluster's cells and incident weight, and `edges` each pair's `rawWeight` and `normalizedWeight`. It needs no plotting dependencies and saves nothing, so a diagnostic can call it once per clustering, such as each Leiden resolution. `groups` is a clustering or another categorical cell artifact, read for the graph's cells as the plot reads it, or a cell metadata column read over the graph's cells. Its filters keep every pair by default, while the plot's `minimum_edge_weight` defaults to 0.02; pass the plot's filters to get the edges it draws.
 
 ```{eval-rst}
 .. autoclass:: cytearc.datastore.namespaces.ClustersAccessor
-    :members: leiden, paris, load_paris, membership_strength, relabel_by_overlap, connectivity
+    :members: leiden, metacells, paris, load_paris, membership_strength, relabel_by_overlap, connectivity
 ```
 
 ### `ds.markers`

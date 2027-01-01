@@ -673,6 +673,10 @@ _CONTRACTS = (
         model_only=_classified("algorithm_policy", "edge_weighting"),
     ),
     OperationContract(
+        ClustersAccessor.metacells,
+        metadata_arguments.MetacellArguments,
+    ),
+    OperationContract(
         MarkersAccessor.search,
         metadata_arguments.MarkerTableArguments,
         constructor=_FeatureOperationsMixin._run_marker_search_artifact,

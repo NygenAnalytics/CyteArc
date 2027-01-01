@@ -310,6 +310,50 @@ def test_profiles_are_log_cpm_of_each_groups_summed_counts(store_path):
     np.testing.assert_allclose(profiles.to_numpy(), expected)
 
 
+def test_profiles_scale_counts_to_the_size_factor(store_path):
+    store = _open(store_path)
+    groups = np.minimum(np.arange(N_CELLS) // 7, 3)
+    store.cells.insert("uneven", by_cell_id(store.cells, groups), overwrite=True)
+    counts = _counts().astype(np.float64)
+    sums = np.vstack([counts[groups == group].sum(axis=0) for group in range(4)])
+    totals = sums.sum(axis=1)
+    # An even number of groups of unequal totals, so that the median is none
+    # of them and differs from the mean.
+    median = np.sort(totals)[1:3].mean()
+    assert abs(median - totals.mean()) > 0.05 * median
+
+    def expected(total):
+        return np.log1p(sums / totals[:, None] * total)
+
+    for size_factor, total in (("median", median), (1e4, 1e4), (np.int64(500), 500)):
+        np.testing.assert_allclose(
+            store.regulons.profiles("uneven", size_factor=size_factor),
+            expected(total),
+            rtol=1e-12,
+        )
+    np.testing.assert_allclose(store.regulons.profiles("uneven"), expected(1e6))
+
+
+@pytest.mark.parametrize(
+    ("size_factor", "error", "message"),
+    [
+        ("mean", ValueError, "^size_factor must be 'median' or a number, not 'mean'$"),
+        (0, ValueError, "^size_factor must be positive$"),
+        (-1e4, ValueError, "^size_factor must be positive$"),
+        (np.inf, ValueError, "size_factor must be finite"),
+        (None, TypeError, "size_factor must be a real number"),
+        (True, TypeError, "size_factor must be a real number"),
+    ],
+)
+def test_profiles_refuse_an_unusable_size_factor(
+    store_path, size_factor, error, message
+):
+    store = _open(store_path)
+    # The size factor is checked before the groups are read.
+    with pytest.raises(error, match=message):
+        store.regulons.profiles("no such column", size_factor=size_factor)
+
+
 def test_grn_names_the_budget_of_its_matrix_and_links(store_path):
     from cytearc.utils.memory_budget import MemoryBudgetError
 

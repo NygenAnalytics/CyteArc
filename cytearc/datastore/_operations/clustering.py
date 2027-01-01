@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -11,7 +12,7 @@ from ...metadata.artifacts import (
     plan_cell_data_artifact,
     write_cell_data_artifact,
 )
-from ...metadata.arguments import LeidenArguments
+from ...metadata.arguments import LeidenArguments, MetacellArguments
 from ...storage.validation_scope import validation_scoped
 from ...storage.artifacts import (
     ArtifactRef,
@@ -26,18 +27,24 @@ from ...storage.artifact_writer import (
     reused_artifact_group,
 )
 from ...storage.arrays import create_zarr_dataset
+from ...storage.diagnostics import DiagnosticRule, warn_diagnostics
 from ...storage.types import as_zarr_array, as_zarr_group
 from ...storage.errors import ArtifactResolutionError
-from ...utils.arguments import bool_argument
+from ...utils.arguments import bool_argument, integer_argument
 from ...utils.logging import logger
 from ...utils.shutdown import shutdown_checkpoint
 
 if TYPE_CHECKING:
+    from scipy.sparse import csr_matrix
+
     from ...clustering.connectivity import ClusterConnectivity
     from ...clustering.paris_multiscale import ParisClusteringResult
     from .graph import _GraphOperationsMixin as _ClusteringOperationsBase
 else:
     _ClusteringOperationsBase = object
+
+# Metacells this many times finer or coarser than asked for bring a warning.
+_FAR_OFF_METACELLS = 1.25
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,6 +391,45 @@ class _ClusteringOperationsMixin(_ClusteringOperationsBase):
             n_cells=n_cells,
         )
 
+    def _load_leiden_graph(
+        self,
+        graph: ArtifactRef,
+        *,
+        symmetric: bool,
+        upper_only: bool,
+        native: bool,
+        held_bytes: int,
+        work: str,
+    ) -> "csr_matrix":
+        """Load a graph to cluster with Leiden, once the memory budget holds both.
+
+        ``native`` counts what CyteArc's own backend takes, and ``held_bytes``
+        what the caller holds beside a clustering.
+        """
+        from ...clustering.leiden import native_leiden_peak_bytes
+
+        # The native backend partitions W + W^T, which has the entries of a
+        # symmetrized graph and at most twice those of another. The GPL
+        # backends' own memory is not counted.
+        union_factor = 1 if symmetric and not upper_only else 2
+        self._require_graph_load_budget(
+            graph,
+            symmetric=symmetric,
+            upper_only=upper_only,
+            held_bytes=held_bytes,
+            working_bytes=lambda cells, load: (
+                native_leiden_peak_bytes(cells, union_factor * load.maxEntries)
+                if native
+                else 0
+            ),
+            work=work,
+        )
+        graph_matrix = self._load_graph_artifact(
+            graph, symmetric=symmetric, upper_only=upper_only, use_k=None
+        )
+        shutdown_checkpoint()
+        return graph_matrix
+
     def _run_leiden_artifact(
         self,
         graph: ArtifactRef,
@@ -427,7 +473,7 @@ class _ClusteringOperationsMixin(_ClusteringOperationsBase):
                 opened with ``zarr_mode='r+'``. The check runs before the graph
                 is read.
         """
-        from ...clustering.leiden import leiden_membership, native_leiden_peak_bytes
+        from ...clustering.leiden import leiden_membership
 
         prepared = self._prepare_leiden_clustering(
             graph,
@@ -442,31 +488,14 @@ class _ClusteringOperationsMixin(_ClusteringOperationsBase):
             logger.info("Reused Leiden clustering artifact")
             return prepared.planned.ref
         self._require_writable(LeidenArguments.operation)
-        # The native backend partitions W + W^T, which has the entries of a
-        # symmetrized graph and at most twice those of another. The GPL
-        # backends' own memory is not counted.
-        union_factor = (
-            1 if prepared.symmetric_graph and not prepared.graph_upper_only else 2
-        )
-        self._require_graph_load_budget(
+        graph_matrix = self._load_leiden_graph(
             prepared.graph,
             symmetric=prepared.symmetric_graph,
             upper_only=prepared.graph_upper_only,
+            native=prepared.backend == "cytearc",
             held_bytes=0,
-            working_bytes=lambda cells, load: (
-                native_leiden_peak_bytes(cells, union_factor * load.maxEntries)
-                if prepared.backend == "cytearc"
-                else 0
-            ),
             work="Leiden clustering",
         )
-        graph_matrix = self._load_graph_artifact(
-            prepared.graph,
-            symmetric=prepared.symmetric_graph,
-            upper_only=prepared.graph_upper_only,
-            use_k=None,
-        )
-        shutdown_checkpoint()
         membership = np.asarray(
             leiden_membership(
                 graph_matrix,
@@ -532,6 +561,149 @@ class _ClusteringOperationsMixin(_ClusteringOperationsBase):
             random_seed=random_seed,
             invalidate_cache=invalidate_cache,
         )
+
+    @validation_scoped
+    def _clusters_metacells(
+        self,
+        graph: ArtifactRef,
+        *,
+        cells_per_metacell: int = 30,
+        max_metacells: int = 6000,
+        random_seed: int = 4444,
+        invalidate_cache: bool = False,
+    ) -> ArtifactRef:
+        """Group similar cells into metacells of about a given size.
+
+        The counts of single cells are noisy, and summing them over a few
+        dozen similar cells averages the noise out. ``regulons.profiles`` sums
+        such groups, and gene programs and region-to-gene links compare genes
+        between them. Small groups keep more of the differences between cells,
+        and large ones more counts.
+
+        The groups are Leiden clusters. The resolution that gives a group size
+        depends on the number of cells and on the graph, so the call clusters
+        at a few resolutions until the median group holds about
+        ``cells_per_metacell`` cells. Where that takes more than
+        ``max_metacells`` groups, the groups grow until their number is just
+        below the limit.
+
+        Args:
+            graph: Connectivity map or integrated graph of the cells.
+            cells_per_metacell: The median number of cells of a group to aim
+                for, an integer of at least 2 and at most half of the cells.
+            max_metacells: The most groups, an integer of at least 2. It bounds
+                the memory and time of what compares the groups on large data:
+                with the defaults, on more than about 200,000 cells.
+            random_seed: Non-negative integer seed for the Leiden optimizer.
+            invalidate_cache: Force a new artifact.
+
+        Returns:
+            A ``cluster_labels`` artifact that numbers the groups from 1.
+            ``ds.artifacts.inspect(ref).diagnostics`` holds the ``resolution``
+            found, the number of ``metacells`` and their median size,
+            ``medianCells``.
+
+        Raises:
+            ValueError: If ``cells_per_metacell`` is more than half of the
+                cells, or the graph falls into more than ``max_metacells``
+                parts that no link joins.
+            MemoryError: If loading and clustering the graph exceed the memory
+                budget, before the graph is read.
+            PermissionError: If new labels are needed and the store is not
+                opened with ``zarr_mode='r+'``, before the graph is read.
+        """
+        from ...clustering.leiden import canonical_random_seed
+        from ...clustering.metacells import find_metacells, metacell_fineness
+
+        cells_per_metacell = integer_argument(
+            cells_per_metacell, "cells_per_metacell", minimum=2
+        )
+        max_metacells = integer_argument(max_metacells, "max_metacells", minimum=2)
+        random_seed = canonical_random_seed(random_seed)
+        invalidate_cache = bool_argument(invalidate_cache, "invalidate_cache")
+        _graph_loc, n_cells, _k = self._clustering_graph(graph)
+        arguments = MetacellArguments(
+            graph=graph,
+            cells_per_metacell=cells_per_metacell,
+            max_metacells=max_metacells,
+            random_seed=random_seed,
+            invalidate_cache=invalidate_cache,
+        )
+        record = arguments.to_record()
+        planned = plan_cell_data_artifact(
+            self.zw,
+            scope=graph.scope,
+            assay=graph.assay if graph.scope == "assay" else None,
+            kind=arguments.artifact_kind,
+            operation=arguments.operation,
+            parameters=record.parameters,
+            inputs=record.inputs,
+            execution_options=record.execution_options,
+            cell_selection=graph_cell_selection(self.zw, graph),
+            arrays={"values": ((n_cells,), "i")},
+            invalidate_cache=invalidate_cache,
+        )
+        if planned.reused:
+            logger.info("Reused metacells")
+        else:
+            self._require_writable(arguments.operation)
+            metacells = find_metacells(
+                self._load_leiden_graph(
+                    graph,
+                    symmetric=False,
+                    upper_only=False,
+                    native=True,
+                    # The labels of the best groups so far.
+                    held_bytes=8 * n_cells,
+                    work="Finding metacells",
+                ),
+                cells_per_metacell=cells_per_metacell,
+                max_metacells=max_metacells,
+                random_seed=random_seed,
+                nthreads=self.nthreads,
+            )
+            write_cell_data_artifact(
+                self.zw,
+                planned,
+                {"values": metacells.labels},
+                diagnostics={
+                    "resolution": metacells.resolution,
+                    "metacells": len(metacells.sizes),
+                    "medianCells": metacells.medianCells,
+                },
+            )
+            logger.info(
+                f"Stored {len(metacells.sizes)} metacells with a median of "
+                f"{metacells.medianCells:g} cells (Leiden resolution "
+                f"{metacells.resolution:.3g})"
+            )
+
+        def far_off(numbers: Mapping[str, Any]) -> bool:
+            fineness = metacell_fineness(
+                numbers["medianCells"],
+                numbers["metacells"],
+                cells_per_metacell=cells_per_metacell,
+                max_metacells=max_metacells,
+            )
+            return not 1 / _FAR_OFF_METACELLS <= fineness <= _FAR_OFF_METACELLS
+
+        warn_diagnostics(
+            arguments,
+            inspect_artifact(self.zw, planned.ref).diagnostics,
+            (
+                DiagnosticRule(
+                    "medianCells",
+                    applies=far_off,
+                    message=lambda numbers: (
+                        f"No Leiden clustering of the graph came near {cells_per_metacell} "
+                        f"cells per metacell within {max_metacells} metacells; the "
+                        f"nearest has {numbers['metacells']} metacells with a median of "
+                        f"{numbers['medianCells']:g} cells"
+                    ),
+                ),
+            ),
+        )
+        return planned.ref
 
     def _run_paris_artifact(
         self,

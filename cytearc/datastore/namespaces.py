@@ -135,6 +135,7 @@ class ClustersAccessor(_Accessor):
     __slots__ = ()
 
     leiden = _bind(_ClusteringOperationsMixin._clusters_leiden)
+    metacells = _bind(_ClusteringOperationsMixin._clusters_metacells)
     paris = _bind(_ClusteringOperationsMixin._clusters_paris)
     load_paris = _bind(_ClusteringOperationsMixin._clusters_load_paris)
     membership_strength = _bind(
