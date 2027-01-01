@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -7,6 +8,7 @@ import pandas as pd
 from ..matrix import ChunkedArray
 from ..storage.refs import ArtifactRef
 from ..utils.arrays import read_only_copy
+from .artifacts import CHANGE_STATISTICS
 from .curves import curve_values_at, project_onto_curve
 from .membership import BRANCH_POINT_COLUMNS
 
@@ -23,6 +25,27 @@ class _PseudotimeAggregationFeatureIdentity:
             raise ValueError("Frozen feature names and IDs must align")
         object.__setattr__(self, "names", read_only_copy(names))
         object.__setattr__(self, "ids", read_only_copy(ids))
+
+
+# What a table says of a feature whose profile was tested for a change.
+_CHANGE_STATUSES = np.array(["changes", "does not change", "not tested"], dtype=object)
+
+
+def change_columns(
+    statistics: Mapping[str, np.ndarray], changing: np.ndarray
+) -> dict[str, np.ndarray]:
+    """Return the columns of a table that say how each feature's profile changes.
+
+    ``statistics`` holds the saved arrays of ``artifacts.CHANGE_STATISTICS``,
+    whose p-value is NaN for a feature that was not tested, and ``changing``
+    marks the features whose profiles change.
+    """
+    untested = np.isnan(statistics["p_value"])
+    codes = np.where(changing, 0, np.where(untested, 2, 1))
+    return {
+        "status": _CHANGE_STATUSES[codes],
+        **{name: statistics[name] for name in CHANGE_STATISTICS},
+    }
 
 
 class _PseudotimeAggregationIdentityCarrier:
@@ -196,7 +219,37 @@ class PseudotimeMarkerResult:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class PseudotimeAggregationResult(_PseudotimeAggregationIdentityCarrier):
-    """Lazy pseudotime aggregation loaded from an immutable artifact."""
+    """Lazy pseudotime aggregation loaded from an immutable artifact.
+
+    ``data`` holds the smoothed profiles of the features that have a module,
+    features by bins, and ``feature_clusters`` their modules.
+
+    ``table`` has one row for every selected feature, in the order of the
+    selection, when ``n_clusters="auto"`` tested which features change along
+    pseudotime, and is None for a number of modules. Its columns are:
+
+    - ``feature_index``, ``feature_name`` and ``feature_id``.
+    - ``status``: ``"changes"`` or ``"does not change"``, at a false discovery
+      rate of 1%, or ``"not tested"`` for a feature whose mean expression is
+      at most ``min_exp``, or whose value is the same in every cell.
+    - ``mean_expression``: the mean of the normalized values over the scored
+      cells.
+    - ``p_value`` and ``p_value_adjusted``: the probability that noise alone
+      makes the profile vary as much, and that probability adjusted by
+      Benjamini-Hochberg over the tested features.
+    - ``log2_fold_change``: the log2 ratio of the highest to the lowest value
+      of the smoothed profile, which ``z_scale=False`` returns, after it is
+      drawn toward its mean by the share of its variance that noise explains.
+      It is 0 where noise explains all of it, and NaN for a profile that falls
+      below zero, such as one of Pearson residuals. With
+      ``log_transform=True`` the ratio is that of the values plus 1.
+    - ``peak_pseudotime``: the mean pseudotime of the cells in the bin where
+      the profile is highest.
+    - ``module``: the feature's module, missing for a feature without one.
+
+    The columns after ``mean_expression`` are NaN for features that were not
+    tested.
+    """
 
     ref: ArtifactRef
     data: ChunkedArray = field(repr=False)
@@ -206,6 +259,7 @@ class PseudotimeAggregationResult(_PseudotimeAggregationIdentityCarrier):
     cell_selection: ArtifactRef
     feature_selection: ArtifactRef
     pseudotime: ArtifactRef
+    table: pd.DataFrame | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if (
@@ -226,6 +280,10 @@ class PseudotimeAggregationResult(_PseudotimeAggregationIdentityCarrier):
             raise ValueError("Feature indices do not align with aggregation rows")
         if len(self.feature_clusters) != n_features:
             raise ValueError("Feature clusters do not align with aggregation rows")
+        if self.table is not None:
+            _require_table_columns(
+                self.table, _AGGREGATION_TABLE_COLUMNS, "Pseudotime-aggregation"
+            )
 
     def _attach_feature_identity(
         self,
@@ -264,6 +322,16 @@ class PseudotimeAggregationResult(_PseudotimeAggregationIdentityCarrier):
         return identity.ids
 
 
+_AGGREGATION_TABLE_COLUMNS = frozenset(
+    {
+        "feature_index",
+        "feature_name",
+        "feature_id",
+        "status",
+        *CHANGE_STATISTICS,
+        "module",
+    }
+)
 _LINEAGE_TABLE_COLUMNS = frozenset(
     {
         "feature_index",

@@ -2327,8 +2327,9 @@ def test_aggregation_finds_modules_of_the_features_that_change(
     from cytearc.storage.artifacts import artifact_group
     from cytearc.storage.selections import read_stored_selection_indices
 
+    # A quarter of the features have a lower mean than this one.
     ref = datastore.trajectory.aggregation(
-        pseudotime_scoring, features=detected_features, **_FOUND
+        pseudotime_scoring, features=detected_features, min_exp=0.02, **_FOUND
     )
 
     group = artifact_group(datastore.zw, ref)
@@ -2336,6 +2337,7 @@ def test_aggregation_finds_modules_of_the_features_that_change(
     data = np.asarray(group["data"][:])
     valid = np.asarray(group["valid_features"][:])
     modules = np.asarray(group["feature_clusters"][:])
+    table = datastore.trajectory.load_aggregation(ref).table
 
     # The same test from the raw counts: the bins are the means of rolling
     # means, and the covariance that noise gives them is written out from the
@@ -2366,12 +2368,14 @@ def test_aggregation_finds_modules_of_the_features_that_change(
             .mean()
             .to_numpy()[::-1]
         )
-        bins = np.stack([part.mean(0) for part in np.array_split(smooth, 20)])
-        return bins - bins.mean(0)
+        return np.stack([part.mean(0) for part in np.array_split(smooth, 20)])
 
     n_cells = len(cells)
     unit = binned(np.eye(n_cells))
-    scatters = np.square(binned(values)).sum(0)
+    unit -= unit.mean(0)
+    profiles = binned(values)
+    centers = profiles.mean(0)
+    scatters = np.square(profiles - centers).sum(0)
     halves = np.diff(values, axis=0) ** 2 / 2
     # The first and the last cell have one neighbor, the others two.
     variances = np.vstack([halves[:1], (halves[1:] + halves[:-1]) / 2, halves[-1:]])
@@ -2385,10 +2389,11 @@ def test_aggregation_finds_modules_of_the_features_that_change(
     noise = np.divide(noise, variances.sum(0), where=varied, out=np.zeros_like(noise))
     worth = np.stack([above[part].sum(0) for part in parts]) * n_cells
     worth = np.divide(worth, above.sum(0), where=varied, out=np.zeros_like(worth))
-    expressed = values.mean(0) > 1e-3
+    expressed = values.mean(0) > 0.02
     seen = np.count_nonzero(above, axis=0)
     left = np.flatnonzero(expressed & varied)
     p_values = np.ones(len(selected))
+    patterns = np.zeros(len(selected))
     groups = 0
     while len(left):
         # At least 200 features seen in the fewest cells share noise levels.
@@ -2409,17 +2414,47 @@ def test_aggregation_finds_modules_of_the_features_that_change(
         even = variances[:, group].sum(0) / (levels @ worth[:, group])
         degrees = square**3 / cube**2
         excess = scatters[group] / even - trace
+        patterns[group] = np.maximum(1 - even * trace / scatters[group], 0)
         p_values[group] = f_distribution.sf(
             np.maximum(1 + excess / np.sqrt(square * degrees), 0.0),
             degrees,
             2 * variances[:, group].sum(0) ** 2 / np.square(halves[:, group]).sum(0),
         )
     assert groups > 1
-    expected = np.zeros(len(selected), dtype=bool)
-    expected[expressed] = false_discovery_control(p_values[expressed]) <= 0.01
+    adjusted = np.full(len(selected), np.nan)
+    adjusted[expressed] = false_discovery_control(p_values[expressed])
+    expected = np.nan_to_num(adjusted, nan=1.0) <= 0.01
 
     np.testing.assert_array_equal(valid, expected)
-    assert 0 < valid.sum() < expressed.sum()
+    assert 0 < valid.sum() < expressed.sum() < 0.9 * len(selected)
+
+    # The table says the same of every selected feature.
+    np.testing.assert_array_equal(table["feature_index"], selected)
+    np.testing.assert_array_equal(
+        table["status"],
+        np.select([expected, expressed], ["changes", "does not change"], "not tested"),
+    )
+    np.testing.assert_allclose(table["mean_expression"], values.mean(0), rtol=1e-6)
+    shrunk = centers + patterns * (profiles - centers)
+    pseudotime = scored.values[scored.valid][order]
+    bins = np.array([pseudotime[part].mean() for part in parts])
+    folds = np.log2(shrunk.max(0) / shrunk.min(0))
+    # P-values are compared by their ratio, down to the smallest, and fold
+    # changes, which may be zero, by their difference.
+    for name, found, rtol, atol in (
+        ("p_value", p_values, 1e-3, 0.0),
+        ("p_value_adjusted", adjusted, 1e-3, 0.0),
+        ("log2_fold_change", folds, 0.0, 1e-5),
+        ("peak_pseudotime", bins[profiles.argmax(0)], 1e-9, 0.0),
+    ):
+        np.testing.assert_allclose(
+            table[name],
+            np.where(expressed, found, np.nan),
+            rtol=rtol,
+            atol=atol,
+            err_msg=name,
+        )
+
     np.testing.assert_array_equal(data[~valid], 0.0)
     np.testing.assert_array_equal(modules[~valid], -1)
     count = modules.max()
@@ -2454,11 +2489,159 @@ def test_found_modules_are_loaded_and_grouped_without_the_features_left_out(
         loaded.feature_indices, np.asarray(group["feature_indices"][:])[valid]
     )
     assert loaded.feature_clusters.min() == 1
+    # The table has a row for each of them all, and a module where they have one.
+    table = loaded.table
+    assert list(table.columns) == [
+        "feature_index",
+        "feature_name",
+        "feature_id",
+        "status",
+        "mean_expression",
+        "p_value",
+        "p_value_adjusted",
+        "log2_fold_change",
+        "peak_pseudotime",
+        "module",
+    ]
+    assert table["module"].dtype == "Int64"
+    np.testing.assert_array_equal(table["module"].notna(), valid)
+    kept = table[valid]
+    np.testing.assert_array_equal(kept["module"], loaded.feature_clusters)
+    np.testing.assert_array_equal(kept["feature_name"], loaded.feature_names)
+    np.testing.assert_array_equal(kept["feature_id"], loaded.feature_ids)
+    names, ids = (datastore.RNA.feats.fetch_all(name) for name in ("names", "ids"))
+    np.testing.assert_array_equal(table["feature_name"], names[table["feature_index"]])
+    np.testing.assert_array_equal(table["feature_id"], ids[table["feature_index"]])
+    # Each peak is where the profile that the result returns is highest.
+    peaks = np.asarray(loaded.data).argmax(1)
+    assert kept.groupby(peaks)["peak_pseudotime"].nunique().max() == 1
+    assert kept.groupby(peaks)["peak_pseudotime"].first().is_monotonic_increasing
     # The other tests share the store, which must not gain an assay.
     shutil.copytree(datastore.zarr_loc, tmp_path / "copy.zarr")
     copied = DataStore(str(tmp_path / "copy.zarr"), default_assay="RNA")
     copied.add_grouped_assay(ref, assay_label="FOUND_MODULES")
     assert copied.FOUND_MODULES.feats.N == loaded.feature_clusters.max()
+
+
+def test_what_draws_found_modules_is_charged_beside_their_table(
+    datastore, pseudotime_scoring, detected_features, pseudotime_aggregation
+):
+    from cytearc.storage.budget import ResourceBudget
+    from cytearc.utils.memory_budget import MemoryBudgetError
+
+    # Modules of the same features and profiles, whose number was found or
+    # given. Only the first have a table, which stays loaded while a drawing
+    # holds a gigabyte.
+    trajectory = datastore.trajectory
+    found = trajectory.aggregation(
+        pseudotime_scoring,
+        features=detected_features,
+        n_clusters="auto",
+        window_size=50,
+        chunk_size=10,
+    )
+    table = trajectory.load_aggregation(found).table
+    assert trajectory.load_aggregation(pseudotime_aggregation).table is None
+    whole = datastore.memoryBytes, datastore.resources
+    datastore.memoryBytes, datastore.resources = 1, ResourceBudget(1, 1)
+    needed = []
+    try:
+        for ref in (found, pseudotime_aggregation):
+            with pytest.raises(MemoryBudgetError) as refusal:
+                datastore._load_aggregation_with_pseudotime(
+                    ref, drawing_bytes=lambda *_sizes: 10**9
+                )
+            needed.append(refusal.value.needed_bytes)
+    finally:
+        datastore.memoryBytes, datastore.resources = whole
+    size = int(table.memory_usage(deep=True).sum())
+    assert size > 1_000_000
+    assert needed[0] - needed[1] >= size
+
+
+def test_found_modules_saved_without_their_statistics_are_computed_anew(
+    datastore, pseudotime_scoring, detected_features, tmp_path
+):
+    import shutil
+
+    from cytearc.datastore.datastore import DataStore
+    from cytearc.storage.artifacts import artifact_group, fingerprint_stored_arrays
+    from cytearc.trajectory.artifacts import AGGREGATION_PAYLOAD, CHANGE_STATISTICS
+
+    saved = datastore.trajectory.aggregation(
+        pseudotime_scoring, features=detected_features, **_FOUND
+    )
+    # A copy whose aggregation is in the form from before the statistics were
+    # saved: without their arrays, with the fingerprint of the others.
+    shutil.copytree(datastore.zarr_loc, tmp_path / "copy.zarr")
+    copied = DataStore(str(tmp_path / "copy.zarr"), default_assay="RNA")
+    group = artifact_group(copied.zw, saved)
+    del group[CHANGE_STATISTICS[0]]
+    # One that lost a single array is damaged, whatever version saved it.
+    for use in (
+        lambda: copied.trajectory.load_aggregation(saved),
+        lambda: copied.plots.pseudotime_heatmap(aggregation=saved, show=False),
+    ):
+        with pytest.raises(ValueError, match="payload") as damaged:
+            use()
+        assert "earlier version" not in str(damaged.value)
+    for name in CHANGE_STATISTICS[1:]:
+        del group[name]
+    group.attrs["payload_fingerprint"] = fingerprint_stored_arrays(
+        group, AGGREGATION_PAYLOAD
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="saved by an earlier version of CyteArc, without the arrays "
+        "mean_expression, p_value, p_value_adjusted, log2_fold_change, "
+        r"peak_pseudotime; call ds\.trajectory\.aggregation with the same "
+        "arguments again, which saves it anew",
+    ):
+        copied.trajectory.load_aggregation(saved)
+    again = copied.trajectory.aggregation(
+        pseudotime_scoring, features=detected_features, **_FOUND
+    )
+
+    assert again != saved
+    pd.testing.assert_frame_equal(
+        copied.trajectory.load_aggregation(again).table,
+        datastore.trajectory.load_aggregation(saved).table,
+    )
+
+
+@pytest.mark.parametrize("log_transform", [False, True])
+def test_fold_changes_are_those_of_the_returned_profiles(
+    datastore, pseudotime_scoring, mark_hvgs, log_transform
+):
+    from scipy.stats import spearmanr
+
+    loaded = datastore.trajectory.load_aggregation(
+        datastore.trajectory.aggregation(
+            pseudotime_scoring,
+            features=mark_hvgs,
+            log_transform=log_transform,
+            z_scale=False,
+            **_FOUND,
+        )
+    )
+
+    table = loaded.table[loaded.table["status"] == "changes"]
+    profiles = np.asarray(loaded.data)
+    found = table["log2_fold_change"].to_numpy()
+    center, low, high = profiles.mean(1), profiles.min(1), profiles.max(1)
+    # What part of its distances from its mean a profile must keep to change
+    # by that much: the difference of profiles of log1p values, and the ratio
+    # of others.
+    if log_transform:
+        kept = found * np.log(2.0) / (high - low)
+    else:
+        ratio = 2.0**found
+        kept = center * (ratio - 1) / ((high - center) - ratio * (low - center))
+    assert len(table) > 50
+    assert ((kept > 0.0) & (kept < 1.0)).all()
+    # The clearer the change, the more is kept.
+    assert spearmanr(table["p_value"], kept).statistic < -0.9
 
 
 def test_found_modules_are_reused_for_the_same_limit_only(
@@ -2498,6 +2681,8 @@ def test_a_number_of_modules_keeps_the_record_that_earlier_releases_saved(
     parameters = datastore.artifacts.inspect(default).provenance["parameters"]
     assert parameters["n_neighbours"] == 11
     assert "max_module_correlation" not in parameters
+    # Its features are not tested for a change, so there is no table.
+    assert datastore.trajectory.load_aggregation(default).table is None
 
 
 @pytest.mark.parametrize(

@@ -746,6 +746,15 @@ number of disconnected components of the feature neighbor graph. Modules tied at
 
 `n_clusters="auto"` finds the number of modules from the profiles. It first leaves out the features whose profiles vary no more than noise, at a false discovery rate of 1%, so a loaded aggregation holds fewer features than one with a number. The differences between cells next to each other in pseudotime show how noisy each feature is, and the features together show which stretches of cells are noisier, such as those with few counts. It then adds modules one at a time, each where it brings the profiles closest to their modules' averages, for as long as one fits: no two averages correlate above `max_module_correlation`, 0.85 by default, and every module holds at least 2% of the kept features, five at least. A lower limit gives fewer, broader modules. Gene profiles often change gradually, without gaps between groups. The modules then divide them into parts whose averages differ by at least that much, and their number does not say how many separate groups exist. It needs a `chunk_size` of at least 3, and it refuses `n_neighbors` and `ann_params`, which belong to the neighbor graph of a fixed number. The test takes the pseudotime as given: features that the pseudotime was computed from agree with it partly by construction.
 
+The `table` of an aggregation loaded with {py:meth}`cytearc.datastore.namespaces.TrajectoryAccessor.load_aggregation` then has a row for every selected feature, also for those without a module. It tells a feature that does not change from one that was not tested because its mean expression is at most `min_exp`, and gives the p-values of the test, the size of the change, where the profile peaks and the module:
+
+```python
+table = ds.trajectory.load_aggregation(ref).table
+changing = table[table["status"] == "changes"].sort_values("log2_fold_change", ascending=False)
+```
+
+The size compares the highest and the lowest point of the smoothed profile, which `z_scale=False` returns, after the profile is drawn toward its mean by the share of its variance that noise explains. A plain ratio of the two points is large, or infinite, for rarely seen features that do not change. An aggregation with a fixed number of modules has no table, because its features are not tested.
+
 {py:meth}`~cytearc.datastore.namespaces.IntegrationAccessor.modalities` is the public SNN/WNN graph integration entry point.
 WNN requires two or more cell-aligned assays and stores one per-cell weight for each assay.
 SNN also requires two or more explicit connectivity-map refs.

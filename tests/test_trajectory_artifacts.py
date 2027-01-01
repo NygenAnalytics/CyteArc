@@ -23,6 +23,8 @@ from cytearc.storage.selections import (
 )
 from cytearc.trajectory.artifacts import (
     AGGREGATION_PAYLOAD,
+    CHANGE_STATISTICS,
+    FOUND_AGGREGATION_PAYLOAD,
     FATE_PAYLOAD,
     LINEAGE_AGGREGATION_PAYLOAD,
     LINEAGE_DRIVER_PAYLOAD,
@@ -31,6 +33,7 @@ from cytearc.trajectory.artifacts import (
     PSEUDOTIME_PAYLOAD,
     aggregation_check_bytes,
     aggregation_load_bytes,
+    aggregation_table_bytes,
     aggregation_payload_is_valid,
     fate_payload_is_valid,
     lineage_aggregation_check_bytes,
@@ -648,14 +651,16 @@ def _feature_payload(
     n_bins: int = 20,
     width: int = 15,
     every: int = 10,
+    pad: str = "0",
 ) -> tuple[zarr.Group, dict[str, object]]:
     """Store a valid payload of a feature analysis of ``n_features`` features and the arguments that check it.
 
     Every ``every``-th feature is selected, and every seventh selected one
     has no profile. The statistics are chunked as the analyses write them, at most
-    100,000 features to a chunk, and the frozen names and IDs of ``width``
-    characters in chunks of ``identity_rows``, as analyses saved before
-    their chunks followed a feature table's did with 100,000.
+    100,000 features to a chunk, and the frozen names and IDs, each feature's
+    number filled up to ``width`` characters with ``pad``, in chunks of
+    ``identity_rows``, as analyses saved before their chunks followed a
+    feature table's did with 100,000.
     """
     rng = np.random.default_rng(3)
     selected = np.arange(0, n_features, every)
@@ -663,7 +668,9 @@ def _feature_payload(
     rows = min(n_features, 100_000)
     group = root.create_group(kind)
     # A width shorter than the features' numbers keeps their last digits.
-    names = np.asarray([f"{index:0{width}d}"[-width:] for index in range(n_features)])
+    names = np.asarray(
+        [str(index).rjust(width, pad)[-width:] for index in range(n_features)]
+    )
     for name, values in (
         ("feature_names", names),
         ("feature_ids", np.char.upper(names)),
@@ -728,7 +735,7 @@ def _feature_payload(
         group.attrs["n_cells"] = 40
         arguments.update(n_lineages=n_lineages, n_cells=40)
         names_stored = LINEAGE_DRIVER_PAYLOAD
-    elif kind == "aggregation":
+    elif kind in ("aggregation", "found_aggregation"):
         modules((n_selected, n_bins))
         fingerprints = ["cells", "features", "ordering"]
         group.attrs.update(
@@ -743,6 +750,17 @@ def _feature_payload(
             effective_window=20,
         )
         names_stored = AGGREGATION_PAYLOAD
+        if kind == "found_aggregation":
+            # The features with a profile change, and the others were not tested.
+            for name in CHANGE_STATISTICS:
+                values = np.where(valid, 0.005, np.nan)
+                if name == "mean_expression":
+                    values = np.where(valid, 0.5, 0.0)
+                group.create_array(
+                    name, data=values, chunks=(min(n_selected, 100_000),)
+                )
+            arguments.update(n_clusters="auto", n_neighbors=None, ann_params={})
+            names_stored = FOUND_AGGREGATION_PAYLOAD
     else:
         modules((n_selected, n_lineages, n_bins))
         group.create_array(
@@ -773,7 +791,18 @@ def _feature_payload(
 
 _FEATURE_CHECKS = {
     "markers": (marker_payload_is_valid, marker_check_bytes),
-    "aggregation": (aggregation_payload_is_valid, aggregation_check_bytes),
+    "aggregation": (
+        aggregation_payload_is_valid,
+        lambda group, n_selected: aggregation_check_bytes(
+            group, AGGREGATION_PAYLOAD, n_selected=n_selected
+        ),
+    ),
+    "found_aggregation": (
+        aggregation_payload_is_valid,
+        lambda group, n_selected: aggregation_check_bytes(
+            group, FOUND_AGGREGATION_PAYLOAD, n_selected=n_selected
+        ),
+    ),
     "lineage_markers": (
         lineage_marker_payload_is_valid,
         lambda group, n_selected: lineage_statistics_check_bytes(
@@ -798,7 +827,10 @@ _FEATURE_LOADS = {
         group, n_selected=n_selected
     ),
     "aggregation": lambda group, n_selected: aggregation_load_bytes(
-        group, n_selected=n_selected
+        group, AGGREGATION_PAYLOAD, n_selected=n_selected
+    ),
+    "found_aggregation": lambda group, n_selected: aggregation_load_bytes(
+        group, FOUND_AGGREGATION_PAYLOAD, n_selected=n_selected
     ),
     "lineage_markers": lambda group, n_selected: lineage_statistics_load_bytes(
         group, LINEAGE_MARKER_PAYLOAD, n_selected=n_selected, n_lineages=3
@@ -868,6 +900,18 @@ _TRACED_PAYLOADS = [
     # Profiles of two bins of every feature, read beside the positions,
     # validity and clusters of their block.
     pytest.param("aggregation", 30_000, 30_000, 3, 2, 1, 1, id="aggregation-profiles"),
+    # The statistics of a test of every feature, read beside those of the
+    # array before.
+    pytest.param(
+        "found_aggregation",
+        200_000,
+        200_000,
+        3,
+        2,
+        1,
+        1,
+        id="found_aggregation-every-feature",
+    ),
     pytest.param(
         "lineage_aggregation",
         30_000,
@@ -930,6 +974,55 @@ def test_checking_a_saved_feature_analysis_holds_what_its_estimate_states(
     assert expected < 3 * held
 
 
+# Text is charged at four bytes a character. Names padded with the last letter
+# here take as many.
+@pytest.mark.parametrize(
+    ("every", "pad"), [(1, "0"), (10, "0"), (1, "\N{MATHEMATICAL ITALIC SMALL ALPHA}")]
+)
+def test_the_table_of_found_modules_holds_what_its_estimate_states(
+    tmp_path, every: int, pad: str
+) -> None:
+    from cytearc.datastore._operations.trajectory import _aggregation_table
+
+    root = zarr.open_group(str(tmp_path / "store.zarr"), mode="w")
+    group, arguments = _feature_payload(
+        root,
+        "found_aggregation",
+        n_features=60_000,
+        identity_rows=60_000,
+        n_bins=2,
+        width=15,
+        every=every,
+        pad=pad,
+    )
+    selected = arguments["selected_features"]
+
+    def built(candidate: zarr.Group) -> bool:
+        return len(_aggregation_table(candidate, selected)) == len(selected)
+
+    complete, held = _traced_check(built, group, {})
+    assert complete
+    names = FOUND_AGGREGATION_PAYLOAD
+    expected = aggregation_table_bytes(group, names, n_selected=len(selected))
+    assert held_within_charge(held, expected)
+    assert expected < 3 * held
+    # A loader builds the table beside what it keeps of the valid features:
+    # their positions, modules, names and IDs, and all selected positions.
+    valid = selected[group["valid_features"][:]]
+    kept = selected.nbytes + sum(
+        group[name].dtype.itemsize * len(valid)
+        for name in (
+            "feature_indices",
+            "feature_clusters",
+            "feature_names",
+            "feature_ids",
+        )
+    )
+    assert held_within_charge(
+        held + kept, aggregation_load_bytes(group, names, n_selected=len(selected))
+    )
+
+
 @pytest.mark.parametrize("kind", list(_FEATURE_CHECKS))
 def test_a_payload_that_lacks_an_array_is_refused_within_its_estimates(
     tmp_path, kind: str
@@ -950,3 +1043,25 @@ def test_a_payload_that_lacks_an_array_is_refused_within_its_estimates(
     assert _FEATURE_LOADS[kind](group, n_selected) >= estimate(
         group, n_selected=n_selected
     )
+
+
+@pytest.mark.parametrize("kind", list(_FEATURE_CHECKS))
+def test_a_payload_that_lacks_any_one_array_is_refused(tmp_path, kind: str) -> None:
+    root = zarr.open_group(str(tmp_path / "store.zarr"), mode="w")
+    group, arguments = _feature_payload(root, kind, n_features=300, identity_rows=300)
+    check, estimate = _FEATURE_CHECKS[kind]
+    n_selected = len(arguments["selected_features"])
+    names = sorted(group.array_keys())
+    assert check(group, **arguments)
+    for absent in names:
+        lacking = root.create_group(f"without_{absent}")
+        lacking.attrs.update(dict(group.attrs))
+        for name in names:
+            if name != absent:
+                lacking.create_array(
+                    name, data=group[name][...], chunks=group[name].chunks
+                )
+        # A budget is held against the estimates before the check refuses.
+        needed = estimate(lacking, n_selected=n_selected)
+        assert 0 < needed <= _FEATURE_LOADS[kind](lacking, n_selected), absent
+        assert not check(lacking, **arguments), absent

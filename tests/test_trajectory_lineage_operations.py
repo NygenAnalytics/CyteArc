@@ -497,6 +497,51 @@ def test_a_feature_analysis_computed_anew_is_not_refused_once_it_has_computed(
         assert result.kind == kind and result not in saved
 
 
+def test_saved_feature_analyses_load_without_looking_for_arrays_that_they_lack(
+    datastore,
+    pseudotime_scoring,
+    pseudotime_markers,
+    pseudotime_aggregation,
+    detected_features,
+    lineage_markers,
+    lineage_drivers,
+    lineage_aggregation,
+    monkeypatch,
+) -> None:
+    # Looking up an array that a Zarr group lacks reads the store in vain, and
+    # the error keeps the arrays of each caller until the garbage collector runs.
+    lookup = zarr.Group.__getitem__
+    lacking: list[str] = []
+
+    def recorded(group: zarr.Group, path: str) -> Any:
+        try:
+            return lookup(group, path)
+        except KeyError:
+            lacking.append(path)
+            raise
+
+    monkeypatch.setattr(zarr.Group, "__getitem__", recorded)
+    trajectory = datastore.trajectory
+    trajectory.load_markers(pseudotime_markers)
+    trajectory.load_aggregation(pseudotime_aggregation)
+    trajectory.load_lineage_markers(lineage_markers)
+    trajectory.load_drivers(lineage_drivers)
+    trajectory.load_lineage_aggregation(lineage_aggregation)
+    datastore.plots.pseudotime_heatmap(
+        aggregation=pseudotime_aggregation, show=False
+    ).close()
+    reused = trajectory.aggregation(
+        pseudotime_scoring,
+        features=detected_features,
+        n_clusters=15,
+        window_size=50,
+        chunk_size=10,
+    )
+
+    assert reused == pseudotime_aggregation
+    assert lacking == []
+
+
 def _artifacts_of(datastore: Any, kind: str) -> list[ArtifactRef]:
     from cytearc.storage.artifacts import list_artifacts
 
@@ -633,6 +678,17 @@ def test_loaders_of_analyses_of_every_expressed_feature_run_within_the_budget_th
                 chunk_size=10,
             ),
         ),
+        # Modules whose number was found come with a table of every feature.
+        "load_found_aggregation": (
+            trajectory.load_aggregation,
+            trajectory.aggregation(
+                pseudotime_scoring,
+                features=features,
+                n_clusters="auto",
+                window_size=50,
+                chunk_size=10,
+            ),
+        ),
         "load_lineage_markers": (
             trajectory.load_lineage_markers,
             trajectory.lineage_markers(lineage_fate, features=features),
@@ -656,9 +712,14 @@ def test_loaders_of_analyses_of_every_expressed_feature_run_within_the_budget_th
                 name: (lambda load=load, ref=ref: load(ref))
                 for name, (load, ref) in saved.items()
             },
-            "pseudotime_heatmap": lambda: plots.pseudotime_heatmap(
-                aggregation=saved["load_aggregation"][1], show=False
-            ).close(),
+            **{
+                f"pseudotime_heatmap of {name}": (
+                    lambda ref=saved[name][1]: plots.pseudotime_heatmap(
+                        aggregation=ref, show=False
+                    ).close()
+                )
+                for name in ("load_aggregation", "load_found_aggregation")
+            },
             "lineage_heatmap": lambda: plots.lineage_heatmap(
                 aggregation=saved["load_lineage_aggregation"][1], show=False
             ).close(),

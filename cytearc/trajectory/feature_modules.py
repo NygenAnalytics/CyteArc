@@ -21,11 +21,13 @@ from ..utils.shutdown import shutdown_checkpoint
 from .feature_dynamics import number_modules_by_peak
 
 __all__ = [
+    "ProfileChanges",
     "ProfileWeights",
-    "changing_profile_p_values",
-    "changing_profiles",
     "distinct_modules",
     "distinct_modules_bytes",
+    "log2_fold_changes",
+    "profile_changes",
+    "profile_evidence",
     "profile_noise",
     "profile_noise_bytes",
     "profile_weights",
@@ -33,7 +35,8 @@ __all__ = [
 ]
 
 #: The false discovery rate among the features whose profiles change. At 5%,
-#: the noise that passes can form small modules of its own.
+#: the noise that passes can form small modules of its own. Saved results are
+#: read with this rate, so another one needs a new revision of their records.
 CHANGING_PROFILE_FDR = 0.01
 # With two bins every correlation of two profiles is 1 or -1.
 _MIN_BINS = 3
@@ -82,6 +85,27 @@ class ProfileWeights:
     width: int
 
 
+@dataclass(frozen=True, slots=True)
+class ProfileChanges:
+    """How the profile of each feature changes along pseudotime, a value for each feature.
+
+    A feature that was not tested has its mean expression, and NaN for the
+    others. ``log2_fold_change`` is what :func:`log2_fold_changes` returns, and
+    ``peak_pseudotime`` the pseudotime at which the profile is highest.
+    """
+
+    mean_expression: np.ndarray
+    p_value: np.ndarray
+    p_value_adjusted: np.ndarray
+    log2_fold_change: np.ndarray
+    peak_pseudotime: np.ndarray
+
+    @property
+    def changing(self) -> np.ndarray:
+        """Which profiles change, at a false discovery rate of 1% over the tested features."""
+        return np.asarray(self.p_value_adjusted <= CHANGING_PROFILE_FDR)
+
+
 def require_profile_bins(n_bins: int) -> None:
     """Refuse fewer bins than profiles need to have shapes.
 
@@ -100,16 +124,17 @@ def profile_noise_bytes(
 ) -> int:
     """Return the most bytes that testing the profiles of ``n_features`` holds.
 
-    These are what :func:`profile_noise` returns for every feature, and the
-    weights: the bins hold each cell once and, on both sides of each bin, the
-    cells that the smoothing window reaches. Building the weights holds them
-    twice beside six values for each cell, and the test then holds each
-    thread's ordered values.
+    These are what :func:`profile_noise` returns for every feature, 17 more
+    values for each that the test keeps or works with, and the weights: the
+    bins hold each cell once and, on both sides of each bin, the cells that
+    the smoothing window reaches. Building the weights holds them twice beside
+    six values for each cell, and the test then holds each thread's ordered
+    values.
     """
     cells = int(n_cells)
     weights = cells + int(n_bins) * (int(window_size) + 2)
     building = max(2 * weights + 6 * cells, weights + cells * (1 + int(nthreads)))
-    return (int(n_features) * (2 * int(n_bins) + 3) + building) * 8
+    return (int(n_features) * (2 * int(n_bins) + 23) + building) * 8
 
 
 def profile_weights(
@@ -261,6 +286,8 @@ def _feature_noise(
             before = after
     center = 0.0
     squares = 0.0
+    low = np.inf
+    high = -np.inf
     for index in range(n_bins):
         average = 0.0
         for offset in range(starts[index + 1] - starts[index]):
@@ -271,7 +298,12 @@ def _feature_noise(
         step = average - center
         center += step / (index + 1)
         squares += step * (average - center)
+        low = min(low, average)
+        high = max(high, average)
     noise[0] = squares
+    noise[3 + 2 * n_bins] = lowest + center
+    noise[4 + 2 * n_bins] = lowest + low
+    noise[5 + 2 * n_bins] = lowest + high
 
 
 @njit(cache=True, parallel=True, nogil=True)
@@ -284,7 +316,7 @@ def _features_noise(
     weights: np.ndarray,
 ) -> np.ndarray:
     """Return :func:`_feature_noise` of each row."""
-    noise = np.empty((values.shape[0], 2 * len(edges) + 1), dtype=np.float64)
+    noise = np.empty((values.shape[0], 2 * len(edges) + 4), dtype=np.float64)
     for row in prange(values.shape[0]):
         _feature_noise(
             values[row], cells, edges, first_cells, starts, weights, noise[row]
@@ -294,50 +326,56 @@ def _features_noise(
 
 @njit(cache=True, nogil=True)
 def _noise_levels(
-    noise: np.ndarray, edges: np.ndarray, tolerance: float, steps: int
+    variances: np.ndarray,
+    values: np.ndarray,
+    rows: np.ndarray,
+    edges: np.ndarray,
+    tolerance: float,
+    steps: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return how noisy each bin's cells are, and each feature's mean variance at an even value.
 
-    A feature's variance in a cell is taken as the product of a factor of its
+    ``variances`` and ``values`` hold the sums of each feature's variances and
+    values over the cells of each bin, of which the features ``rows`` count. A
+    feature's variance in a cell is taken as the product of a factor of its
     own, its value there and the level of the cell's bin. Factors and levels
     are fitted in turn, each feature counting the same. One feature's worth of
     even noise is added, which decides the level only where hardly any
     feature has values. The levels average 1 over the cells.
     """
-    n_features = noise.shape[0]
     n_bins = len(edges) - 1
     n_cells = edges[-1]
     levels = np.ones(n_bins, dtype=np.float64)
-    variances = np.empty(n_features, dtype=np.float64)
+    even = np.empty(len(rows), dtype=np.float64)
     for _ in range(steps):
         fitted = np.diff(edges).astype(np.float64)
-        values = fitted.copy()
-        for row in range(n_features):
+        worth = fitted.copy()
+        for place in range(len(rows)):
+            row = rows[place]
             variance = 0.0
             total = 0.0
             leveled = 0.0
             for index in range(n_bins):
-                variance += noise[row, 3 + index]
-                value = noise[row, 3 + n_bins + index]
-                total += value
-                leveled += value * levels[index]
-            variances[row] = variance * total / (leveled * n_cells)
+                variance += variances[row, index]
+                total += values[row, index]
+                leveled += values[row, index] * levels[index]
+            even[place] = variance * total / (leveled * n_cells)
             for index in range(n_bins):
-                fitted[index] += noise[row, 3 + index] / variances[row]
-                values[index] += noise[row, 3 + n_bins + index] * n_cells / total
-        fitted /= values
+                fitted[index] += variances[row, index] / even[place]
+                worth[index] += values[row, index] * n_cells / total
+        fitted /= worth
         fitted *= n_cells / (fitted * np.diff(edges)).sum()
         change = np.abs(fitted / levels - 1.0).max()
         levels = fitted
         if change <= tolerance:
             break
-    return levels, variances
+    return levels, even
 
 
 def profile_noise(
     values: np.ndarray, weights: ProfileWeights, nthreads: int = 1
 ) -> np.ndarray:
-    """Return what :func:`changing_profile_p_values` needs of each feature.
+    """Return what :func:`profile_changes` needs of each feature.
 
     ``values`` is features by cells. The variance of a cell's value is half
     the squared difference to a neighbor in pseudotime, averaged over its two
@@ -348,7 +386,8 @@ def profile_noise(
         bins to their mean, the sum of the squared halves above, the number of
         cells whose value is above the feature's lowest, and for the cells of
         each bin the sums of their variances and then of their values above
-        the lowest.
+        the lowest. The last three are the mean of the profile's bins, the
+        lowest bin and the highest.
     """
     with numba_threads(nthreads):
         return np.asarray(
@@ -363,7 +402,9 @@ def profile_noise(
         )
 
 
-def changing_profile_p_values(noise: np.ndarray, weights: ProfileWeights) -> np.ndarray:
+def profile_evidence(
+    noise: np.ndarray, weights: ProfileWeights
+) -> tuple[np.ndarray, np.ndarray]:
     """Test whether each feature's profile varies more than noise makes it vary.
 
     ``noise`` is what :func:`profile_noise` returns for the features. A
@@ -388,11 +429,17 @@ def changing_profile_p_values(noise: np.ndarray, weights: ProfileWeights) -> np.
     fewer of them.
 
     Returns:
-        The probability of at least the feature's variance without a pattern.
+        For each feature the probability of at least its profile's variance
+        without a pattern, and the share of that variance that noise does not
+        explain, 0 where noise explains all of it.
     """
-    totals = noise[:, 3 : 3 + len(weights.first_cells)].sum(axis=1)
+    n_bins = len(weights.first_cells)
+    variances = noise[:, 3 : 3 + n_bins]
+    values = noise[:, 3 + n_bins : 3 + 2 * n_bins]
+    totals = variances.sum(axis=1)
     # Without noise all values are equal, which is no pattern.
     p_values = np.ones(len(noise), dtype=np.float64)
+    patterns = np.zeros(len(noise), dtype=np.float64)
     noisy = np.flatnonzero(totals > 0.0)
     ordered = noisy[np.argsort(noise[noisy, 2], kind="stable")]
     seen = noise[ordered, 2]
@@ -405,8 +452,8 @@ def changing_profile_p_values(noise: np.ndarray, weights: ProfileWeights) -> np.
         if len(ordered) - stop < _LEVEL_FEATURES:
             stop = len(ordered)
         alike = ordered[start:stop]
-        levels, variances = _noise_levels(
-            noise[alike], weights.edges, _LEVEL_TOLERANCE, _LEVEL_STEPS
+        levels, even = _noise_levels(
+            variances, values, alike, weights.edges, _LEVEL_TOLERANCE, _LEVEL_STEPS
         )
         trace, square, cube = _band_traces(
             _noise_band(
@@ -420,22 +467,87 @@ def changing_profile_p_values(noise: np.ndarray, weights: ProfileWeights) -> np.
         )
         spread = square / trace**2
         above = spread**3 / (cube / trace**3) ** 2
-        excess = noise[alike, 0] / (variances * trace) - 1.0
+        excess = noise[alike, 0] / (even * trace) - 1.0
         ratio = 1.0 + excess / np.sqrt(above * spread)
         below = 2.0 * totals[alike] ** 2 / noise[alike, 1]
         p_values[alike] = f_distribution.sf(np.maximum(ratio, 0.0), above, below)
+        excess = np.maximum(excess, 0.0)
+        patterns[alike] = excess / (1.0 + excess)
         start = stop
-    return p_values
+    return p_values, patterns
 
 
-def changing_profiles(p_values: np.ndarray) -> np.ndarray:
-    """Return which features have a profile that changes, at a false discovery rate of 1%.
+def log2_fold_changes(
+    centers: np.ndarray,
+    lows: np.ndarray,
+    highs: np.ndarray,
+    patterns: np.ndarray,
+    *,
+    log_transform: bool,
+) -> np.ndarray:
+    """Return the log2 ratio of each profile's highest value to its lowest, without what noise adds to it.
 
-    ``p_values`` are those of :func:`changing_profile_p_values`, NaN for
-    features that are not tested, which are not among those returned.
+    Noise alone spreads a profile, and the more so the fewer cells have a
+    count, so the ratio of the highest bin to the lowest is large for rarely
+    seen features that do not change, or infinite. Each profile, whose bins
+    average ``centers`` and run from ``lows`` to ``highs``, is therefore drawn
+    toward its average until its distances from it are ``patterns`` times what
+    they were, the share of its variance that noise does not explain. A
+    profile that noise explains has a ratio of 1, whose logarithm is 0.
+
+    With ``log_transform`` the profiles average ``log1p`` of the values, whose
+    difference is the logarithm of a ratio already, that of the values plus 1.
+
+    Returns:
+        The logarithms, NaN for profiles that fall below zero, such as those
+        of Pearson residuals, which have no ratio.
     """
-    return np.asarray(
-        np.nan_to_num(adjust_pvalues(p_values), nan=1.0) <= CHANGING_PROFILE_FDR
+    lowest = centers + patterns * (lows - centers)
+    highest = centers + patterns * (highs - centers)
+    if log_transform:
+        return np.asarray((highest - lowest) / np.log(2.0))
+    changes = np.full(len(lows), np.nan, dtype=np.float64)
+    # A profile that reaches zero keeps a ratio while noise explains a part of it.
+    positive = (lows >= 0.0) & (lowest > 0.0)
+    changes[positive] = np.log2(highest[positive] / lowest[positive])
+    return changes
+
+
+def profile_changes(
+    noise: np.ndarray,
+    weights: ProfileWeights,
+    *,
+    tested: np.ndarray,
+    mean_expression: np.ndarray,
+    peak_pseudotime: np.ndarray,
+    log_transform: bool,
+) -> ProfileChanges:
+    """Return how the profiles of the features change along pseudotime.
+
+    ``noise`` is what :func:`profile_noise` returns for the features that
+    ``tested`` marks, in their order. ``mean_expression`` and
+    ``peak_pseudotime`` hold a value for every feature. The p-values of
+    :func:`profile_evidence` are adjusted by Benjamini-Hochberg over the
+    tested features.
+    """
+
+    def over_all(values: np.ndarray) -> np.ndarray:
+        spread = np.full(len(tested), np.nan, dtype=np.float64)
+        spread[tested] = values
+        return spread
+
+    p_values, patterns = profile_evidence(noise, weights)
+    centers, lows, highs = noise[:, -3:].T
+    return ProfileChanges(
+        mean_expression=mean_expression,
+        p_value=over_all(p_values),
+        p_value_adjusted=over_all(adjust_pvalues(p_values)),
+        log2_fold_change=over_all(
+            log2_fold_changes(
+                centers, lows, highs, patterns, log_transform=log_transform
+            )
+        ),
+        peak_pseudotime=over_all(peak_pseudotime[tested]),
     )
 
 

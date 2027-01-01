@@ -284,6 +284,7 @@ def _aggregation(
     feature_indices: np.ndarray | None = None,
     feature_clusters: np.ndarray | None = None,
     feature_selection: ArtifactRef | None = None,
+    table: pd.DataFrame | None = None,
 ) -> PseudotimeAggregationResult:
     refs = _trajectory_refs()
     return PseudotimeAggregationResult(
@@ -295,7 +296,32 @@ def _aggregation(
         refs["cells"],
         refs["features"] if feature_selection is None else feature_selection,
         refs["pseudotime"],
+        table,
     )
+
+
+def test_pseudotime_aggregation_needs_each_column_of_its_table() -> None:
+    columns = [
+        "feature_index",
+        "feature_name",
+        "feature_id",
+        "status",
+        "mean_expression",
+        "p_value",
+        "p_value_adjusted",
+        "log2_fold_change",
+        "peak_pseudotime",
+        "module",
+    ]
+    table = pd.DataFrame({name: [0.0] for name in columns})
+    assert _aggregation(table=table).table is table
+    assert _aggregation().table is None
+    for name in columns:
+        with pytest.raises(
+            ValueError,
+            match=f"^Pseudotime-aggregation table is missing columns: {name}$",
+        ):
+            _aggregation(table=table.drop(columns=name))
 
 
 def test_pseudotime_aggregation_rejects_invalid_shapes_and_selection() -> None:

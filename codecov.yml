@@ -20,6 +20,16 @@ coverage:
       default:
         target: auto
         threshold: 0.5%
+      # The tests reach every line and branch of the trajectory code, and new
+      # code has to come with tests that keep it so.
+      trajectory:
+        target: 100%
+        paths:
+          - "cytearc/trajectory/"
+          - "cytearc/datastore/_operations/trajectory.py"
+          - "cytearc/datastore/trajectory_plan.py"
+          - "cytearc/clones/fate.py"
+          - "cytearc/plotting/lineages.py"
     patch:
       default:
         target: 95%
