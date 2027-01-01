@@ -489,6 +489,7 @@
   "tests/test_variant_sorting.py": 3.0,
   "tests/test_variant_statistics.py": 0.0,
   "tests/test_variant_tapestri.py": 15.2,
+  "tests/test_varying_genes.py": 48.1,
   "tests/test_virtual_arrays.py": 0.6,
   "tests/test_warning_locations.py": 0.1,
   "tests/test_writer_paths.py": 4.3,
