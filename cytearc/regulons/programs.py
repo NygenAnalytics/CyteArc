@@ -348,9 +348,9 @@ def gene_programs(
     Smaller programs, down to ``minSize`` genes, are then found among genes
     that still correlate with each other beyond what their programs explain,
     and that follow each other more closely than their programs. The same genes
-    give the same programs in any order. Gene programs shade into each other, so the
-    number says how many averages differ by at least the limit, not how many
-    separate programs exist.
+    give the same programs in any order. Gene programs shade into each other,
+    so the number says how many averages are no more alike than the limit, not
+    how many separate programs exist.
 
     ``coexpression_links`` returns the links between genes, and
     ``closest_programs`` the program that each gene follows most closely, with
