@@ -296,7 +296,7 @@ To compute on a graph that you hold as arrays, without a store, call {py:func}`c
 .. autoexception:: cytearc.trajectory.SourceSinkLabelsError
 ```
 
-The lineage methods resolve one fate map into its lineages: each scored cell weighs in each lineage by its fate probability. `lineage_markers` finds the features that follow pseudotime along each lineage or, with `method="any_shape"`, change along it in any way, `lineage_aggregation` groups their profiles into modules, `drivers` correlates features with fate probabilities, and `curves` fits one curve per lineage through the graph's coordinates. `lineage_tree` is a diagnostic that proposes candidate sinks from a cluster tree; check them before passing them to `fate`, or find terminal states from the walk itself with `states`. See [Resolve gene dynamics by lineage](../tutorials/lineage-dynamics) and [Draw lineage curves and check the trajectory](../tutorials/lineage-curves).
+The lineage methods resolve one fate map into its lineages: each scored cell weighs in each lineage by its fate probability. `lineage_markers` finds the features that follow pseudotime along each lineage or, with `method="any_shape"`, change along it in any way, `lineage_aggregation` groups their profiles into modules, whose number `n_clusters="auto"` finds, `drivers` correlates features with fate probabilities, and `curves` fits one curve per lineage through the graph's coordinates. `lineage_tree` is a diagnostic that proposes candidate sinks from a cluster tree; check them before passing them to `fate`, or find terminal states from the walk itself with `states`. See [Resolve gene dynamics by lineage](../tutorials/lineage-dynamics) and [Draw lineage curves and check the trajectory](../tutorials/lineage-curves).
 
 Each trajectory call reads only the saved results that its arguments name, so a call made in a process of its own, from the refs of the calls before it, saves what the same call saves in a chain in one process, with the same provenance, and returns that result where the store already holds it ([Several processes on one store](../concepts/provenance#several-processes-on-one-store)).
 
@@ -769,6 +769,17 @@ changing = table[table["status"] == "changes"].sort_values("log2_fold_change", a
 ```
 
 The size compares the highest and the lowest point of the smoothed profile, which `z_scale=False` returns, after the profile is drawn toward its mean by the share of its variance that noise explains. A plain ratio of the two points is large, or infinite, for rarely seen features that do not change. An aggregation with a fixed number of modules has no table, because its features are not tested.
+
+{py:meth}`cytearc.datastore.namespaces.TrajectoryAccessor.lineage_aggregation` takes `n_clusters="auto"` too. It leaves out the features that change along none of the lineages, each lineage tested as `lineage_markers` with `method="any_shape"` tests it, and finds the modules from the profiles along all lineages together. Features that rise toward different ends then fall into different modules, also when the ends mature at the same time, which a single order of the cells cannot tell apart. It needs `n_bins` of at least 3. The `table` of the loaded result has a row for every selected feature along each lineage, and the feature's module in each of these rows:
+
+```python
+ref = ds.trajectory.lineage_aggregation(fate, features=genes, n_clusters="auto")
+table = ds.trajectory.load_lineage_aggregation(ref).table
+changing = table[table["status"] == "changes"]
+changing.groupby(["module", "lineage"]).size().unstack(fill_value=0)
+```
+
+The last line counts, for each module, the features that change along each lineage.
 
 {py:meth}`~cytearc.datastore.namespaces.IntegrationAccessor.modalities` is the public SNN/WNN graph integration entry point.
 WNN requires two or more cell-aligned assays and stores one per-cell weight for each assay.

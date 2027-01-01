@@ -480,7 +480,7 @@ The comparison of potency scores in [Methods and limitations](https://docs.nygen
 
 ## Data that validated the genes and modules along trajectories
 
-`n_clusters="auto"` of `ds.trajectory.aggregation` was compared with other tests and other ways to group genes on these datasets, and `method="any_shape"` of `ds.trajectory.lineage_markers` with other tests on the pancreas and the small intestine. The repository holds none of them, and neither the tests nor the documentation download them.
+`n_clusters="auto"` of `ds.trajectory.aggregation` was compared with other tests and other ways to group genes on these datasets, and `method="any_shape"` of `ds.trajectory.lineage_markers` with other tests, and `n_clusters="auto"` of `ds.trajectory.lineage_aggregation` with fixed numbers of modules, on the pancreas and the small intestine. The repository holds none of them, and neither the tests nor the documentation download them.
 
 | Validation | Source | License or terms |
 | --- | --- | --- |

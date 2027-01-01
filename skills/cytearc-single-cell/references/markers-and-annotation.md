@@ -303,6 +303,18 @@ top = table[table["status"] == "changes"].sort_values("log2_fold_change", ascend
 print(top.groupby("module")["feature_name"].agg(lambda names: names.head(8).tolist()))
 ```
 
+Where the process has several ends, group the genes over all lineages with `trajectory.lineage_aggregation(n_clusters="auto")`: along one order, genes that rise toward different ends at the same time share a module. A module holds at least 2% of the genes that change, so pass the highly variable genes when the few genes of a small fate matter.
+
+```python
+lineage_modules_ref = ds.trajectory.lineage_aggregation(
+    fate_ref, features=run["highly_variable_features"], n_clusters="auto"
+)
+by_lineage = ds.trajectory.load_lineage_aggregation(lineage_modules_ref).table  # a row per gene and lineage
+changing = by_lineage[by_lineage["status"] == "changes"]
+print(changing.groupby(["module", "lineage"]).size().unstack(fill_value=0))  # genes that change along each
+ds.plots.lineage_heatmap(aggregation=lineage_modules_ref)
+```
+
 Read `log2_fold_change` before the p-value: with thousands of cells, small changes are significant too. The test takes the pseudotime as given, so genes that the pseudotime was computed from agree with it partly by construction.
 
 ### Compare with existing labels (final post-hoc evaluation only)
