@@ -42,12 +42,13 @@ gene programs. Docs: <https://docs.nygen.io/CyteArc/tutorials/regulons>,
   scans. `binding_cistromes({"SPI1": "peaks.narrowPeak"}, peak_ids)` for CUT&RUN/ChIP peaks.
 - Metacells: `ds.clusters.metacells(graph)` groups similar cells, about 30 in each, by searching for the Leiden resolution that gives that size, with at most `max_metacells` groups; `ds.artifacts.inspect(metacells).diagnostics` gives the `resolution`, the number of `metacells` and `medianCells`. `ds.regulons.profiles(metacells, from_assay=...)` gives metacells x features log counts, genes named by name and peaks by id. `size_factor="median"` adds one count at the metacells' median depth before the logarithm, which suits small groups, where the default, log counts per million, makes genes with few counts jump between zero and a high value.
 - Genes for programs: `ds.regulons.varying_genes(metacells)` tests every gene found in 1% of the cells (`min_cell_fraction`) for differing between metacells more than noise explains, at a false discovery rate of 1% (`fdr`), and returns `gene`, `cell_fraction`, `p_value`, `adjusted_p_value` and `varies`. Lower `min_cell_fraction` below the share of a rare cell type to keep its markers. In panels of a few hundred genes, metacells follow the genes' noise and nearly every gene passes.
-- Gene programs: `gene_programs(rna[genes])`; `program_regulators(programs, database, annotations,
-  profiles=rna)` runs cisTarget on each program and correlates each factor's expression with it;
+- Gene programs: `gene_programs(rna[genes], parameters=rg.GeneProgramParameters(maxProgramCorrelation=0.85), nthreads=8)` adds programs for as long as one fits whose average profile correlates with no other's above the limit, and finds programs of a dozen genes among thousands. 0.7 gives fewer, broader programs. Report the limit with the number: programs shade into each other, so no number is the true one. Without the limit, the Leiden `resolution` of the gene links sets the number.
+- `program_regulators(programs.groupby("source").head(200), database, annotations,
+  profiles=rna)` runs cisTarget on each program and correlates each factor's expression with it. Rows come sorted by membership, so `head(200)` keeps the genes that follow a large program most closely, which name known factors more often than all its genes.
   `set_overlaps(programs, regulons, genes)` relates programs to regulons.
   `closest_programs(rna, programs, candidates=genes)` gives the program that every measured gene follows most closely (`closest_program`, `correlation`), also for genes that the programs were found without, and a `status` that says why a gene is in none: `constant`, `not_candidate`, `weak`, or `missed` (it follows one closely enough, but the search left it out).
-  `coexpression_links(rna[genes])` gives the gene pairs that `gene_programs` groups, for a network plot. Pass both the `parameters` that `gene_programs` was given. `gene_programs` splits
-  its gene graph with Leiden's default backend (`"cytearc"`), so programs from earlier releases,
+  `coexpression_links(rna[genes])` links each gene to the genes it correlates with most, for a network plot. Pass both the `parameters` that `gene_programs` was given. Without `maxProgramCorrelation`, `gene_programs` splits
+  these links with Leiden's default backend (`"cytearc"`), so programs from earlier releases,
   whose default was `"igraph"`, can differ from new ones.
 - Region-to-gene links: `link_regions_to_genes(peak_ids, read_gene_annotation(gtf), upstream=...,
   downstream=..., anchor="tss" or "gene_body")` gives candidate pairs, which
@@ -105,8 +106,13 @@ rna = ds.regulons.profiles(metacells, from_assay="RNA", size_factor="median")
 atac = ds.regulons.profiles(metacells, from_assay="ATAC", size_factor="median")
 varying = ds.regulons.varying_genes(metacells, from_assay="RNA")
 genes = varying.loc[varying["varies"], "gene"]
-programs = rg.gene_programs(rna[genes])
-program_tfs = rg.program_regulators(programs, database, annotations, profiles=rna)
+# No two programs' average profiles correlate above 0.85.
+settings = rg.GeneProgramParameters(maxProgramCorrelation=0.85)
+programs = rg.gene_programs(rna[genes], parameters=settings, nthreads=8)
+# The program that every measured gene follows, and why a gene is in none.
+followed = rg.closest_programs(rna, programs, candidates=genes, parameters=settings)
+leading = programs.groupby("source", sort=False).head(200)
+program_tfs = rg.program_regulators(leading, database, annotations, profiles=rna)
 
 annotation = rg.read_gene_annotation("gencode.v32.primary_assembly.annotation.gtf.gz",
                                      gene_types={"protein_coding"})

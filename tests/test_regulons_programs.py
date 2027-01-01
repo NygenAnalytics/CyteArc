@@ -8,6 +8,8 @@ from scipy.spatial.distance import jensenshannon
 from scipy.stats import fisher_exact
 from sklearn.metrics import adjusted_rand_score
 
+from cytearc import clustering
+from cytearc.regulons import programs as programs_module
 from cytearc.regulons.programs import (
     GENE_STATUSES,
     GeneProgramParameters,
@@ -79,17 +81,20 @@ def test_gene_programs_find_none_in_noise_at_metacell_scale():
 
 
 @pytest.mark.parametrize(
-    ("profiles", "message"),
+    ("profiles", "limit", "message"),
     [
-        (pd.DataFrame(np.ones((5, 2)), columns=["a", "a"]), "unique"),
-        (pd.DataFrame(np.ones((3, 2)), columns=["a", "b"]), "four samples"),
+        (pd.DataFrame(np.ones((5, 2)), columns=["a", "a"]), None, "unique"),
+        (pd.DataFrame(np.ones((5, 2)), columns=["a", "a"]), 0.85, "unique"),
+        (pd.DataFrame(np.ones((3, 2)), columns=["a", "b"]), None, "four samples"),
+        (pd.DataFrame(np.ones((3, 2)), columns=["a", "b"]), 0.85, "four samples"),
         # Constant genes are skipped, which leaves none to link.
-        (pd.DataFrame(np.ones((5, 2)), columns=["a", "b"]), "varying genes"),
+        (pd.DataFrame(np.ones((5, 2)), columns=["a", "b"]), None, "varying genes"),
     ],
 )
-def test_gene_programs_validates_inputs(profiles, message):
+def test_gene_programs_validates_inputs(profiles, limit, message):
+    parameters = GeneProgramParameters(maxProgramCorrelation=limit)
     with pytest.raises(ValueError, match=message):
-        gene_programs(profiles)
+        gene_programs(profiles, parameters=parameters)
 
 
 @pytest.mark.parametrize(
@@ -100,6 +105,9 @@ def test_gene_programs_validates_inputs(profiles, message):
         ({"minMembership": 1.0}, "minMembership"),
         ({"alpha": 0.0}, "alpha"),
         ({"resolution": 0.0}, "resolution"),
+        ({"maxProgramCorrelation": 0.0}, "maxProgramCorrelation"),
+        ({"maxProgramCorrelation": 1.0}, "maxProgramCorrelation"),
+        ({"maxProgramCorrelation": float("nan")}, "maxProgramCorrelation"),
     ],
 )
 def test_gene_program_parameters_reject_invalid_settings(kwargs, message):
@@ -162,6 +170,504 @@ def test_gene_programs_skip_constant_genes_whatever_their_value():
     links = coexpression_links(profiles)
     assert not links["gene_1"].str.startswith("constant").any()
     assert not links["gene_2"].str.startswith("constant").any()
+
+
+# As many programs as have distinct average profiles
+
+_DISTINCT = GeneProgramParameters(maxProgramCorrelation=0.85)
+
+
+def _planted_counts(sizes, n_samples=120, unprogrammed=0, seed=0):
+    """Return log profiles of simulated counts, and the program of each gene.
+
+    The genes of a program follow one activity over the groups of cells, each
+    by its own degree and from its own level, and -1 marks those of none.
+    """
+    rng = np.random.default_rng(seed)
+    truth = np.repeat(np.arange(len(sizes) + 1), [*sizes, unprogrammed])
+    truth = rng.permutation(np.where(truth < len(sizes), truth, -1))
+    activities = rng.normal(size=(n_samples, len(sizes)))
+    degrees = np.where(truth >= 0, rng.uniform(0.3, 0.8, len(truth)), 0.0)
+    levels = activities[:, truth] * degrees
+    levels += rng.normal(0, 0.15, size=levels.shape)
+    levels += np.log(20) + rng.normal(-0.72, 1.2, len(truth))
+    depths = rng.lognormal(0, 0.4, size=(n_samples, 1))
+    counts = rng.poisson(np.exp(levels) * depths)
+    names = [f"G{index}" for index in range(len(truth))]
+    return pd.DataFrame(np.log1p(counts / depths), columns=names), pd.Series(
+        truth, index=names
+    )
+
+
+@pytest.mark.parametrize(
+    ("sizes", "n_samples", "unprogrammed"),
+    [
+        ([20] * 4, 60, 0),
+        ([60] * 5, 200, 0),
+        ([200, 100, 50, 30, 20], 120, 50),
+        ([300] * 6 + [40], 120, 200),
+        # 2% of the genes are 60, four times the smallest program.
+        ([900, 800, 700, 585, 15], 120, 0),
+        # Few samples, in which genes also correlate by chance.
+        ([900, 800, 700, 585, 15], 60, 0),
+        pytest.param(
+            [1500, 1200, 1000, 1500, 900, 1100, 800, 1985, 15],
+            120,
+            0,
+            marks=pytest.mark.slow,
+        ),
+        pytest.param(
+            [3000, 2500, 2000, 60, 40, 30, 25, 20, 20, 15, 15],
+            300,
+            2000,
+            marks=pytest.mark.slow,
+        ),
+    ],
+)
+def test_as_many_programs_are_found_as_were_planted(sizes, n_samples, unprogrammed):
+    profiles, truth = _planted_counts(sizes, n_samples, unprogrammed, seed=2)
+
+    programs = gene_programs(profiles, parameters=_DISTINCT, nthreads=2)
+
+    planted = truth[programs["target"]].to_numpy()
+    found = pd.crosstab(programs["source"], planted)
+    assert len(found) == len(sizes)
+    # Each holds most genes of one planted program, and no others.
+    assert ((found > 0).sum(axis=1) == 1).all()
+    assert sorted(found.columns) == list(range(len(sizes)))
+    assert (found.max() >= 0.8 * np.asarray(sizes)).all()
+    numbered = programs["source"].value_counts().loc[programs["source"].unique()]
+    assert list(numbered.index) == [f"P{rank}" for rank in range(1, len(sizes) + 1)]
+    assert numbered.is_monotonic_decreasing
+
+
+@pytest.mark.parametrize(
+    ("n_samples", "n_genes"), [(12, 300), (40, 1500), (150, 100), (200, 1000)]
+)
+def test_noise_holds_no_distinct_programs(n_samples, n_genes):
+    noise = np.random.default_rng(n_samples).normal(size=(n_samples, n_genes))
+
+    programs = gene_programs(pd.DataFrame(noise).add_prefix("G"), parameters=_DISTINCT)
+
+    assert programs.empty
+    assert list(programs.columns) == ["source", "target", "membership"]
+
+
+def _gradual_profiles():
+    """Genes that turn evenly from one factor to the next, without any gaps."""
+    rng = np.random.default_rng(3)
+    angles = np.linspace(0, np.pi, 600)
+    factors = rng.normal(size=(150, 2))
+    values = np.outer(factors[:, 0], np.cos(angles))
+    values += np.outer(factors[:, 1], np.sin(angles))
+    values += 0.3 * rng.normal(size=values.shape)
+    return pd.DataFrame(values).add_prefix("G")
+
+
+@pytest.mark.parametrize("shape", ["separate", "gradual"])
+def test_distinct_programs_ignore_the_order_of_the_genes_and_the_threads(shape):
+    if shape == "separate":
+        profiles, _ = _planted_counts([400, 300, 200, 85, 15], unprogrammed=100)
+    else:
+        # Where the search starts decides where one program ends and the next
+        # begins.
+        profiles = _gradual_profiles()
+    # Two genes that no comparison of values tells apart.
+    profiles["copy"] = profiles["G0"]
+    expected = gene_programs(profiles, parameters=_DISTINCT)
+
+    rng = np.random.default_rng(1)
+    for nthreads in (1, 2, 4):
+        shuffled = profiles[rng.permutation(profiles.columns)]
+        programs = gene_programs(shuffled, parameters=_DISTINCT, nthreads=nthreads)
+        pd.testing.assert_frame_equal(programs, expected, check_exact=True)
+
+
+def test_distinct_programs_ignore_the_names_of_the_genes():
+    profiles = _gradual_profiles()
+    expected = gene_programs(profiles, parameters=_DISTINCT)
+    names = np.random.default_rng(1).permutation(profiles.columns)
+
+    programs = gene_programs(profiles.set_axis(names, axis=1), parameters=_DISTINCT)
+
+    programs["target"] = programs["target"].map(
+        dict(zip(names, profiles.columns, strict=True))
+    )
+    pd.testing.assert_frame_equal(programs, expected, check_exact=True)
+
+
+def test_distinct_programs_ignore_how_the_profiles_are_stored():
+    profiles = _gradual_profiles()
+    by_row, by_column = (
+        pd.DataFrame(
+            np.array(profiles, order=order),
+            index=profiles.index,
+            columns=profiles.columns,
+            copy=False,
+        )
+        for order in ("C", "F")
+    )
+    assert by_row.to_numpy().flags.c_contiguous
+    assert by_column.to_numpy().flags.f_contiguous
+
+    pd.testing.assert_frame_equal(
+        gene_programs(by_row, parameters=_DISTINCT),
+        gene_programs(by_column, parameters=_DISTINCT),
+        check_exact=True,
+    )
+
+
+@pytest.mark.parametrize("change", ["scale and level", "samples", "rounding"])
+def test_distinct_programs_ignore_what_correlations_ignore(change):
+    profiles = _gradual_profiles()
+    expected = gene_programs(profiles, parameters=_DISTINCT)
+    rng = np.random.default_rng(2)
+    # Standardized profiles all have the same sum and the same variance.
+    changed = (profiles - profiles.mean()) / profiles.std()
+    if change == "scale and level":
+        changed = changed * rng.uniform(0.1, 10, 600) + rng.normal(0, 5, 600)
+    elif change == "samples":
+        changed = changed.iloc[rng.permutation(150)]
+    else:
+        changed = changed * (1 + 1e-13 * rng.normal(size=changed.shape))
+
+    programs = gene_programs(changed, parameters=_DISTINCT)
+
+    pd.testing.assert_frame_equal(programs, expected)
+
+
+def _memberships_by_definition(profiles, programs):
+    """Correlate each gene with the mean standardized profile of its program's others."""
+    memberships = []
+    for _, genes in programs.groupby("source", sort=False)["target"]:
+        shapes = ((profiles - profiles.mean()) / profiles.std())[genes].to_numpy()
+        for own in range(shapes.shape[1]):
+            others = np.delete(shapes, own, axis=1).mean(axis=1)
+            memberships.append(np.corrcoef(shapes[:, own], others)[0, 1])
+    return memberships
+
+
+def _average_correlations(profiles, programs):
+    shapes = (profiles - profiles.mean()) / profiles.std()
+    averages = [
+        shapes[genes].mean(axis=1) for _, genes in programs.groupby("source")["target"]
+    ]
+    correlations = np.corrcoef(averages)
+    return correlations[np.triu_indices(len(averages), 1)]
+
+
+def test_the_limit_sets_how_alike_programs_may_be():
+    profiles = _gradual_profiles()
+
+    counts, most_alike = [], []
+    for limit in (0.3, 0.7, 0.95):
+        # Links to all 600 genes cannot be made, so no small programs are added.
+        parameters = GeneProgramParameters(maxProgramCorrelation=limit, nNeighbors=600)
+        programs = gene_programs(profiles, parameters=parameters)
+        counts.append(programs["source"].nunique())
+        most_alike.append(_average_correlations(profiles, programs).max())
+        # Genes that follow two joined programs weakly have left them.
+        np.testing.assert_allclose(
+            programs["membership"], _memberships_by_definition(profiles, programs)
+        )
+
+    assert counts[0] < counts[1] < counts[2]
+    # Without gaps between the genes, programs are added up to the limit.
+    assert most_alike[0] <= 0.3 < most_alike[1] <= 0.7
+    assert 0.85 < most_alike[2] <= 0.95
+
+
+# A module that no gene follows has no average to compare.
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize("unprogrammed", [50, 8])
+def test_members_follow_the_other_genes_of_their_program(unprogrammed):
+    # Fifty genes of no program form a module that no gene follows, and eight
+    # are spread over the others, whose averages they must not change.
+    profiles, truth = _planted_counts([200, 100, 50, 30, 20], 120, unprogrammed, seed=4)
+
+    programs = gene_programs(profiles, parameters=_DISTINCT)
+
+    assert (truth[programs["target"]] >= 0).all()
+    for _, program in programs.groupby("source"):
+        assert program["membership"].is_monotonic_decreasing
+    np.testing.assert_allclose(
+        programs["membership"], _memberships_by_definition(profiles, programs)
+    )
+    # The least that 408 genes over 120 samples ask for.
+    assert programs["membership"].min() >= np.tanh(3.66 / np.sqrt(117))
+    status = closest_programs(profiles, programs, parameters=_DISTINCT)
+    grouped = status[status["status"] == "grouped"].set_index("gene")
+    np.testing.assert_allclose(
+        grouped.loc[programs["target"], "correlation"], programs["membership"]
+    )
+
+
+def _shared_factor_profiles(shared):
+    """Two programs of 300 genes, 30 of each also following a third factor by ``shared``."""
+    rng = np.random.default_rng(5)
+    factors = rng.normal(size=(200, 3))
+    own = np.repeat([0, 1], 300)
+    values = factors[:, own] + 0.3 * rng.normal(size=(200, 600))
+    follows = np.r_[0:30, 300:330]
+    values[:, follows] += shared * factors[:, [2]]
+    return pd.DataFrame(values).add_prefix("G"), follows
+
+
+@pytest.mark.parametrize(("shared", "count"), [(0.6, 2), (3.0, 3)])
+def test_genes_leave_their_program_for_one_that_they_follow_more_closely(shared, count):
+    profiles, follows = _shared_factor_profiles(shared)
+
+    programs = gene_programs(profiles, parameters=_DISTINCT)
+
+    # What the genes of two programs share is a program of its own only where
+    # it shapes their profiles more than their programs do.
+    assert programs["source"].nunique() == count
+    sets = programs.groupby("source")["target"].apply(frozenset).tolist()
+    assert (frozenset(f"G{index}" for index in follows) in sets) == (count == 3)
+
+
+def test_genes_join_a_small_program_for_what_their_own_leaves_unexplained():
+    # Forty genes follow the large program weakly, and hold a little of what the
+    # genes of the small one share beyond it.
+    rng = np.random.default_rng(2)
+    factors = np.linalg.qr(rng.normal(size=(150, 2)))[0] * np.sqrt(150)
+    shares = np.repeat([[0.8, 0], [0.6, 0.6], [0.35, 0.25]], [3000, 15, 40], axis=0)
+    noise = rng.normal(size=(150, 3055)) * np.sqrt(1 - (shares**2).sum(axis=1))
+    profiles = pd.DataFrame(factors @ shares.T + noise).add_prefix("G")
+
+    programs = gene_programs(profiles, parameters=_DISTINCT)
+
+    large, small = (group for _, group in programs.groupby("source")["target"])
+    assert (
+        {f"G{i}" for i in range(3000, 3015)} < set(small) < set(profiles.columns[3000:])
+    )
+    values = (profiles - profiles.mean()) / profiles.std()
+    average = values[large].mean(axis=1)
+    beyond = values[small].sub(
+        np.outer(average, average @ values[small]) / (average @ average)
+    )
+    beyond /= beyond.std()
+    shared = [
+        beyond[gene].corr(beyond.drop(columns=gene).mean(axis=1)) for gene in small
+    ]
+    # The least that 3,055 genes over 150 samples ask for.
+    assert min(shared) >= np.tanh(4.154 / np.sqrt(147)) - 0.005
+
+
+@pytest.mark.parametrize("seed", [1, 2])
+def test_genes_alike_to_a_program_join_it_when_too_few_for_their_own(seed):
+    # The search groups nine genes that follow the large program with nine weak
+    # ones, so that their average is distinct. The weak ones follow no program,
+    # and without them the nine are too few for one and alike to the large one.
+    rng = np.random.default_rng(seed)
+    factors = np.linalg.qr(rng.normal(size=(200, 2)))[0] * np.sqrt(200)
+    shares = np.repeat([[0.9, 0], [0.87, 0.42], [0, 0.25]], [100, 9, 9], axis=0)
+    noise = rng.normal(size=(200, 118)) * np.sqrt(1 - (shares**2).sum(axis=1))
+    profiles = pd.DataFrame(factors @ shares.T + noise).add_prefix("G")
+
+    programs = gene_programs(profiles, parameters=_DISTINCT)
+
+    assert programs["source"].unique().tolist() == ["P1"]
+    assert set(programs["target"]) == set(profiles.columns[:109])
+
+
+def _profiles_with_pathways(seed):
+    """Three large programs, and the genes of a small one among those of the first.
+
+    Each gene also follows one of twelve pathways that run across the three
+    programs, so what its program leaves of it is linked to other genes.
+    """
+    rng = np.random.default_rng(seed)
+    factors, pathways = rng.normal(size=(200, 3)), rng.normal(size=(200, 12))
+    values = factors[:, np.arange(1500) % 3]
+    values = values + 0.4 * pathways[:, rng.integers(0, 12, 1500)]
+    values += 0.5 * rng.normal(size=values.shape)
+    small = np.arange(0, 42, 3)
+    values[:, small] = factors[:, [0]] + 0.5 * pathways[:, [0]]
+    values[:, small] += 0.7 * rng.normal(size=(200, 1))
+    values[:, small] += 0.3 * rng.normal(size=(200, 14))
+    return pd.DataFrame(values).add_prefix("G"), frozenset(f"G{i}" for i in small)
+
+
+@pytest.mark.parametrize("seed", [6, 7])
+def test_a_small_program_is_found_where_every_gene_is_linked(seed):
+    profiles, small = _profiles_with_pathways(seed)
+
+    programs = gene_programs(profiles, parameters=_DISTINCT)
+
+    sets = programs.groupby("source")["target"].apply(frozenset).tolist()
+    assert len(sets) == 4
+    assert small in sets
+    # Its genes follow the large program too, but are in one program only.
+    assert programs["target"].is_unique
+
+
+@pytest.mark.parametrize(
+    ("shared", "min_size", "sizes"),
+    [
+        (0.0, 6, [300, 294, 6]),
+        (0.0, 7, [300, 300]),
+        # Six more genes are linked to the six, but follow the large program more
+        # closely, which leaves too few.
+        (0.2, 10, [300, 300]),
+    ],
+)
+def test_genes_too_few_for_a_program_stay_in_the_larger_one(shared, min_size, sizes):
+    rng = np.random.default_rng(5)
+    factors = rng.normal(size=(200, 3))
+    values = factors[:, np.repeat([0, 1], 300)] + 0.3 * rng.normal(size=(200, 600))
+    values[:, :6] += 1.5 * factors[:, [2]]
+    values[:, 6:12] += shared * factors[:, [2]]
+    profiles = pd.DataFrame(values).add_prefix("G")
+    parameters = GeneProgramParameters(maxProgramCorrelation=0.85, minSize=min_size)
+
+    programs = gene_programs(profiles, parameters=parameters)
+
+    assert programs["source"].value_counts().tolist() == sizes
+
+
+def test_the_search_for_small_programs_takes_the_seed_and_the_neighbors(monkeypatch):
+    partition = clustering.leiden_membership
+    calls = []
+
+    def recorded(graph, resolution, seed, **options):
+        calls.append((graph, seed))
+        return partition(graph, resolution, seed, **options)
+
+    monkeypatch.setattr(clustering, "leiden_membership", recorded)
+    profiles, _ = _profiles_with_pathways(6)
+
+    for n_neighbors, seed in ((2, 5), (40, 6)):
+        parameters = GeneProgramParameters(
+            maxProgramCorrelation=0.85, nNeighbors=n_neighbors, seed=seed
+        )
+        gene_programs(profiles, parameters=parameters)
+
+    (few, first), (many, second) = calls
+    assert (first, second) == (5, 6)
+    # Every gene has a link, which counts once for each of its two genes.
+    assert 1500 <= few.nnz <= 2 * 2 * 1500 < many.nnz <= 2 * 40 * 1500
+
+
+@pytest.mark.parametrize(("limit", "sizes"), [(0.85, [1037]), (0.95, [1022, 18])])
+def test_a_small_program_that_is_too_alike_joins_the_other(limit, sizes):
+    rng = np.random.default_rng(6)
+    factors = rng.normal(size=(200, 2))
+    values = factors[:, [0]] + 0.3 * rng.normal(size=(200, 1040))
+    # The average of the first eighteen genes correlates by 0.9 with that of the
+    # others, which three of the eighteen do not follow.
+    values[:, :15] += 0.45 * factors[:, [1]]
+    values[:, 15:18] += 0.6 * factors[:, [1]] - 0.9 * factors[:, [0]]
+    profiles = pd.DataFrame(values).add_prefix("G")
+
+    parameters = GeneProgramParameters(maxProgramCorrelation=limit)
+    programs = gene_programs(profiles, parameters=parameters)
+
+    assert programs["source"].value_counts().tolist() == sizes
+    weak = programs["target"].isin(["G15", "G16", "G17"])
+    assert weak.sum() == (3 if len(sizes) == 2 else 0)
+    # Memberships do not count the genes that left the joined program.
+    np.testing.assert_allclose(
+        programs["membership"], _memberships_by_definition(profiles, programs)
+    )
+
+
+def test_a_program_is_not_split_into_halves_below_the_least_size():
+    rng = np.random.default_rng(0)
+    factors = rng.normal(size=(120, 4))
+    values = factors[:, np.repeat([0, 1, 2], [140, 140, 16])]
+    # The sixteen genes of the third program lean to two sides, eight to each.
+    values[:, 280:] += 0.3 * factors[:, [3]] * np.tile([1, -1], 8)
+    values += 0.4 * rng.normal(size=values.shape)
+
+    programs = gene_programs(pd.DataFrame(values).add_prefix("G"), parameters=_DISTINCT)
+
+    assert programs["source"].value_counts().tolist() == [140, 140, 16]
+
+
+@pytest.mark.parametrize(
+    ("settings", "least"),
+    [
+        ({"minMembership": 0.7}, 0.7),
+        # The normal quantile of 1e-9 / 300 is 6.86.
+        ({"alpha": 1e-9}, np.tanh(6.86 / np.sqrt(117))),
+    ],
+)
+def test_distinct_programs_hold_the_genes_that_follow_them_closely(settings, least):
+    profiles, _ = _planted_counts([140, 100, 60], n_samples=120)
+    parameters = GeneProgramParameters(maxProgramCorrelation=0.85, **settings)
+    loose = gene_programs(profiles, parameters=_DISTINCT)
+
+    strict = gene_programs(profiles, parameters=parameters)
+
+    assert strict["source"].nunique() == loose["source"].nunique() == 3
+    assert loose["membership"].min() < least <= strict["membership"].min()
+    # The genes that were left out follow even their closest program too weakly.
+    # A few just reach the least, now that weaker genes have left the program.
+    fit = closest_programs(profiles, strict, parameters=parameters)
+    left_out = fit.loc[fit["status"] != "grouped", "correlation"]
+    assert len(left_out) == 300 - len(strict)
+    assert left_out.max() < least + 0.01
+
+
+def test_no_gene_follows_a_program_perfectly():
+    profiles, _ = _planted_counts([40, 30], n_samples=80)
+
+    # So small a level asks for a correlation that rounds to one.
+    parameters = GeneProgramParameters(maxProgramCorrelation=0.85, alpha=1e-300)
+
+    assert gene_programs(profiles, parameters=parameters).empty
+
+
+def test_distinct_programs_of_few_genes():
+    profiles, _ = _planted_counts([12], n_samples=80)
+
+    programs = gene_programs(profiles, parameters=_DISTINCT)
+
+    assert set(programs["target"]) == set(profiles.columns)
+    assert (programs["source"] == "P1").all()
+    # Fewer genes than a program holds, or none that varies.
+    assert gene_programs(profiles.iloc[:, :9], parameters=_DISTINCT).empty
+    assert gene_programs(profiles * 0.0, parameters=_DISTINCT).empty
+
+
+def test_distinct_programs_skip_constant_genes_and_refuse_missing_values():
+    profiles, _ = _planted_counts([40, 30], n_samples=80)
+    expected = gene_programs(profiles, parameters=_DISTINCT)
+    # The weakest gene would not follow its program closely enough among 5,070.
+    assert expected["membership"].min() < np.tanh(4.27 / np.sqrt(77))
+
+    constant = pd.DataFrame(0.1, index=profiles.index, columns=range(5000))
+    constant = constant.add_prefix("constant")
+    with_constant = pd.concat(
+        [profiles.iloc[:, :3], constant, profiles.iloc[:, 3:]], axis=1
+    )
+
+    programs = gene_programs(with_constant, parameters=_DISTINCT)
+    pd.testing.assert_frame_equal(programs, expected)
+    profiles.loc[0, "G5"] = np.nan
+    with pytest.raises(ValueError, match="G5"):
+        gene_programs(profiles, parameters=_DISTINCT)
+
+
+@pytest.mark.parametrize(
+    ("n_samples", "n_genes"), [(40, 200), (100, 200), (300, 60), (300, 2000)]
+)
+def test_reduced_profiles_keep_the_distances_between_genes(n_samples, n_genes):
+    rng = np.random.default_rng(7)
+    # Sixty factors without noise, which a hundred components hold.
+    values = rng.normal(size=(n_samples, 60)) @ rng.normal(size=(60, n_genes))
+    unit, _ = programs_module._standardize(values)
+
+    reduced = programs_module._leading_coordinates(unit)
+
+    assert reduced.shape[1] <= 101
+    np.testing.assert_allclose(reduced.sum(axis=1), 0.0, atol=1e-9)
+    np.testing.assert_allclose(
+        reduced[:50] @ reduced[:50].T / n_samples,
+        np.corrcoef(values[:, :50], rowvar=False),
+        atol=1e-9,
+    )
 
 
 def _links_by_definition(profiles, n_neighbors, least):
