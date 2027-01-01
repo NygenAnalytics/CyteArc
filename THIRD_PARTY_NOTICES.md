@@ -489,6 +489,15 @@ The comparison of potency scores in [Methods and limitations](https://docs.nygen
 | Dentate gyrus | Hochgerner et al. (2018), Nature Neuroscience 21:290-299, doi:10.1038/s41593-017-0056-2, as `data/DentateGyrus/10X43_1.h5ad` of <https://github.com/theislab/scvelo_notebooks> | No license file |
 | Myeloid progenitors | Paul et al. (2015), Cell 163:1663-1677, doi:10.1016/j.cell.2015.11.013, as Scanpy's `paul15.h5` | Scanpy states no license for the file |
 
+## Data that validated the gene programs
+
+The metacells of `ds.clusters.metacells`, the genes that `ds.regulons.varying_genes` keeps and the programs of `cytearc.regulons.gene_programs` were compared with other methods, and with shuffled cells and planted genes, on these datasets. The repository does not hold the lung cells, and neither the tests nor the documentation download them.
+
+| Validation | Source | License or terms |
+| --- | --- | --- |
+| Pancreas, blood, Kang PBMC, Tabula Sapiens and mouse brain | The `bastidas-ponce_4K_pancreas-d15_rnaseq`, `tenx_5K_pbmc_rnaseq`, `kang_29K_ctrl-ifnb_pbmc_rnaseq`, `tabula_sapiens_100k` and `tenx_1.3M_brain_rnaseq` examples, credited under "Example datasets" | Those of each example |
+| Lung | Watanabe et al. (2022), American Journal of Respiratory Cell and Molecular Biology 67:708-719, doi:10.1165/rcmb.2021-0555OC, from CZ CELLxGENE Discover, <https://cellxgene.cziscience.com/collections/dc4cd1f7-667a-4c29-ae77-9401b9700d7f>: 11,337 of its 57,918 cells, at most 40 of each cell type from each of 16 donors | CC BY 4.0 |
+
 ## Data that validated LocalMAP
 
 The comparisons of LocalMAP's inputs, and of LocalMAP with UMAP, in [Methods and limitations](https://docs.nygen.io/CyteArc/reference/methods#localmap-method) ran on the `bastidas-ponce_4K_pancreas-d15_rnaseq`, `kang_15K_pbmc_rnaseq`, `tabula_sapiens_100k` and `tabula_sapiens` examples, credited under "Example datasets". The repository holds none of them, and neither the tests nor the documentation download them.
