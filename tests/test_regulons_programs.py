@@ -346,13 +346,34 @@ def test_genes_leave_their_program_for_one_that_they_follow_more_closely(shared,
     assert (frozenset(f"G{index}" for index in follows) in sets) == (count == 3)
 
 
+@pytest.mark.parametrize("seed", [6, 7])
+def test_a_small_program_is_found_where_every_gene_is_linked(seed):
+    rng = np.random.default_rng(seed)
+    factors, pathways = rng.normal(size=(200, 3)), rng.normal(size=(200, 12))
+    # Each gene also follows one of twelve pathways that run across the three
+    # programs, so what its program leaves of it is linked to other genes.
+    values = factors[:, np.arange(1500) % 3]
+    values = values + 0.4 * pathways[:, rng.integers(0, 12, 1500)]
+    values += 0.5 * rng.normal(size=values.shape)
+    small = np.arange(0, 42, 3)
+    values[:, small] = factors[:, [0]] + 0.5 * pathways[:, [0]]
+    values[:, small] += 0.7 * rng.normal(size=(200, 1))
+    values[:, small] += 0.3 * rng.normal(size=(200, 14))
+
+    programs = gene_programs(pd.DataFrame(values).add_prefix("G"), parameters=_DISTINCT)
+
+    sets = programs.groupby("source")["target"].apply(frozenset).tolist()
+    assert len(sets) == 4
+    assert frozenset(f"G{index}" for index in small) in sets
+
+
 @pytest.mark.parametrize(("limit", "count"), [(0.85, 1), (0.95, 2)])
 def test_a_small_program_that_is_too_alike_joins_the_other(limit, count):
     rng = np.random.default_rng(6)
     factors = rng.normal(size=(200, 2))
     values = factors[:, [0]] + 0.3 * rng.normal(size=(200, 1040))
     # Their average correlates by 0.9 with that of the others.
-    values[:, :15] += 0.48 * factors[:, [1]] + 0.0
+    values[:, :15] += 0.48 * factors[:, [1]]
     profiles = pd.DataFrame(values).add_prefix("G")
 
     parameters = GeneProgramParameters(maxProgramCorrelation=limit)

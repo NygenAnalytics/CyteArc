@@ -43,6 +43,10 @@ GENE_STATUSES = ("grouped", "constant", "not_candidate", "weak", "missed")
 # The leading components of the samples on which programs are searched for.
 _COMPONENTS = 100
 
+# The Leiden resolution that finds the groups of small programs when every gene
+# is linked. It falls in proportion to the share of genes that are, down to 1.
+_SMALL_RESOLUTION = 4.0
+
 
 @dataclass(frozen=True, slots=True)
 class GeneProgramParameters:
@@ -262,11 +266,12 @@ def _distinct_programs(
         programs = _with_small_programs(
             unit, programs, parameters, least, block_size, nthreads
         )
+
+    def members(genes: np.ndarray) -> np.ndarray:
+        return _kept(genes, lambda genes: _others_correlation(unit[:, genes]) >= least)
+
+    programs = [members(genes) for genes in programs]
     while True:
-        programs = [
-            _kept(genes, lambda genes: _others_correlation(unit[:, genes]) >= least)
-            for genes in programs
-        ]
         programs = [genes for genes in programs if len(genes) >= parameters.minSize]
         if len(programs) < 2:
             return programs
@@ -275,7 +280,7 @@ def _distinct_programs(
         first, second = sorted(np.unravel_index(np.argmax(alike), alike.shape))
         if alike[first, second] <= limit:
             return programs
-        programs[first] = np.union1d(programs[first], programs.pop(second))
+        programs[first] = members(np.union1d(programs[first], programs.pop(second)))
 
 
 def _with_small_programs(
@@ -304,7 +309,11 @@ def _with_small_programs(
     links = _link_graph(
         unexplained, replace(parameters, minCorrelation=least), block_size
     )
-    groups = leiden_membership(links, 1.0, parameters.seed, nthreads=nthreads)
+    # The more genes are linked, the more Leiden hides small groups in large ones.
+    linked = np.count_nonzero(np.diff(links.indptr)) / len(followed)
+    groups = leiden_membership(
+        links, max(1.0, _SMALL_RESOLUTION * linked), parameters.seed, nthreads=nthreads
+    )
 
     def follow(genes: np.ndarray) -> np.ndarray:
         closer: np.ndarray = _others_correlation(unit[:, genes]) > followed[genes]
