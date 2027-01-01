@@ -114,7 +114,6 @@ from ...trajectory.feature_modules import (
 )
 from ...trajectory.feature_changes import (
     MIN_PROFILE_BINS,
-    ProfileChanges,
     require_profile_bins as _require_profile_bins_impl,
 )
 from ...trajectory.lineage_changes import (
@@ -129,7 +128,6 @@ from ...trajectory.parameters import (
     FATE_PARAMETERS as _FATE_PARAMETERS,
     aggregation_module_settings as _aggregation_module_settings,
     pseudotime_parameter_names as _pseudotime_parameter_names,
-    requested_ann_params,
     require_exact_record_keys as _require_exact_record_keys,
     resolve_aggregation_ann_params,
     resolve_pseudotime_parameters as _resolve_pseudotime_parameters,
@@ -142,7 +140,6 @@ from ...trajectory.artifacts import (
     FATE_DIRECTION_INPUTS as _FATE_DIRECTION_INPUTS,
     FATE_INPUTS as _FATE_INPUTS,
     LINEAGE_AGGREGATION_INPUTS as _LINEAGE_AGGREGATION_INPUTS,
-    LINEAGE_AGGREGATION_PAYLOAD as _LINEAGE_AGGREGATION_PAYLOAD,
     LINEAGE_CURVE_INPUTS as _LINEAGE_CURVE_INPUTS,
     LINEAGE_CURVE_PAYLOAD as _LINEAGE_CURVE_PAYLOAD,
     LINEAGE_DRIVER_INPUTS as _LINEAGE_DRIVER_INPUTS,
@@ -176,7 +173,9 @@ from ...trajectory.artifacts import (
     listed_labels_bytes,
     lineage_aggregation_check_bytes as _lineage_aggregation_check_bytes_impl,
     lineage_aggregation_load_bytes as _lineage_aggregation_load_bytes_impl,
+    lineage_aggregation_payload as _lineage_aggregation_payload,
     lineage_aggregation_payload_is_valid as _lineage_aggregation_payload_is_valid,
+    lineage_aggregation_table_bytes as _lineage_aggregation_table_bytes_impl,
     lineage_curve_payload_is_valid as _lineage_curve_payload_is_valid,
     lineage_driver_payload_is_valid as _lineage_driver_payload_is_valid,
     lineage_marker_payload_is_valid as _lineage_marker_payload_is_valid,
@@ -577,23 +576,23 @@ def _lineage_cells_bytes(n_cells: int, n_lineages: int, n_sinks: int) -> int:
 def _feature_modules(
     data: np.ndarray,
     valid: np.ndarray,
-    changes: ProfileChanges | None,
+    changing: np.ndarray | None,
     parameters: Mapping[str, Any],
     *,
     ann_params: Mapping[str, Any],
     nthreads: int,
 ) -> np.ndarray:
-    """Return the module of each valid feature of a pseudotime aggregation.
+    """Return the module of each valid feature of an aggregation, from the rows of ``data``.
 
-    With ``changes``, how each feature's profile changes, the number of
-    modules follows from the profiles. The features whose profiles do not
-    change are then left out: ``valid`` is cleared and ``data`` zeroed for
-    them in place, as for the features that ``min_exp`` leaves out.
+    With ``changing``, which features have a profile that changes, the number
+    of modules follows from the profiles. The other features are then left
+    out: ``valid`` is cleared and ``data`` zeroed for them in place, as for
+    the features that ``min_exp`` leaves out.
     """
     min_exp = parameters["min_exp"]
     n_selected = len(valid)
     retained = int(np.count_nonzero(valid))
-    if changes is None:
+    if changing is None:
         n_neighbors = parameters["n_neighbours"]
         n_clusters = parameters["n_clusters"]
         if retained < 2 or n_neighbors >= retained or n_clusters > retained:
@@ -616,7 +615,6 @@ def _feature_modules(
         )
     from ...trajectory.feature_modules import distinct_modules
 
-    changing = changes.changing
     kept = int(np.count_nonzero(changing))
     if kept < 2:
         raise ValueError(
@@ -638,6 +636,13 @@ def _feature_modules(
     return modules
 
 
+def _module_column(group: Any, repeats: int = 1) -> pd.arrays.IntegerArray:
+    """Return the module of each selected feature of a saved aggregation, missing without one, ``repeats`` times over."""
+    modules = np.asarray(_stored_values(group, "feature_clusters"), dtype=np.int64)
+    grouped = np.asarray(_stored_values(group, "valid_features"), dtype=bool)
+    return pd.arrays.IntegerArray(np.tile(modules, repeats), np.tile(~grouped, repeats))
+
+
 def _aggregation_table(group: Any, feature_indices: np.ndarray) -> pd.DataFrame:
     """Return how each selected feature of a saved aggregation changes, with its module."""
 
@@ -646,7 +651,6 @@ def _aggregation_table(group: Any, feature_indices: np.ndarray) -> pd.DataFrame:
             as_zarr_array(group[name], name=name), feature_indices
         ).astype(str)
 
-    changing = np.asarray(_stored_values(group, "valid_features"), dtype=bool)
     return pd.DataFrame(
         {
             "feature_index": feature_indices,
@@ -657,12 +661,9 @@ def _aggregation_table(group: Any, feature_indices: np.ndarray) -> pd.DataFrame:
                     name: np.asarray(_stored_values(group, name), dtype=np.float64)
                     for name in _CHANGE_STATISTICS
                 },
-                changing,
+                np.asarray(_stored_values(group, "valid_features"), dtype=bool),
             ),
-            "module": pd.arrays.IntegerArray(
-                np.asarray(_stored_values(group, "feature_clusters"), dtype=np.int64),
-                ~changing,
-            ),
+            "module": _module_column(group),
         }
     )
 
@@ -6287,7 +6288,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         clusts = _feature_modules(
             full_data,
             valid_features,
-            changes,
+            None if changes is None else changes.changing,
             validated_parameters,
             ann_params=resolved_ann_params,
             nthreads=self.nthreads,
@@ -6580,6 +6581,77 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             feature_names=feature_names,
         )
 
+    def _stream_lineage_profiles(
+        self,
+        assay: Assay,
+        axes: _LineageCells,
+        feature_indices: np.ndarray,
+        *,
+        n_bins: int,
+        smoothing: float,
+        batch_size: int | None,
+        norm_params: dict[str, Any],
+        later_bytes: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Stream normalized features and return their smoothed profiles along each lineage.
+
+        ``later_bytes`` is what the caller then holds of the profiles, them
+        included.
+
+        Returns:
+            The profiles, features by lineages by bins, each feature's mean
+            over the scored cells, each bin's mean pseudotime, and each
+            lineage's total fate weight.
+        """
+        n_lineages = len(axes.lineages)
+        # Building the operator holds it alongside the cells' fate weights.
+        operator_bytes = axes.nbytes + _bin_operator_bytes_impl(
+            len(axes.cell_indices), n_lineages, n_bins
+        )
+        if operator_bytes >= self.memoryBytes:
+            raise MemoryBudgetError(
+                f"Binning {len(axes.cell_indices)} cells along {n_lineages} "
+                f"lineages needs about {operator_bytes} bytes, which exceeds the "
+                f"memory budget of {self.memoryBytes} bytes.",
+                needed_bytes=operator_bytes + 1,
+                budget_bytes=int(self.memoryBytes),
+                item="the bin operator beside the fate weights",
+                remedy="profile fewer lineages",
+            )
+        operator, bin_ordering, lineage_weight = _equal_mass_bin_operator_impl(
+            axes.ordering, axes.weights, n_bins
+        )
+        feature_names = _feature_names_at(assay, feature_indices)
+        # The cells' fate weights, the operator, the feature names, and what the
+        # caller holds of the profiles.
+        resident_bytes = (
+            axes.nbytes
+            + int(
+                operator.data.nbytes + operator.indices.nbytes + operator.indptr.nbytes
+            )
+            + feature_names.nbytes
+            + later_bytes
+        )
+
+        profiles, means = _stream_lineage_profiles_impl(
+            _normalized_feature_blocks(
+                assay,
+                axes.cell_indices,
+                feature_indices,
+                batch_size,
+                "Binning features along lineages",
+                resident_bytes=resident_bytes,
+                norm_params=norm_params,
+            ),
+            feature_indices,
+            operator,
+            _bin_smoothing_matrix_impl(n_bins, smoothing),
+            n_lineages,
+            nthreads=self.nthreads,
+            feature_names=feature_names,
+        )
+        return profiles, means, bin_ordering, lineage_weight
+
     def _stream_lineage_noise(
         self,
         assay: Assay,
@@ -6591,12 +6663,14 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         batch_size: int | None,
         norm_params: dict[str, Any],
         message: str,
+        later_bytes: int = 0,
     ) -> tuple[LineageNoise, LineageWeights]:
         """Stream normalized features and measure how their profiles and cells vary along each lineage.
 
         Every lineage of the fate map takes part, whichever ``axes`` selects,
         so that what one lineage's cells bring into another's profile is
         known, and a lineage's result does not depend on the others selected.
+        ``later_bytes`` is what the caller then holds beside what this returns.
         """
         fate = axes.fate
         _, columns = _select_lineages_impl(fate.sink_labels, axes.lineages)
@@ -6616,6 +6690,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 len(columns),
                 n_bins,
             )
+            + later_bytes
         )
         if resident_bytes >= self.memoryBytes:
             raise MemoryBudgetError(
@@ -6976,12 +7051,14 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         names: tuple[str, ...],
         *,
         method: str = "correlation",
+        rows: np.ndarray | None = None,
     ) -> pd.DataFrame:
         """Return the long table of per-feature, per-lineage statistics.
 
         ``names`` are the saved arrays of statistics, of which
         ``trajectory.results.marker_columns`` makes the columns that a marker
-        search by ``method`` gives.
+        search by ``method`` gives. ``rows`` are the rows of the arrays that
+        hold the selected features, when these are not the features' indices.
         """
         group = record.group
         indices = record.feature_indices
@@ -6993,7 +7070,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         }
         statistics = {
             name: read_array_rows_chunkwise(
-                as_zarr_array(group[name], name=name), indices
+                as_zarr_array(group[name], name=name), indices if rows is None else rows
             )
             for name in names
         }
@@ -7365,8 +7442,9 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         smoothing: float = 2.0,
         min_exp: float = 1e-3,
         z_scale: bool = True,
-        n_neighbors: int = 11,
-        n_clusters: int = 10,
+        n_neighbors: int | None = None,
+        n_clusters: int | Literal["auto"] = 10,
+        max_module_correlation: float | None = None,
         batch_size: int | None = None,
         ann_params: dict | None = None,
         nan_cluster_value: int = -1,
@@ -7386,6 +7464,14 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         profiles across all lineages are grouped into ``n_clusters`` modules,
         as :meth:`aggregation` groups them along one pseudotime.
 
+        ``n_clusters="auto"`` finds the number of modules from the profiles
+        across all lineages, as :meth:`aggregation` finds it along one
+        pseudotime. It first leaves out features that change along none of
+        the lineages, by the test of :meth:`lineage_markers` with
+        ``method="any_shape"``, at a false discovery rate of 1% within each
+        lineage. The table of the loaded result then says how each selected
+        feature changes along each lineage, with its module.
+
         Features that some source of a merged store's cells did not measure
         are left out, with a warning, as the DataStore API reference's
         contracts for stores merged from sources of different features say.
@@ -7403,15 +7489,23 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 its profiles need this smoothing most.
             min_exp: Minimum mean normalized expression required for clustering.
             z_scale: Whether to standardize each retained feature.
-            n_neighbors: Number of neighbors in the feature graph.
-            n_clusters: Number of feature modules to create.
+            n_neighbors: Number of neighbors in the feature graph, 11 when
+                None. Only valid when ``n_clusters`` is a number.
+            n_clusters: Number of feature modules to create, or ``"auto"`` to
+                find it from the profiles and leave out features that change
+                along none of the lineages.
+            max_module_correlation: Highest Pearson correlation between the
+                averages of two modules that ``n_clusters="auto"`` finds, over
+                the bins of all lineages, between 0 and 1 and 0.85 when None.
+                Only valid with ``"auto"``.
             batch_size: Number of features processed per batch. ``None``
                 sizes batches to the memory budget.
             ann_params: The distance between profiles, as ``{"space": "l2"}``,
                 the squared Euclidean distance and the default; ``"ip"``,
                 one minus the inner product; or ``"cosine"``, one minus the
                 cosine similarity. Another name, such as a setting of an
-                approximate search like ``ef``, raises ``ValueError``.
+                approximate search like ``ef``, raises ``ValueError``. Only
+                valid when ``n_clusters`` is a number.
             nan_cluster_value: Value assigned to features excluded from clustering.
             invalidate_cache: Compute a new result even when one matches.
             **norm_params: Extra keyword arguments forwarded to normalized
@@ -7421,12 +7515,12 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             Reference to the immutable ``lineage_aggregation`` artifact.
 
         Raises:
+            ValueError: If fewer than two features can be grouped, or a
+                setting does not apply to ``n_clusters``.
             UnmeasuredCellsError: If the assay did not measure a scored cell.
         """
         z_scale = bool_argument(z_scale, "z_scale")
         invalidate_cache = bool_argument(invalidate_cache, "invalidate_cache")
-        from ...trajectory.feature_dynamics import knn_clustering
-
         reject_unknown_normalization_params(
             norm_params,
             caller="run_lineage_aggregation",
@@ -7436,7 +7530,12 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             if batch_size is None
             else integer_argument(batch_size, "batch_size", minimum=1)
         )
-        n_neighbors = integer_argument(n_neighbors, "n_neighbors", minimum=1)
+        module_settings = _aggregation_module_settings(
+            n_clusters=n_clusters,
+            n_neighbors=n_neighbors,
+            ann_params=ann_params,
+            max_module_correlation=max_module_correlation,
+        )
         if lineages is not None and not isinstance(lineages, list):
             raise TypeError("lineages must be a list of sink labels or None")
         assay = self._lineage_feature_assay(fate, features)
@@ -7460,9 +7559,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 "smoothing": smoothing,
                 "min_exp": min_exp,
                 "z_scale": z_scale,
-                "n_neighbours": n_neighbors,
-                "n_clusters": n_clusters,
-                "ann_params": requested_ann_params(ann_params),
+                **module_settings,
                 "nan_cluster_value": nan_cluster_value,
             }
         )
@@ -7489,11 +7586,11 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         )
         if len(feature_indices) < 2:
             raise ValueError("At least two selected features are required")
-        if n_neighbors >= len(feature_indices):
+        if n_neighbors is not None and n_neighbors >= len(feature_indices):
             raise ValueError(
                 "n_neighbors must be smaller than the selected feature count"
             )
-        if n_clusters > len(feature_indices):
+        if not isinstance(n_clusters, str) and n_clusters > len(feature_indices):
             raise ValueError("n_clusters cannot exceed the selected feature count")
         n_lineages = len(axes.lineages)
         lineage_totals = axes.weights.sum(axis=0)
@@ -7504,11 +7601,14 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 f"weight of {float(lineage_totals[light[0]]):.3g}, below "
                 f"n_bins={n_bins}; request fewer bins"
             )
-        smoothing_matrix = _bin_smoothing_matrix_impl(n_bins, validated["smoothing"])
         dims = n_lineages * n_bins
-        resolved_ann_params = resolve_aggregation_ann_params(
-            validated["ann_params"], dim=dims
-        )
+        if n_neighbors is None:
+            _require_profile_bins_impl(n_bins, "n_bins")
+            resolved_ann_params: dict[str, Any] = {}
+        else:
+            resolved_ann_params = resolve_aggregation_ann_params(
+                validated["ann_params"], dim=dims
+            )
         input_fingerprints = [
             array_digest(values)
             for values in (
@@ -7542,6 +7642,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             batch_size=batch_size,
             nthreads=self.nthreads,
             invalidate_cache=invalidate_cache,
+            max_module_correlation=validated.get("max_module_correlation"),
         )
         planned = arguments.plan(
             self.zw,
@@ -7566,6 +7667,13 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 ArrayRequirement("lineage_weight", shape=(n_lineages,), dtype_kind="f"),
                 ArrayRequirement("feature_names", shape=(n_features,)),
                 ArrayRequirement("feature_ids", shape=(n_features,)),
+                *(
+                    ArrayRequirement(
+                        name, shape=(n_selected, n_lineages), dtype_kind="f"
+                    )
+                    for name in _CHANGE_STATISTICS
+                    if name in _lineage_aggregation_payload(n_clusters)
+                ),
             ),
             required_attributes=(
                 AttributeRequirement(
@@ -7602,82 +7710,68 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             f"Lineage profiles: binning {n_selected} features into {n_bins} bins "
             f"over {n_lineages} lineages"
         )
-        # Building the operator holds it alongside the cells' fate weights.
-        operator_bytes = axes.nbytes + _bin_operator_bytes_impl(
-            len(axes.cell_indices), n_lineages, n_bins
-        )
-        if operator_bytes >= self.memoryBytes:
-            raise MemoryBudgetError(
-                f"Binning {len(axes.cell_indices)} cells along {n_lineages} "
-                f"lineages needs about {operator_bytes} bytes, which exceeds the "
-                f"memory budget of {self.memoryBytes} bytes.",
-                needed_bytes=operator_bytes + 1,
-                budget_bytes=int(self.memoryBytes),
-                item="the bin operator beside the fate weights",
-                remedy="profile fewer lineages",
-            )
-        operator, bin_ordering, lineage_weight = _equal_mass_bin_operator_impl(
-            axes.ordering, axes.weights, n_bins
-        )
-        feature_names = _feature_names_at(assay, feature_indices)
-        # The cells' fate weights, the operator, the feature names, three
-        # copies of the profiles, streamed, finalized and clustered, and what
-        # the search for each profile's nearest profiles holds beside them.
+        # The profiles are held three times, streamed, finalized and grouped,
+        # beside what grouping them holds. The test already counts the first.
         profile_bytes = n_selected * dims * 8
-        resident_bytes = (
-            axes.nbytes
-            + int(
-                operator.data.nbytes + operator.indices.nbytes + operator.indptr.nbytes
-            )
-            + feature_names.nbytes
-            + 3 * profile_bytes
-            + _nearest_feature_profiles_bytes_impl(
-                n_selected,
-                dims,
-                n_neighbors,
-                self.nthreads,
-                space=str(resolved_ann_params["space"]),
-            )
-        )
-        profiles, means = _stream_lineage_profiles_impl(
-            _normalized_feature_blocks(
+        noise = None
+        if n_neighbors is None:
+            noise, weights = self._stream_lineage_noise(
                 assay,
-                axes.cell_indices,
+                axes,
                 feature_indices,
-                batch_size,
-                "Binning features along lineages",
-                resident_bytes=resident_bytes,
+                n_bins=n_bins,
+                smoothing=validated["smoothing"],
+                batch_size=batch_size,
                 norm_params=validated["normalization"],
-            ),
-            feature_indices,
-            operator,
-            smoothing_matrix,
-            n_lineages,
-            nthreads=self.nthreads,
-            feature_names=feature_names,
-        )
+                message="Binning features along lineages",
+                later_bytes=2 * profile_bytes
+                + _distinct_modules_bytes_impl(n_selected, dims),
+            )
+            profiles = noise.profiles
+            means = noise.lowest + noise.values.sum(axis=1) / len(axes.cell_indices)
+            bin_ordering, lineage_weight = weights.bin_pseudotime, weights.totals
+        else:
+            profiles, means, bin_ordering, lineage_weight = (
+                self._stream_lineage_profiles(
+                    assay,
+                    axes,
+                    feature_indices,
+                    n_bins=n_bins,
+                    smoothing=validated["smoothing"],
+                    batch_size=batch_size,
+                    norm_params=validated["normalization"],
+                    later_bytes=3 * profile_bytes
+                    + _nearest_feature_profiles_bytes_impl(
+                        n_selected,
+                        dims,
+                        n_neighbors,
+                        self.nthreads,
+                        space=str(resolved_ann_params["space"]),
+                    ),
+                )
+            )
         data, valid = _finalize_lineage_profiles_impl(
             profiles,
             means,
             min_expression=validated["min_exp"],
             z_scale=validated["z_scale"],
         )
-        valid_count = int(np.count_nonzero(valid))
-        if valid_count < 2 or n_neighbors >= valid_count or n_clusters > valid_count:
-            raise ValueError(
-                f"Only {valid_count} of {n_selected} selected features have mean "
-                f"expression above min_exp={validated['min_exp']} and a "
-                "non-constant profile. Clustering needs at least two such "
-                f"features, more than n_neighbors={n_neighbors}, and at least "
-                f"n_clusters={n_clusters}. Lower min_exp or reduce n_neighbors "
-                "or n_clusters."
+        changes = None
+        if noise is not None:
+            changes = _lineage_profile_changes_impl(
+                noise,
+                weights,
+                tested=np.broadcast_to(valid[:, np.newaxis], (n_selected, n_lineages)),
+                log_transform=validated["normalization"]["log_transform"],
             )
-        clusters = knn_clustering(
-            data[valid].reshape(valid_count, dims),
-            n_neighbors=n_neighbors,
-            n_clusters=n_clusters,
+        # A view, in which the features without a module are zeroed.
+        clusters = _feature_modules(
+            data.reshape(n_selected, dims),
+            valid,
+            None if changes is None else changes.changing.any(axis=1),
+            validated,
+            ann_params=resolved_ann_params,
             nthreads=self.nthreads,
-            space=str(resolved_ann_params["space"]),
         )
         check_normalization()
         feature_clusters = np.full(n_selected, nan_cluster_value, dtype=np.int64)
@@ -7719,11 +7813,17 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                     group, name, values.shape, np.float64, values.shape
                 )
                 output[...] = values
+            if changes is not None:
+                rows = np.arange(n_selected)
+                for name in _CHANGE_STATISTICS:
+                    _write_feature_matrix(
+                        group, name, rows, getattr(changes, name), n_selected
+                    )
             identity.store(group, "lineage aggregation")
             group.attrs["input_fingerprints"] = input_fingerprints
             group.attrs["payload_fingerprint"] = fingerprint_stored_arrays(
                 group,
-                _LINEAGE_AGGREGATION_PAYLOAD,
+                _lineage_aggregation_payload(n_clusters),
             )
             check_normalization()
         logger.info(f"Stored {np.unique(clusters).size} lineage modules")
@@ -7762,9 +7862,9 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             if drawing_bytes is None:
                 return loading
             n_values, label_bytes = _stored_profile_sizes_impl(group)
-            return max(
-                loading, drawing_bytes(n_selected, n_lineages, n_values, label_bytes)
-            )
+            drawing = drawing_bytes(n_selected, n_lineages, n_values, label_bytes)
+            table = _lineage_aggregation_table_bytes_impl(group, n_selected=n_selected)
+            return max(loading, drawing + table)
 
         record = self._load_lineage_feature_record(
             ref,
@@ -7808,6 +7908,15 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             as_zarr_array(group["feature_indices"], name="feature_indices"),
             valid_positions,
         ).astype(np.int64)
+        table = None
+        if parameters["n_clusters"] == "auto":
+            table = self._lineage_feature_table(
+                record,
+                _CHANGE_STATISTICS,
+                method="any_shape",
+                rows=np.arange(len(record.feature_indices)),
+            )
+            table["module"] = _module_column(group, n_lineages)
         return LineageAggregationResult(
             ref=ref,
             data=read_array_rows_chunkwise(
@@ -7837,4 +7946,5 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             cell_selection=record.cell_selection,
             feature_selection=record.feature_selection,
             fate=record.fate,
+            table=table,
         )

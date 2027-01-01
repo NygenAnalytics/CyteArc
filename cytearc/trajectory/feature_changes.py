@@ -87,8 +87,10 @@ class ProfileChanges:
         return np.asarray(self.p_value_adjusted <= CHANGING_PROFILE_FDR)
 
 
-def require_profile_bins(n_bins: int) -> None:
+def require_profile_bins(n_bins: int, setting: str = "chunk_size") -> None:
     """Refuse fewer bins than profiles need to have shapes.
+
+    ``setting`` names the argument that gives the bins.
 
     Raises:
         ValueError: If there are fewer than three bins.
@@ -96,7 +98,7 @@ def require_profile_bins(n_bins: int) -> None:
     if n_bins < MIN_PROFILE_BINS:
         raise ValueError(
             f"n_clusters='auto' compares profiles of at least {MIN_PROFILE_BINS} bins; "
-            f"chunk_size gives {n_bins}"
+            f"{setting} gives {n_bins}"
         )
 
 

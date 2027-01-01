@@ -476,6 +476,16 @@ class LineageAggregationResult:
     bins split its fate weight into equal parts along pseudotime;
     ``bin_pseudotime`` is the weighted mean pseudotime of each bin and
     ``lineage_weight`` each lineage's total weight.
+
+    ``table`` has a row for every selected feature along each lineage, sorted
+    by lineage, when ``n_clusters="auto"`` tested which features change along
+    the lineages, and is None for a number of modules. Beside the feature and
+    its ``lineage``, it has the columns that
+    :class:`PseudotimeAggregationResult` describes, each for the cells of the
+    lineage, where a feature is ``"not tested"`` along any lineage when its
+    mean expression over the scored cells is at most ``min_exp``. The
+    ``module`` is that of the feature's profiles along all lineages together,
+    and missing for a feature that changes along none.
     """
 
     ref: ArtifactRef
@@ -491,11 +501,18 @@ class LineageAggregationResult:
     cell_selection: ArtifactRef
     feature_selection: ArtifactRef
     fate: ArtifactRef
+    table: pd.DataFrame | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         _require_assay_features(
             self.feature_selection, self.assay, "Lineage-aggregation"
         )
+        if self.table is not None:
+            _require_table_columns(
+                self.table,
+                _AGGREGATION_TABLE_COLUMNS | {"lineage"},
+                "Lineage-aggregation",
+            )
         if self.data.ndim != 3 or self.data.shape[1] != len(self.lineages):
             raise ValueError("Lineage profiles must be features by lineages by bins")
         n_features = self.data.shape[0]

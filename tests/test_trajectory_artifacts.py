@@ -41,6 +41,7 @@ from cytearc.trajectory.artifacts import (
     fate_payload_is_valid,
     lineage_aggregation_check_bytes,
     lineage_aggregation_load_bytes,
+    lineage_aggregation_payload,
     lineage_aggregation_payload_is_valid,
     lineage_driver_payload_is_valid,
     lineage_marker_payload_is_valid,
@@ -792,6 +793,23 @@ def _feature_payload(
             n_lineages=n_lineages, expected_input_fingerprints=fingerprints
         )
         names_stored = LINEAGE_AGGREGATION_PAYLOAD
+        if kind == "found_lineage_aggregation":
+            # The features with a module change along the first lineage, and
+            # the others were not tested.
+            for name in CHANGE_STATISTICS:
+                values = np.full((n_selected, n_lineages), np.nan)
+                values[valid] = 0.5
+                if name.startswith("p_value"):
+                    values[valid, 0] = 0.001
+                if name == "mean_expression":
+                    values[~valid] = 0.0
+                group.create_array(
+                    name,
+                    data=values,
+                    chunks=(min(n_selected, 100_000), n_lineages),
+                )
+            arguments.update(n_clusters="auto", n_neighbors=None)
+            names_stored = lineage_aggregation_payload("auto")
     group.attrs.update(
         {
             "artifact_id": "a" * 64,
@@ -856,6 +874,10 @@ _FEATURE_CHECKS = {
         lineage_aggregation_payload_is_valid,
         lineage_aggregation_check_bytes,
     ),
+    "found_lineage_aggregation": (
+        lineage_aggregation_payload_is_valid,
+        lineage_aggregation_check_bytes,
+    ),
 }
 
 
@@ -886,6 +908,9 @@ _FEATURE_LOADS = {
     ),
     "lineage_aggregation": lambda group, n_selected: lineage_aggregation_load_bytes(
         group, n_selected=n_selected
+    ),
+    "found_lineage_aggregation": lambda group, n_selected: (
+        lineage_aggregation_load_bytes(group, n_selected=n_selected)
     ),
 }
 
@@ -985,6 +1010,18 @@ _TRACED_PAYLOADS = [
         1,
         1,
         id="lineage_aggregation-profiles",
+    ),
+    # The same with the statistics of every feature along every lineage, of
+    # which the check keeps a block while it reads the next.
+    pytest.param(
+        "found_lineage_aggregation",
+        200_000,
+        200_000,
+        4,
+        2,
+        1,
+        1,
+        id="found_lineage_aggregation-every-feature",
     ),
     # Every feature's cluster, read beside the clusters expected of them.
     pytest.param(

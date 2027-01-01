@@ -388,7 +388,9 @@ def test_each_method_keeps_its_own_result(simulated_lineages, lineages):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("search", ["pseudotime", "every lineage", "one lineage"])
+@pytest.mark.parametrize(
+    "search", ["pseudotime", "every lineage", "one lineage", "modules"]
+)
 def test_a_search_runs_within_the_budget_that_its_refusals_name(
     many_ends, monkeypatch, search
 ):
@@ -406,6 +408,13 @@ def test_a_search_runs_within_the_budget_that_its_refusals_name(
         monkeypatch.setattr(store.RNA, "resources", resources)
         if search == "pseudotime":
             return store.trajectory.markers(many_ends.pseudotime, **settings)
+        if search == "modules":
+            return store.trajectory.lineage_aggregation(
+                many_ends.fate,
+                features=many_ends.genes,
+                n_clusters="auto",
+                invalidate_cache=True,
+            )
         lineages = ["end 1"] if search == "one lineage" else None
         return store.trajectory.lineage_markers(
             many_ends.fate, lineages=lineages, **settings

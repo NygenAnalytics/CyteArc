@@ -784,6 +784,12 @@ def test_loaders_of_analyses_of_every_expressed_feature_run_within_the_budget_th
                 lineage_fate, features=features, n_bins=12, n_clusters=5
             ),
         ),
+        "load_found_lineage_aggregation": (
+            trajectory.load_lineage_aggregation,
+            trajectory.lineage_aggregation(
+                lineage_fate, features=features, n_bins=12, n_clusters="auto"
+            ),
+        ),
     }
     plots = datastore.plots
     _assert_calls_run_within_the_budget_they_name(
@@ -801,9 +807,20 @@ def test_loaders_of_analyses_of_every_expressed_feature_run_within_the_budget_th
                 )
                 for name in ("load_aggregation", "load_found_aggregation")
             },
-            "lineage_heatmap": lambda: plots.lineage_heatmap(
-                aggregation=saved["load_lineage_aggregation"][1], show=False
-            ).close(),
+            **{
+                f"lineage_heatmap of {name}": (
+                    lambda ref=saved[name][1]: plots.lineage_heatmap(
+                        aggregation=ref, show=False
+                    ).close()
+                )
+                for name in (
+                    "load_lineage_aggregation",
+                    "load_found_lineage_aggregation",
+                )
+            },
+            "reused found lineage_aggregation": lambda: trajectory.lineage_aggregation(
+                lineage_fate, features=features, n_bins=12, n_clusters="auto"
+            ),
         },
     )
 

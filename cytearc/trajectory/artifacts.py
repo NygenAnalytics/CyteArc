@@ -336,24 +336,38 @@ def validate_resolved_ann_parameters(
     return validated
 
 
-def _aggregation_module_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
-    """Check the recorded settings of an aggregation's modules, a number or ``"auto"``."""
-    if parameters["n_clusters"] != "auto":
+def _aggregation_module_parameters(
+    parameters: Mapping[str, Any], names: frozenset[str], label: str
+) -> dict[str, Any]:
+    """Check that an aggregation records ``names``, and the settings of its modules, a number or ``"auto"``."""
+    found = parameters.get("n_clusters") == "auto"
+    require_exact_record_keys(
+        parameters, names | {"max_module_correlation"} if found else names, label
+    )
+    nan_cluster_value = integer_argument(
+        parameters["nan_cluster_value"], "nan_cluster_value"
+    )
+    if not found:
+        n_clusters = integer_argument(parameters["n_clusters"], "n_clusters", minimum=1)
+        if 1 <= nan_cluster_value <= n_clusters:
+            raise ValueError("nan_cluster_value conflicts with assigned cluster labels")
         return {
             "n_neighbours": integer_argument(
                 parameters["n_neighbours"],
                 "n_neighbours",
                 minimum=1,
             ),
-            "n_clusters": integer_argument(
-                parameters["n_clusters"],
-                "n_clusters",
-                minimum=1,
-            ),
+            "n_clusters": n_clusters,
             "ann_params": _ann_parameters(parameters["ann_params"]),
+            "nan_cluster_value": nan_cluster_value,
         }
     if parameters["n_neighbours"] is not None or parameters["ann_params"] != {}:
         raise ValueError("n_clusters='auto' records no neighbor graph")
+    if nan_cluster_value >= 1:
+        raise ValueError(
+            "nan_cluster_value must be below 1 when n_clusters='auto', which "
+            "numbers any number of modules from 1"
+        )
     return {
         "n_neighbours": None,
         "n_clusters": "auto",
@@ -361,31 +375,14 @@ def _aggregation_module_parameters(parameters: Mapping[str, Any]) -> dict[str, A
         "max_module_correlation": module_correlation(
             parameters["max_module_correlation"]
         ),
+        "nan_cluster_value": nan_cluster_value,
     }
 
 
 def validate_aggregation_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
-    require_exact_record_keys(
-        parameters,
-        AGGREGATION_PARAMETERS | {"max_module_correlation"}
-        if parameters.get("n_clusters") == "auto"
-        else AGGREGATION_PARAMETERS,
-        "Pseudotime-aggregation parameters",
+    modules = _aggregation_module_parameters(
+        parameters, AGGREGATION_PARAMETERS, "Pseudotime-aggregation parameters"
     )
-    modules = _aggregation_module_parameters(parameters)
-    n_clusters = modules["n_clusters"]
-    nan_cluster_value = integer_argument(
-        parameters["nan_cluster_value"],
-        "nan_cluster_value",
-    )
-    if n_clusters == "auto":
-        if nan_cluster_value >= 1:
-            raise ValueError(
-                "nan_cluster_value must be below 1 when n_clusters='auto', which "
-                "numbers any number of modules from 1"
-            )
-    elif 1 <= nan_cluster_value <= n_clusters:
-        raise ValueError("nan_cluster_value conflicts with assigned cluster labels")
     return {
         "normalization": _normalization_parameters(parameters["normalization"]),
         "normalization_method": _normalization_method(
@@ -406,7 +403,6 @@ def validate_aggregation_parameters(parameters: Mapping[str, Any]) -> dict[str, 
         "smoothen": bool_argument(parameters["smoothen"], "smoothen"),
         "z_scale": bool_argument(parameters["z_scale"], "z_scale"),
         **modules,
-        "nan_cluster_value": nan_cluster_value,
     }
 
 
@@ -966,11 +962,8 @@ def _saved_changes_are_valid(
     """
     if not payload_fingerprint_matches(group, payload):
         return False
-    arrays = {
-        name: _array_contract(group, name, shape=shape, dtype_kinds=frozenset({"f"}))
-        for name in CHANGE_STATISTICS
-    }
-    if any(array is None for array in arrays.values()) or not _identity_arrays_match(
+    arrays = _change_arrays(group, shape)
+    if arrays is None or not _identity_arrays_match(
         group,
         n_features=shape[0],
         expected_feature_ids_fingerprint=expected_feature_ids_fingerprint,
@@ -992,7 +985,6 @@ def _saved_changes_are_valid(
         rows = {
             name: np.asarray(array[start:stop], dtype=np.float64)
             for name, array in arrays.items()
-            if array is not None
         }
         if not all(np.isnan(values[~selected]).all() for values in rows.values()):
             return False
@@ -1113,6 +1105,16 @@ def aggregation_payload(n_clusters: int | str) -> tuple[str, ...]:
     return FOUND_AGGREGATION_PAYLOAD if n_clusters == "auto" else AGGREGATION_PAYLOAD
 
 
+def _change_arrays(group: Any, shape: tuple[int, ...]) -> dict[str, zarr.Array] | None:
+    """Return the saved :data:`CHANGE_STATISTICS`, None unless each is there with this ``shape``."""
+    arrays = {
+        name: _array_contract(group, name, shape=shape, dtype_kinds=frozenset({"f"}))
+        for name in CHANGE_STATISTICS
+    }
+    present = {name: array for name, array in arrays.items() if array is not None}
+    return present if len(present) == len(arrays) else None
+
+
 def _change_statistics_are_valid(statistics: Mapping[str, np.ndarray]) -> bool:
     """Check a block of :data:`CHANGE_STATISTICS`.
 
@@ -1225,15 +1227,11 @@ def aggregation_payload_is_valid(
         )
     ):
         return False
-    statistics_arrays = {}
+    statistics_arrays: dict[str, zarr.Array] | None = {}
     if isinstance(n_clusters, str):
-        for name in CHANGE_STATISTICS:
-            array = _array_contract(
-                group, name, shape=(n_selected,), dtype_kinds=frozenset({"f"})
-            )
-            if array is None:
-                return False
-            statistics_arrays[name] = array
+        statistics_arrays = _change_arrays(group, (n_selected,))
+    if statistics_arrays is None:
+        return False
     assert data_array is not None
     assert indices_array is not None
     assert valid_array is not None
@@ -1445,6 +1443,7 @@ LINEAGE_AGGREGATION_PAYLOAD = (
     "feature_names",
     "feature_ids",
 )
+FOUND_LINEAGE_AGGREGATION_PAYLOAD = (*LINEAGE_AGGREGATION_PAYLOAD, *CHANGE_STATISTICS)
 LINEAGE_CURVE_PAYLOAD = ("points", "curve_pseudotime", "progress", "distance", "valid")
 LINEAGE_TREE_PAYLOAD = ("sizes", "means", "edges", "lengths")
 LINEAGE_MEMBERSHIP_PAYLOAD = (
@@ -1562,29 +1561,16 @@ def validate_lineage_driver_parameters(
 def validate_lineage_aggregation_parameters(
     parameters: Mapping[str, Any],
 ) -> dict[str, Any]:
-    require_exact_record_keys(
-        parameters,
-        LINEAGE_AGGREGATION_PARAMETERS,
-        "Lineage-aggregation parameters",
+    modules = _aggregation_module_parameters(
+        parameters, LINEAGE_AGGREGATION_PARAMETERS, "Lineage-aggregation parameters"
     )
-    n_clusters = integer_argument(parameters["n_clusters"], "n_clusters", minimum=1)
-    nan_cluster_value = integer_argument(
-        parameters["nan_cluster_value"], "nan_cluster_value"
-    )
-    if 1 <= nan_cluster_value <= n_clusters:
-        raise ValueError("nan_cluster_value conflicts with assigned cluster labels")
     return {
         **_feature_analysis_parameters(parameters),
         "n_bins": integer_argument(parameters["n_bins"], "n_bins", minimum=2),
         "smoothing": real_parameter(parameters["smoothing"], "smoothing", minimum=0.0),
         "min_exp": real_parameter(parameters["min_exp"], "min_exp", minimum=0.0),
         "z_scale": bool_argument(parameters["z_scale"], "z_scale"),
-        "n_neighbours": integer_argument(
-            parameters["n_neighbours"], "n_neighbours", minimum=1
-        ),
-        "n_clusters": n_clusters,
-        "ann_params": _ann_parameters(parameters["ann_params"]),
-        "nan_cluster_value": nan_cluster_value,
+        **modules,
     }
 
 
@@ -1847,6 +1833,15 @@ def lineage_driver_payload_is_valid(
     )
 
 
+def lineage_aggregation_payload(n_clusters: int | str) -> tuple[str, ...]:
+    """Return the arrays that a lineage aggregation into ``n_clusters`` modules saves."""
+    return (
+        FOUND_LINEAGE_AGGREGATION_PAYLOAD
+        if n_clusters == "auto"
+        else LINEAGE_AGGREGATION_PAYLOAD
+    )
+
+
 def lineage_aggregation_payload_is_valid(
     group: Any,
     *,
@@ -1854,8 +1849,8 @@ def lineage_aggregation_payload_is_valid(
     selected_features: np.ndarray,
     n_lineages: int,
     n_bins: int,
-    n_clusters: int,
-    n_neighbors: int,
+    n_clusters: int | str,
+    n_neighbors: int | None,
     nan_cluster_value: int,
     expected_input_fingerprints: Sequence[str],
     expected_feature_ids_fingerprint: str,
@@ -1864,14 +1859,22 @@ def lineage_aggregation_payload_is_valid(
     """Check a stored lineage aggregation against its features and bins.
 
     ``selected_features`` are the increasing indices of a feature selection.
+    The modules of ``n_clusters="auto"`` number their labels from 1 without a
+    gap. They hold the features that change along at least one lineage, and
+    are saved with how each feature changes along every lineage.
     """
     if set(group.attrs) != LINEAGE_AGGREGATION_ATTRIBUTES:
         return False
     if group.attrs.get("input_fingerprints") != list(expected_input_fingerprints):
         return False
-    if not payload_fingerprint_matches(group, LINEAGE_AGGREGATION_PAYLOAD):
+    if not payload_fingerprint_matches(group, lineage_aggregation_payload(n_clusters)):
         return False
     n_selected = len(selected_features)
+    statistics_arrays: dict[str, zarr.Array] | None = {}
+    if isinstance(n_clusters, str):
+        statistics_arrays = _change_arrays(group, (n_selected, n_lineages))
+    if statistics_arrays is None:
+        return False
     data_array = _array_contract(
         group,
         "data",
@@ -1948,16 +1951,24 @@ def lineage_aggregation_payload_is_valid(
     valid = np.asarray(valid_array[:], dtype=bool)
     clusters = np.asarray(clusters_array[:], dtype=np.int64)
     valid_count = int(np.count_nonzero(valid))
-    if (
-        valid_count < 2
+    if valid_count < 2 or np.any(clusters[~valid] != nan_cluster_value):
+        return False
+    modules = np.unique(clusters[valid])
+    if isinstance(n_clusters, str):
+        if not np.array_equal(modules, np.arange(1, len(modules) + 1)):
+            return False
+    elif (
+        n_neighbors is None
         or not 1 <= n_neighbors < valid_count
         or not 1 <= n_clusters <= valid_count
-        or np.any(clusters[~valid] != nan_cluster_value)
-        or np.any(clusters[valid] < 1)
-        or np.any(clusters[valid] > n_clusters)
+        or modules[0] < 1
+        or modules[-1] > n_clusters
     ):
         return False
-    block_rows = row_band(array_geometry(data_array), unit="chunk", fallback=1)
+    block_rows = min(
+        row_band(array_geometry(array), unit="chunk", fallback=1)
+        for array in (data_array, *statistics_arrays.values())
+    )
     for start in range(0, n_selected, block_rows):
         stop = min(start + block_rows, n_selected)
         data = np.asarray(data_array[start:stop], dtype=np.float64)
@@ -1966,6 +1977,16 @@ def lineage_aggregation_payload_is_valid(
             data[~block_valid] != 0.0
         ):
             return False
+        if statistics_arrays:
+            statistics = {
+                name: np.asarray(array[start:stop], dtype=np.float64)
+                for name, array in statistics_arrays.items()
+            }
+            changing = statistics["p_value_adjusted"] <= CHANGING_PROFILE_FDR
+            if not _change_statistics_are_valid(statistics) or not np.array_equal(
+                changing.any(axis=1), block_valid
+            ):
+                return False
     expected_clusters = np.full(n_features, nan_cluster_value, dtype=np.int64)
     expected_clusters[expected_indices[valid]] = clusters[valid]
     return np.array_equal(
@@ -2296,45 +2317,65 @@ def lineage_statistics_check_bytes(
     )
 
 
-def lineage_statistics_load_bytes(
-    group: Any, names: Sequence[str], *, n_selected: int, n_lineages: int
-) -> int:
-    """Return the most bytes that loading saved lineage markers or drivers holds, beside its fate map's cells.
+def _add_lineage_table(
+    steps: _Steps,
+    arrays: Mapping[str, zarr.Array],
+    statistics: Sequence[str],
+    *,
+    n_selected: int,
+    n_lineages: int,
+    more_columns: int,
+) -> None:
+    """Add to ``steps`` the long table of ``statistics`` of the selected features.
 
-    The payload is checked as :func:`lineage_statistics_check_bytes` states.
-    Then the names and IDs of the ``n_selected`` selected features are read
-    and copied as text, and each array of statistics read at them. The long
-    table takes a frame for each of the ``n_lineages`` lineages, which makes
-    a Python string of each name and ID and copies the positions, the
-    lineage's label and statistics, with changes in any shape each feature's
-    status, and then joins the frames into a copy of every column, whose text
-    it shares.
+    The names and IDs of the ``n_selected`` selected features are read and
+    copied as text, and each array of statistics read at them. The table takes
+    a frame for each of the ``n_lineages`` lineages, which makes a Python
+    string of each name and ID and copies the positions, the lineage's label,
+    the statistics and ``more_columns`` columns, and then joins the frames
+    into a copy of every column, whose text it shares.
     """
-    arrays = _payload_arrays(group, names)
-    n_selected = int(n_selected)
-    n_lineages = int(n_lineages)
-    check = lineage_statistics_check_bytes(group, names, n_selected=n_selected)
-    if len(arrays) < len(names):
-        return check
-    steps = _Steps()
-    steps.step(check)
     text = 0
     for name in ("feature_names", "feature_ids"):
         _read_rows_bytes(steps, arrays[name], n_selected)
         # The rows are copied as text, and the copy kept in their place.
         text += _row_bytes(arrays[name])
         steps.step(n_selected * _row_bytes(arrays[name]))
-    statistics = [
-        name
-        for name in names
-        if name not in ("feature_names", "feature_ids", "effective_cells")
-    ]
     for name in statistics:
         _read_rows_bytes(steps, arrays[name], n_selected)
-    columns = 8 * (len(statistics) + 2 + (names == LINEAGE_PROFILE_MARKER_PAYLOAD))
+    columns = 8 * (len(statistics) + 2 + more_columns)
     frames = n_lineages * n_selected * (2 * STRING_BYTES + text + columns)
     joined = n_lineages * n_selected * (columns + 16)
     steps.step(frames + joined)
+
+
+def lineage_statistics_load_bytes(
+    group: Any, names: Sequence[str], *, n_selected: int, n_lineages: int
+) -> int:
+    """Return the most bytes that loading saved lineage markers or drivers holds, beside its fate map's cells.
+
+    The payload is checked as :func:`lineage_statistics_check_bytes` states.
+    The table of its statistics, with changes in any shape also of each
+    feature's status, then holds what :func:`_add_lineage_table` states.
+    """
+    arrays = _payload_arrays(group, names)
+    check = lineage_statistics_check_bytes(group, names, n_selected=n_selected)
+    if len(arrays) < len(names):
+        return check
+    steps = _Steps()
+    steps.step(check)
+    _add_lineage_table(
+        steps,
+        arrays,
+        [
+            name
+            for name in names
+            if name not in ("feature_names", "feature_ids", "effective_cells")
+        ],
+        n_selected=int(n_selected),
+        n_lineages=int(n_lineages),
+        more_columns=int(names == LINEAGE_PROFILE_MARKER_PAYLOAD),
+    )
     return steps.most
 
 
@@ -2346,19 +2387,24 @@ def lineage_aggregation_check_bytes(group: Any, *, n_selected: int) -> int:
     features whole, which it copies as int64, then keeps their validity and
     their clusters as int64 while it reads their profiles a block of stored
     chunk rows at a time, of which it takes a copy, keeping a block while it
-    reads the next. Beside the last block, it then holds every feature's
-    expected cluster, as int64, and reads every feature's stored cluster
-    whole, as int64, which it compares.
+    reads the next, and where the features were tested for a change, the
+    statistics of the test along every lineage with them. Beside the last
+    block, it then holds every feature's expected cluster, as int64, and reads
+    every feature's stored cluster whole, as int64, which it compares.
     """
-    arrays = _payload_arrays(group, LINEAGE_AGGREGATION_PAYLOAD)
-    if len(arrays) < len(LINEAGE_AGGREGATION_PAYLOAD):
+    arrays = _payload_arrays(group, FOUND_LINEAGE_AGGREGATION_PAYLOAD)
+    if not arrays.keys() >= set(LINEAGE_AGGREGATION_PAYLOAD):
         return _check_bytes(arrays)
-    profiles = arrays["data"]
+    statistics = [arrays[name] for name in CHANGE_STATISTICS if name in arrays]
+    blockwise = [arrays["data"], *statistics]
+    rows = min(_chunk_rows(array) for array in blockwise)
+    # A block of the statistics stays while the next one is read.
+    kept = 9 * int(n_selected) + 2 * rows * sum(map(_row_bytes, statistics))
     cluster_values = arrays["cluster_values"]
     n_features = int(cluster_values.shape[0])
     return _check_bytes(
         arrays,
-        9 * int(n_selected) + _read_bytes(profiles, _chunk_rows(profiles)),
+        kept + max(_read_bytes(array, rows) for array in blockwise),
         8 * n_features + _read_bytes(cluster_values, n_features),
     )
 
@@ -2370,7 +2416,8 @@ def lineage_aggregation_load_bytes(group: Any, *, n_selected: int) -> int:
     states, then the positions of the valid features among the
     ``n_selected`` selected ones are found, and their positions, profiles
     and clusters read and copied, as int64 and float64, and their names and
-    IDs read and copied as text.
+    IDs read and copied as text. Where the features were tested for a change,
+    :func:`lineage_aggregation_table_bytes` more are held.
     """
     arrays = _payload_arrays(group, LINEAGE_AGGREGATION_PAYLOAD)
     n_selected = int(n_selected)
@@ -2399,6 +2446,34 @@ def lineage_aggregation_load_bytes(group: Any, *, n_selected: int) -> int:
             _read_bytes(arrays[name], arrays[name].shape[0]),
             keeping=2 * arrays[name].nbytes,
         )
+    steps.step(lineage_aggregation_table_bytes(group, n_selected=n_selected))
+    return steps.most
+
+
+def lineage_aggregation_table_bytes(group: Any, *, n_selected: int) -> int:
+    """Return the most bytes that the table of a saved lineage aggregation holds.
+
+    The clusters of the ``n_selected`` selected features and whether each has
+    one are read, and the table holds what :func:`_add_lineage_table` states,
+    with each feature's status along each lineage and its module. 0 without
+    the statistics of the features' test, which only modules whose number was
+    found have.
+    """
+    arrays = _payload_arrays(group, FOUND_LINEAGE_AGGREGATION_PAYLOAD)
+    if len(arrays) < len(FOUND_LINEAGE_AGGREGATION_PAYLOAD):
+        return 0
+    n_selected = int(n_selected)
+    steps = _Steps()
+    for name in ("valid_features", "feature_clusters"):
+        steps.step(_read_bytes(arrays[name], n_selected), keeping=8 * n_selected)
+    _add_lineage_table(
+        steps,
+        arrays,
+        CHANGE_STATISTICS,
+        n_selected=n_selected,
+        n_lineages=_row_bytes(arrays["p_value"]) // arrays["p_value"].dtype.itemsize,
+        more_columns=3,
+    )
     return steps.most
 
 

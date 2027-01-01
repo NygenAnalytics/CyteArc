@@ -612,3 +612,15 @@ def test_lineage_tree_result_freezes_copies_and_lists_candidate_sinks():
 def test_lineage_tree_result_rejects_misaligned_records(overrides, message):
     with pytest.raises(ValueError, match=message):
         _tree_result(**overrides)
+
+
+def test_an_aggregation_takes_the_table_of_its_modules_or_none() -> None:
+    assert _aggregation_result().table is None
+    table = _shape_table(lineages=True).assign(module=[1, pd.NA])
+
+    assert _aggregation_result(table=table).table is table
+    for name in ("lineage", "module", "log2_fold_change"):
+        with pytest.raises(
+            ValueError, match=f"Lineage-aggregation table is missing columns: {name}"
+        ):
+            _aggregation_result(table=table.drop(columns=name))

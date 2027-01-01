@@ -457,13 +457,15 @@ class LineageAggregationArguments(OperationArguments):
     z_scale: bool = parameter()
     # The n_neighbors argument, saved under the same key as the pseudotime
     # aggregation's, so that both artifacts record one name.
-    n_neighbours: int = parameter()
-    n_clusters: int = parameter()
+    n_neighbours: int | None = parameter()
+    n_clusters: int | str = parameter()
     ann_params: dict[str, Any] = parameter()
     nan_cluster_value: int = parameter()
     batch_size: int | None = execution()
     nthreads: int = execution()
     invalidate_cache: bool = execution()
+    # Recorded only with n_clusters="auto", as the pseudotime aggregation does.
+    max_module_correlation: float | None = parameter(None, omit_if_none=True)
 
 
 @dataclass(frozen=True, slots=True)
