@@ -378,11 +378,17 @@ Treat every regulon as a hypothesis about regulation, not as evidence of binding
 - Choose the genes of gene programs with `regulons.varying_genes`, which keeps every gene that
   differs between metacells more than noise explains. With many cells most expressed genes pass,
   so read its result as "differs", not as "differs much".
+- Choose how alike two gene programs may be, not how many there are:
+  `gene_programs(..., parameters=GeneProgramParameters(maxProgramCorrelation=0.85))` adds programs
+  for as long as a distinct one fits. Compare limits such as 0.7 and 0.85, and report the limit
+  with the number, since programs shade into each other and no number is the true one.
 - Gene programs group genes that co-vary across metacells. Build them from independent samples
   (metacells or pseudobulk), never from smoothed cells, whose shared counts inflate correlations;
   the membership threshold screens chance groupings but is not a calibrated test of a program.
   Factors nominated by motif enrichment of a program are candidates to test, not its
   demonstrated regulators.
+  For a program of more than 200 genes, test the 200 with the highest membership
+  (`programs.groupby("source").head(200)`), which name known factors more often than all of them.
 
 ### Perturbation screens
 

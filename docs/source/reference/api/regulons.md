@@ -111,7 +111,11 @@ metacells.
 
 ## Gene programs and specificity
 
-`gene_programs` links each gene to the genes it correlates with most, then groups linked genes into programs. Give it the genes that `ds.regulons.varying_genes` keeps: genes that do not vary between the groups of cells only add noise, and a list of the most variable genes leaves many others out. `coexpression_links` returns those links, for example to draw a program as a network. `closest_programs` looks up any measured gene: the program it follows most closely, also when the programs were found without it, and why it is in none.
+`gene_programs` groups genes that rise and fall together across groups of cells. Give it the genes that `ds.regulons.varying_genes` keeps: genes that do not vary between the groups of cells only add noise, and a list of the most variable genes leaves many others out.
+
+By default, it links each gene to the genes it correlates with most and splits the links into programs with Leiden, whose `resolution` sets how many there are. `GeneProgramParameters(maxProgramCorrelation=0.85)` finds the number from the profiles instead: it adds programs for as long as one fits whose average profile correlates with no other's above 0.85, and it also finds programs of a few genes among thousands. A lower limit gives fewer, broader programs. Gene programs shade into each other, so no number is the true one. The limit states how different two programs must be, and running more than one limit shows which programs split.
+
+`coexpression_links` returns the links between genes, for example to draw a program as a network. `closest_programs` looks up any measured gene: the program it follows most closely, also when the programs were found without it, and why it is in none.
 
 `regulon_specificity` and `connection_specificity` take a table of activity in memory. For the scores of many cells, the `ds.regulons` methods above give the same scores from the stored artifact without reading it whole.
 

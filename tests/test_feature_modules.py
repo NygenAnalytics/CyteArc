@@ -5,6 +5,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from cytearc.clustering import profile_modules
 from cytearc.trajectory import feature_modules
 from cytearc.trajectory.feature_modules import (
     distinct_modules,
@@ -228,7 +229,7 @@ def test_an_added_module_starts_from_the_best_of_several_places():
     places = np.argsort(-gains, kind="stable")
     scatter = [settled_scatter(place) for place in places[:12]]
 
-    averages = feature_modules._add_module(
+    averages = profile_modules._add_module(
         profiles, np.ones(60), profiles.mean(0, keepdims=True), 1.0, 1.0
     )
 
@@ -258,7 +259,7 @@ def test_a_module_is_added_where_it_fits(
     weight, limit, least, expected, candidates, monkeypatch
 ):
     # Tried one at a time, the last group comes after every half of a pair.
-    monkeypatch.setattr(feature_modules, "_CANDIDATES", candidates)
+    monkeypatch.setattr(profile_modules, "_CANDIDATES", candidates)
     # Shapes at right angles to each other, of variance 1.
     vectors = np.random.default_rng(20).normal(size=(12, 4))
     basis = np.linalg.qr(np.column_stack([np.ones(12), vectors]))[0]
@@ -275,7 +276,7 @@ def test_a_module_is_added_where_it_fits(
     )
     weights = np.array([1.1, 1.0, 1.0, 1.0, weight])
 
-    settled = feature_modules._add_module(
+    settled = profile_modules._add_module(
         groups, weights, 0.8 * np.stack([first, second]), limit, least
     )
 
@@ -294,15 +295,15 @@ def test_small_groups_average_every_profile_once():
     profiles = _gradual_profiles(700)
     rows = np.arange(700)
 
-    groups, sizes = feature_modules._small_groups(profiles, rows, 0)
+    groups, sizes = profile_modules._small_groups(profiles, rows, 0)
 
     assert len(groups) == len(sizes) <= 200
     assert sizes.sum() == 700
     np.testing.assert_allclose(sizes @ groups / 700, profiles.mean(0))
     # Another start draws other profiles, and few profiles stay as they are.
-    other, _ = feature_modules._small_groups(profiles, rows, 1)
+    other, _ = profile_modules._small_groups(profiles, rows, 1)
     assert not np.array_equal(other, groups)
-    few, ones = feature_modules._small_groups(profiles[:200], rows[:200][::-1], 0)
+    few, ones = profile_modules._small_groups(profiles[:200], rows[:200][::-1], 0)
     np.testing.assert_array_equal(few, profiles[:200][::-1])
     np.testing.assert_array_equal(ones, np.ones(200))
 
@@ -311,7 +312,7 @@ def test_modules_are_added_until_no_further_one_fits():
     profiles, truth = _planted_profiles(4, 30)
     shapes = _standardized(profiles)
 
-    grown = feature_modules._grow_modules(shapes, np.ones(120), 0.85, 5.0)
+    grown = profile_modules._grow_modules(shapes, np.ones(120), 0.85, 5.0)
 
     assert [len(averages) for averages in grown] == [1, 2, 3, 4]
     np.testing.assert_allclose(grown[0][0], shapes.mean(0))
@@ -330,7 +331,7 @@ def test_the_most_modules_that_fit_every_profile_are_settled():
     grown = [shapes.mean(0, keepdims=True), centers[1:], centers, split]
 
     def modules(limit: float, least: float) -> np.ndarray:
-        return feature_modules._settle_modules(shapes, grown, limit, least)
+        return profile_modules._settle_modules(shapes, grown, limit, least)
 
     assert _same_partition(modules(0.85, 5.0), truth)
     assert len(np.unique(modules(1.0, 5.0))) == 5
@@ -348,7 +349,7 @@ def test_the_grouping_that_agrees_best_with_all_others_is_returned():
     for index, grouping in enumerate(moved):
         grouping[4 * index : 4 * index + 4] = 1 - grouping[4 * index : 4 * index + 4]
 
-    best = feature_modules._most_agreeing
+    best = profile_modules._most_agreeing
 
     # Two groupings that match exactly lose to three that are close.
     assert best([thirds, renamed, *moved]) is moved[0]
@@ -364,7 +365,7 @@ def test_every_start_searches_and_the_most_agreeing_one_is_returned(
 ):
     profiles, truth = _planted_profiles(3, per_shape)
     seeds, compared = [], []
-    small_groups = feature_modules._small_groups
+    small_groups = profile_modules._small_groups
 
     def drawn_groups(shapes, order, seed):
         seeds.append(seed)
@@ -374,8 +375,8 @@ def test_every_start_searches_and_the_most_agreeing_one_is_returned(
         compared.extend(groupings)
         return truth
 
-    monkeypatch.setattr(feature_modules, "_small_groups", drawn_groups)
-    monkeypatch.setattr(feature_modules, "_most_agreeing", most_agreeing)
+    monkeypatch.setattr(profile_modules, "_small_groups", drawn_groups)
+    monkeypatch.setattr(profile_modules, "_most_agreeing", most_agreeing)
 
     np.testing.assert_array_equal(distinct_modules(profiles, 0.85), truth + 1)
     assert seeds == list(range(n_starts))
@@ -401,7 +402,8 @@ def test_modules_refuse_profiles_without_shapes(profiles, message):
 
 
 def _kernel(name: str, compiled: bool) -> Any:
-    kernel = getattr(feature_modules, name)
+    search = hasattr(profile_modules, name)
+    kernel = getattr(profile_modules if search else feature_modules, name)
     return kernel if compiled else getattr(kernel, "py_func", kernel)
 
 
