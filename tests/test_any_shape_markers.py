@@ -387,6 +387,7 @@ def test_each_method_keeps_its_own_result(simulated_lineages, lineages):
 # What the searches refuse
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("search", ["pseudotime", "every lineage", "one lineage"])
 def test_a_search_runs_within_the_budget_that_its_refusals_name(
     many_ends, monkeypatch, search
