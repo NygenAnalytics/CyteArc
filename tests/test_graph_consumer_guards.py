@@ -153,6 +153,12 @@ def test_read_only_consumers_reuse_saved_results_without_reading_the_graph(
             "run_leiden_clustering",
         ),
         (
+            lambda store, refs: store.clusters.metacells(
+                refs["rna_graph"], cells_per_metacell=11
+            ),
+            "find_metacells",
+        ),
+        (
             lambda store, refs: store.embeddings.umap(
                 refs["rna_graph"], refs["initialization"], n_epochs=7
             ),
@@ -181,7 +187,15 @@ def test_read_only_consumers_reuse_saved_results_without_reading_the_graph(
             "fit_paris_hierarchy",
         ),
     ],
-    ids=["leiden", "umap", "tsne", "paris-fixed", "paris-auto", "paris-new-graph"],
+    ids=[
+        "leiden",
+        "metacells",
+        "umap",
+        "tsne",
+        "paris-fixed",
+        "paris-auto",
+        "paris-new-graph",
+    ],
 )
 def test_read_only_consumers_refuse_before_reading_the_graph(
     template, monkeypatch, call, operation
@@ -282,6 +296,14 @@ def test_consumers_admit_their_graph_memory_before_reading_it(
             ),
             "Leiden clustering",
             _required(upper, 0, native_leiden_peak_bytes(N_CELLS, 2 * edges)),
+        ),
+        # The search keeps the labels of its best groups beside a clustering.
+        (
+            lambda: store.clusters.metacells(graph, cells_per_metacell=11),
+            "Finding metacells",
+            _required(
+                directed, N_CELLS * 8, native_leiden_peak_bytes(N_CELLS, 2 * edges)
+            ),
         ),
         # Only the graph load is counted for the GPL backends.
         (

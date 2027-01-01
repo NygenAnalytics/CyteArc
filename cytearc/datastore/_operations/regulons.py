@@ -597,31 +597,49 @@ class _RegulonOperationsMixin(_RegulonOperationsBase):
         *,
         from_assay: str | None = None,
         cell_selection: ArtifactRef | None = None,
+        size_factor: float | Literal["median"] = 1e6,
     ) -> pd.DataFrame:
-        """Log counts per million of the summed raw counts of each cell group.
+        """Log of the summed raw counts of each cell group, scaled to one total.
 
-        Summing small groups of similar cells, such as a fine clustering
-        (metacells), averages out the sampling noise of single cells. Gene
-        programs and region-to-gene links read such profiles.
+        Summing small groups of similar cells, such as ``clusters.metacells``
+        finds, averages out the sampling noise of single cells. Gene programs
+        and region-to-gene links read such profiles.
 
         Args:
             groups: Clustering artifact or cell metadata column that groups
                 the cells, as for ``compare.compute_bulk``.
             from_assay: Assay to read. The default assay when omitted.
             cell_selection: Cells to read, as for ``compare.compute_bulk``.
+            size_factor: The total that each group's counts are scaled to
+                before ``log1p`` adds 1 to them: a positive number, by default
+                a million, or ``"median"`` for the median total of the groups.
+                The groups' total decides what the added 1 is worth. In groups
+                of a few dozen cells one count is worth several per million,
+                so the default lets genes with few counts jump between zero
+                and a high value, while ``"median"`` adds about one count.
 
         Returns:
-            A groups-by-features DataFrame of ``log1p`` counts per million,
-            indexed by the group labels, as the columns of
-            ``compare.compute_bulk`` are. Columns are peak ids
-            (``chrom:start-end``) for an ATAC assay and feature names
-            otherwise; names that several features share are left out.
+            A groups-by-features DataFrame of ``log1p`` scaled counts, indexed
+            by the group labels, as the columns of ``compare.compute_bulk``
+            are. Columns are peak ids (``chrom:start-end``) for an ATAC assay
+            and feature names otherwise; names that several features share are
+            left out.
 
         Raises:
+            TypeError: If ``size_factor`` is not a number or text.
+            ValueError: If ``size_factor`` is not positive and finite, or is
+                text other than ``"median"``.
             UnmeasuredCellsError: If the assay did not measure a cell that is read.
         """
         from ...assay import ATACassay
 
+        if isinstance(size_factor, str):
+            if size_factor != "median":
+                raise ValueError(
+                    f"size_factor must be 'median' or a number, not {size_factor!r}"
+                )
+        elif (size_factor := float_argument(size_factor, "size_factor")) <= 0:
+            raise ValueError("size_factor must be positive")
         assay = self._get_assay(from_assay)
         bulk = cast(Any, self)._compare_compute_bulk(
             groups,
@@ -633,7 +651,9 @@ class _RegulonOperationsMixin(_RegulonOperationsBase):
         )
         sums = bulk.profiles
         sums = sums.loc[~sums.index.duplicated(keep=False)].T.astype(np.float64)
-        profiles: pd.DataFrame = np.log1p(sums.div(sums.sum(axis=1), axis=0) * 1e6)
+        totals = sums.sum(axis=1)
+        scale = totals.median() if size_factor == "median" else size_factor
+        profiles: pd.DataFrame = np.log1p(sums.div(totals, axis=0) * scale)
         return profiles
 
     def _regulon_scores(
