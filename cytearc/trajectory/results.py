@@ -481,11 +481,11 @@ class LineageAggregationResult:
     by lineage, when ``n_clusters="auto"`` tested which features change along
     the lineages, and is None for a number of modules. Beside the feature and
     its ``lineage``, it has the columns that
-    :class:`PseudotimeAggregationResult` describes, each for the cells of the
-    lineage, with the sizes that :class:`LineageMarkerResult` describes. A
-    feature is ``"not tested"`` along every lineage when its mean expression
-    over the scored cells is at most ``min_exp``, and along one lineage when
-    no cell of that lineage expresses it. The ``module`` is that of the
+    :class:`~cytearc.PseudotimeAggregationResult` describes, each for the
+    cells of the lineage, with the sizes that :class:`LineageMarkerResult`
+    describes. A feature is ``"not tested"`` along every lineage when its mean
+    expression over the scored cells is at most ``min_exp``, and along one
+    lineage when no cell of that lineage expresses it. The ``module`` is that of the
     feature's profiles along all lineages together. It is the same in each of
     the feature's rows, also those of lineages along which it does not
     change, and missing for a feature that changes along none.
