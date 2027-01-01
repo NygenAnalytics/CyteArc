@@ -57,6 +57,7 @@ from cytearc.trajectory.curves import (
     project_onto_curve,
 )
 from cytearc.trajectory import build_cluster_tree
+from cytearc.trajectory.feature_dynamics import nearest_feature_profiles_bytes
 from cytearc.trajectory.feature_modules import distinct_modules_bytes
 from cytearc.trajectory.lineage_changes import lineage_noise_bytes
 from cytearc.trajectory.lineage_tree import (
@@ -1302,11 +1303,23 @@ def test_lineage_streams_reserve_the_arrays_their_callers_hold(
         len(features), len(scored["cells"]), len(LINEAGE_SINKS), 1, 50
     )
     assert drivers >= probabilities + weights
-    # An aggregation then holds three copies of the profiles, and the search
-    # for the number of modules what it needs of them.
+    # An aggregation then holds three copies of the profiles beside the
+    # operator that bins the cells and the search for nearest profiles, and the
+    # search for the number of modules what it needs of them.
     n_lineages = len(LINEAGE_SINKS)
     profiles = 3 * 8 * len(features) * n_lineages * 11
-    assert aggregation >= probabilities + weights + profiles
+    operator, _, _ = equal_mass_bin_operator(scored["ordering"], scored["weights"], 11)
+    assert aggregation >= (
+        probabilities
+        + weights
+        + operator.data.nbytes
+        + operator.indices.nbytes
+        + operator.indptr.nbytes
+        + profiles
+        + nearest_feature_profiles_bytes(
+            len(features), n_lineages * 11, 11, datastore.nthreads
+        )
+    )
     assert found >= probabilities + weights + profiles + lineage_noise_bytes(
         len(features), len(scored["cells"]), n_lineages, n_lineages, 11
     ) + distinct_modules_bytes(len(features), n_lineages * 11)
