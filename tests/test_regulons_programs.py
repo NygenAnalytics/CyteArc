@@ -296,6 +296,25 @@ def test_distinct_programs_ignore_the_names_of_the_genes():
     pd.testing.assert_frame_equal(programs, expected, check_exact=True)
 
 
+@pytest.mark.parametrize("change", ["scale and level", "samples", "rounding"])
+def test_distinct_programs_ignore_what_correlations_ignore(change):
+    profiles = _gradual_profiles()
+    expected = gene_programs(profiles, parameters=_DISTINCT)
+    rng = np.random.default_rng(2)
+    # Standardized profiles all have the same sum and the same variance.
+    changed = (profiles - profiles.mean()) / profiles.std()
+    if change == "scale and level":
+        changed = changed * rng.uniform(0.1, 10, 600) + rng.normal(0, 5, 600)
+    elif change == "samples":
+        changed = changed.iloc[rng.permutation(150)]
+    else:
+        changed = changed * (1 + 1e-13 * rng.normal(size=changed.shape))
+
+    programs = gene_programs(changed, parameters=_DISTINCT)
+
+    pd.testing.assert_frame_equal(programs, expected)
+
+
 def _memberships_by_definition(profiles, programs):
     """Correlate each gene with the mean standardized profile of its program's others."""
     memberships = []

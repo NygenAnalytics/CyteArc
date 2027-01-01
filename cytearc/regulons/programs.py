@@ -392,12 +392,13 @@ def gene_programs(
         groups = [np.flatnonzero(labels == label) for label in np.unique(labels)]
         least = _least_membership(parameters, len(names), len(profiles))
     else:
-        # In an order that the genes' values set, so that neither the order of
-        # the columns nor the names of the genes matter.
-        values = _finite_values(profiles)
-        order = np.lexsort((names, np.square(values).sum(axis=0), values.sum(axis=0)))
-        unit, varying = _standardize(np.take(values, order, axis=1))
-        names = names[order][varying]
+        # Rows in one piece add up alike in any order of the columns.
+        unit, varying = _standardize(np.ascontiguousarray(_finite_values(profiles)))
+        names = names[varying]
+        # The search starts from genes in the order of their skewness, which
+        # depends on neither their names nor their place, scale or level.
+        order = np.lexsort((names, (unit * unit * unit).sum(axis=0)))
+        unit, names = np.take(unit, order, axis=1), names[order]
         groups = []
         if len(names) >= parameters.minSize:
             least = _least_membership(parameters, len(names), len(profiles))
