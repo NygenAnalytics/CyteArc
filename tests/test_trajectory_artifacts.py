@@ -26,6 +26,7 @@ from cytearc.trajectory.artifacts import (
     CHANGE_STATISTICS,
     FOUND_AGGREGATION_PAYLOAD,
     FATE_PAYLOAD,
+    FOUND_LINEAGE_AGGREGATION_PAYLOAD,
     LINEAGE_AGGREGATION_PAYLOAD,
     LINEAGE_DRIVER_PAYLOAD,
     LINEAGE_MARKER_PAYLOAD,
@@ -873,11 +874,15 @@ _FEATURE_CHECKS = {
     ),
     "lineage_aggregation": (
         lineage_aggregation_payload_is_valid,
-        lineage_aggregation_check_bytes,
+        lambda group, n_selected: lineage_aggregation_check_bytes(
+            group, LINEAGE_AGGREGATION_PAYLOAD, n_selected=n_selected
+        ),
     ),
     "found_lineage_aggregation": (
         lineage_aggregation_payload_is_valid,
-        lineage_aggregation_check_bytes,
+        lambda group, n_selected: lineage_aggregation_check_bytes(
+            group, FOUND_LINEAGE_AGGREGATION_PAYLOAD, n_selected=n_selected
+        ),
     ),
 }
 
@@ -908,10 +913,12 @@ _FEATURE_LOADS = {
         group, LINEAGE_DRIVER_PAYLOAD, n_selected=n_selected, n_lineages=3
     ),
     "lineage_aggregation": lambda group, n_selected: lineage_aggregation_load_bytes(
-        group, n_selected=n_selected
+        group, LINEAGE_AGGREGATION_PAYLOAD, n_selected=n_selected
     ),
     "found_lineage_aggregation": lambda group, n_selected: (
-        lineage_aggregation_load_bytes(group, n_selected=n_selected)
+        lineage_aggregation_load_bytes(
+            group, FOUND_LINEAGE_AGGREGATION_PAYLOAD, n_selected=n_selected
+        )
     ),
 }
 
@@ -1170,7 +1177,8 @@ def test_the_table_of_found_modules_over_lineages_holds_what_its_estimate_states
 
     complete, held = _traced_check(built, group, {})
     assert complete
-    expected = lineage_aggregation_table_bytes(group, n_selected=len(selected))
+    names = FOUND_LINEAGE_AGGREGATION_PAYLOAD
+    expected = lineage_aggregation_table_bytes(group, names, n_selected=len(selected))
     assert held_within_charge(held, expected)
     assert expected < 3 * held
     # A loader builds the table beside what it keeps of the features that have
@@ -1187,7 +1195,7 @@ def test_the_table_of_found_modules_over_lineages_holds_what_its_estimate_states
     )
     assert held_within_charge(
         held + kept + 8 * len(valid) * n_lineages,
-        lineage_aggregation_load_bytes(group, n_selected=len(selected)),
+        lineage_aggregation_load_bytes(group, names, n_selected=len(selected)),
     )
 
 

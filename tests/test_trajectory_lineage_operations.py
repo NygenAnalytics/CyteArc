@@ -44,6 +44,7 @@ from cytearc.trajectory import (
     LineageTreeResult,
 )
 from cytearc.trajectory.artifacts import (
+    FOUND_LINEAGE_AGGREGATION_PAYLOAD,
     LINEAGE_AGGREGATION_PAYLOAD,
     LINEAGE_CURVE_PAYLOAD,
     LINEAGE_DRIVER_PAYLOAD,
@@ -585,6 +586,7 @@ def test_saved_feature_analyses_load_without_looking_for_arrays_that_they_lack(
     datastore.plots.pseudotime_heatmap(
         aggregation=pseudotime_aggregation, show=False
     ).close()
+    datastore.plots.lineage_heatmap(aggregation=lineage_aggregation, show=False).close()
     reused = trajectory.aggregation(
         pseudotime_scoring,
         features=detected_features,
@@ -1352,6 +1354,25 @@ def test_what_draws_found_modules_over_lineages_is_charged_beside_their_table(
     size = int(table.memory_usage(deep=True).sum())
     assert size > 50_000
     assert needed[0] - needed[1] >= size
+
+
+def test_found_modules_over_lineages_that_lost_an_array_are_refused(
+    datastore, lineage_fate, mark_hvgs
+):
+    found = datastore.trajectory.lineage_aggregation(
+        lineage_fate, features=mark_hvgs, n_bins=12, n_clusters="auto"
+    )
+    load = datastore.trajectory.load_lineage_aggregation
+    copied = _forged(datastore, found, payload=FOUND_LINEAGE_AGGREGATION_PAYLOAD)
+    pd.testing.assert_frame_equal(load(copied).table, load(found).table)
+
+    del artifact_group(datastore.zw, copied)["p_value"]
+    for use in (
+        lambda: load(copied),
+        lambda: datastore.plots.lineage_heatmap(aggregation=copied, show=False),
+    ):
+        with pytest.raises(ValueError, match="payload is invalid"):
+            use()
 
 
 def test_lineage_aggregation_checks_the_bin_operator_against_the_budget(

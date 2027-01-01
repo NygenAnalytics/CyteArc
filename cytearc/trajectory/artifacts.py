@@ -2379,11 +2379,14 @@ def lineage_statistics_load_bytes(
     return steps.most
 
 
-def lineage_aggregation_check_bytes(group: Any, *, n_selected: int) -> int:
+def lineage_aggregation_check_bytes(
+    group: Any, names: Sequence[str], *, n_selected: int
+) -> int:
     """Return the most bytes that :func:`lineage_aggregation_payload_is_valid` holds.
 
-    Beside fingerprinting the payload and stamping the frozen feature names
-    and IDs, the check reads the positions of the ``n_selected`` selected
+    ``names`` are the payload's arrays, as :func:`lineage_aggregation_payload`
+    lists them. Beside fingerprinting them and stamping the frozen feature
+    names and IDs, the check reads the positions of the ``n_selected`` selected
     features whole, which it copies as int64, then keeps their validity and
     their clusters as int64 while it reads their profiles a block of stored
     chunk rows at a time, of which it takes a copy, keeping a block while it
@@ -2392,8 +2395,8 @@ def lineage_aggregation_check_bytes(group: Any, *, n_selected: int) -> int:
     block, it then holds every feature's expected cluster, as int64, and reads
     every feature's stored cluster whole, as int64, which it compares.
     """
-    arrays = _payload_arrays(group, FOUND_LINEAGE_AGGREGATION_PAYLOAD)
-    if not arrays.keys() >= set(LINEAGE_AGGREGATION_PAYLOAD):
+    arrays = _payload_arrays(group, names)
+    if len(arrays) < len(names):
         return _check_bytes(arrays)
     statistics = [arrays[name] for name in CHANGE_STATISTICS if name in arrays]
     blockwise = [arrays["data"], *statistics]
@@ -2409,7 +2412,9 @@ def lineage_aggregation_check_bytes(group: Any, *, n_selected: int) -> int:
     )
 
 
-def lineage_aggregation_load_bytes(group: Any, *, n_selected: int) -> int:
+def lineage_aggregation_load_bytes(
+    group: Any, names: Sequence[str], *, n_selected: int
+) -> int:
     """Return the most bytes that loading a saved lineage aggregation holds, beside its fate map's cells.
 
     The payload is checked as :func:`lineage_aggregation_check_bytes`
@@ -2419,10 +2424,10 @@ def lineage_aggregation_load_bytes(group: Any, *, n_selected: int) -> int:
     IDs read and copied as text. Where the features were tested for a change,
     :func:`lineage_aggregation_table_bytes` more are held.
     """
-    arrays = _payload_arrays(group, LINEAGE_AGGREGATION_PAYLOAD)
+    arrays = _payload_arrays(group, names)
     n_selected = int(n_selected)
-    check = lineage_aggregation_check_bytes(group, n_selected=n_selected)
-    if len(arrays) < len(LINEAGE_AGGREGATION_PAYLOAD):
+    check = lineage_aggregation_check_bytes(group, names, n_selected=n_selected)
+    if len(arrays) < len(names):
         return check
     steps = _Steps()
     steps.step(check)
@@ -2446,21 +2451,26 @@ def lineage_aggregation_load_bytes(group: Any, *, n_selected: int) -> int:
             _read_bytes(arrays[name], arrays[name].shape[0]),
             keeping=2 * arrays[name].nbytes,
         )
-    steps.step(lineage_aggregation_table_bytes(group, n_selected=n_selected))
+    steps.step(lineage_aggregation_table_bytes(group, names, n_selected=n_selected))
     return steps.most
 
 
-def lineage_aggregation_table_bytes(group: Any, *, n_selected: int) -> int:
+def lineage_aggregation_table_bytes(
+    group: Any, names: Sequence[str], *, n_selected: int
+) -> int:
     """Return the most bytes that the table of a saved lineage aggregation holds.
 
     The clusters of the ``n_selected`` selected features and whether each has
     one are read, and the table holds what :func:`_add_lineage_table` states,
-    with each feature's status along each lineage and its module. 0 without
-    the statistics of the features' test, which only modules whose number was
-    found have.
+    with each feature's status along each lineage and its module. 0 where
+    ``names`` has no statistics of the features' test, which only modules
+    whose number was found have, and where an array is missing, which the
+    payload's check refuses.
     """
-    arrays = _payload_arrays(group, FOUND_LINEAGE_AGGREGATION_PAYLOAD)
-    if len(arrays) < len(FOUND_LINEAGE_AGGREGATION_PAYLOAD):
+    if not set(CHANGE_STATISTICS) <= set(names):
+        return 0
+    arrays = _payload_arrays(group, names)
+    if len(arrays) < len(names):
         return 0
     n_selected = int(n_selected)
     steps = _Steps()

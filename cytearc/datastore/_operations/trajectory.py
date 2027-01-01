@@ -7685,7 +7685,9 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 work="Lineage aggregation",
                 held_bytes=feature_indices.nbytes + axes.nbytes,
                 check_bytes=lambda group: _lineage_aggregation_check_bytes_impl(
-                    group, n_selected=len(feature_indices)
+                    group,
+                    _lineage_aggregation_payload(n_clusters),
+                    n_selected=len(feature_indices),
                 ),
                 check=lambda group: _lineage_aggregation_payload_is_valid(
                     group,
@@ -7856,14 +7858,19 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         """
 
         def load_bytes(
-            group: Any, _parameters: Mapping[str, Any], n_selected: int, n_lineages: int
+            group: Any, parameters: Mapping[str, Any], n_selected: int, n_lineages: int
         ) -> int:
-            loading = _lineage_aggregation_load_bytes_impl(group, n_selected=n_selected)
+            names = _lineage_aggregation_payload(parameters["n_clusters"])
+            loading = _lineage_aggregation_load_bytes_impl(
+                group, names, n_selected=n_selected
+            )
             if drawing_bytes is None:
                 return loading
             n_values, label_bytes = _stored_profile_sizes_impl(group)
             drawing = drawing_bytes(n_selected, n_lineages, n_values, label_bytes)
-            table = _lineage_aggregation_table_bytes_impl(group, n_selected=n_selected)
+            table = _lineage_aggregation_table_bytes_impl(
+                group, names, n_selected=n_selected
+            )
             return max(loading, drawing + table)
 
         record = self._load_lineage_feature_record(
