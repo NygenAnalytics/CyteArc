@@ -238,6 +238,7 @@
   "tests/test_merge_contracts.py": 0.7,
   "tests/test_merge_repack_schema_paths.py": 50.3,
   "tests/test_merger.py": 104.1,
+  "tests/test_metacells.py": 48.0,
   "tests/test_metadata.py": 0.4,
   "tests/test_metadata_alignment.py": 0.2,
   "tests/test_metadata_artifacts.py": 8.3,
