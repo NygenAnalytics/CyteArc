@@ -402,7 +402,7 @@ class LineageMarkerResult:
 
     ``table`` holds one row per tested or untested selected feature and
     lineage. Beside the feature and its ``lineage``, it has the columns that
-    :class:`PseudotimeMarkerResult` describes for the ``method`` of the
+    :class:`~cytearc.PseudotimeMarkerResult` describes for the ``method`` of the
     search, each for the cells of the lineage: with ``"any_shape"`` a
     feature's ``mean_expression`` weighs every cell by its fate probability,
     and ``"not tested"`` marks a feature whose expressing cells carry less
