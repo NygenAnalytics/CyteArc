@@ -35,8 +35,8 @@ __all__ = [
 
 #: What ``closest_programs`` says of each gene: it is in a program; it has the
 #: same value in every sample; the programs were found without it; it follows
-#: no program closely enough; or it follows one closely enough, but was grouped
-#: with other genes.
+#: no program closely enough; or it follows one closely enough, but the search
+#: left it out.
 GENE_STATUSES = ("grouped", "constant", "not_candidate", "weak", "missed")
 
 
@@ -309,9 +309,10 @@ def closest_programs(
         program and otherwise says why it is in none: ``"constant"``, it has
         the same value in every sample; ``"not_candidate"``, the programs were
         found without it; ``"weak"``, it follows no program closely enough; or
-        ``"missed"``, it follows one closely enough, but was grouped with
-        other genes. ``program`` and ``closest_program`` are missing where
-        there is none.
+        ``"missed"``, it follows one closely enough, but the search left it
+        out. The search compares a gene with the group of genes that it placed
+        it in, which can hold genes that the final program does not.
+        ``program`` and ``closest_program`` are missing where there is none.
 
     Raises:
         TypeError: If ``candidates`` is one text.
