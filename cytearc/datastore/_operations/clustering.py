@@ -568,7 +568,7 @@ class _ClusteringOperationsMixin(_ClusteringOperationsBase):
         graph: ArtifactRef,
         *,
         cells_per_metacell: int = 30,
-        max_metacells: int = 3000,
+        max_metacells: int = 6000,
         random_seed: int = 4444,
         invalidate_cache: bool = False,
     ) -> ArtifactRef:
@@ -592,7 +592,8 @@ class _ClusteringOperationsMixin(_ClusteringOperationsBase):
             cells_per_metacell: The median number of cells of a group to aim
                 for, an integer of at least 2 and at most half of the cells.
             max_metacells: The most groups, an integer of at least 2. It bounds
-                the memory and time of what compares the groups on large data.
+                the memory and time of what compares the groups on large data:
+                with the defaults, on more than about 200,000 cells.
             random_seed: Non-negative integer seed for the Leiden optimizer.
             invalidate_cache: Force a new artifact.
 
