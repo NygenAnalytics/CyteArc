@@ -651,14 +651,16 @@ def _feature_payload(
     n_bins: int = 20,
     width: int = 15,
     every: int = 10,
+    pad: str = "0",
 ) -> tuple[zarr.Group, dict[str, object]]:
     """Store a valid payload of a feature analysis of ``n_features`` features and the arguments that check it.
 
     Every ``every``-th feature is selected, and every seventh selected one
     has no profile. The statistics are chunked as the analyses write them, at most
-    100,000 features to a chunk, and the frozen names and IDs of ``width``
-    characters in chunks of ``identity_rows``, as analyses saved before
-    their chunks followed a feature table's did with 100,000.
+    100,000 features to a chunk, and the frozen names and IDs, each feature's
+    number filled up to ``width`` characters with ``pad``, in chunks of
+    ``identity_rows``, as analyses saved before their chunks followed a
+    feature table's did with 100,000.
     """
     rng = np.random.default_rng(3)
     selected = np.arange(0, n_features, every)
@@ -666,7 +668,9 @@ def _feature_payload(
     rows = min(n_features, 100_000)
     group = root.create_group(kind)
     # A width shorter than the features' numbers keeps their last digits.
-    names = np.asarray([f"{index:0{width}d}"[-width:] for index in range(n_features)])
+    names = np.asarray(
+        [str(index).rjust(width, pad)[-width:] for index in range(n_features)]
+    )
     for name, values in (
         ("feature_names", names),
         ("feature_ids", np.char.upper(names)),
@@ -960,9 +964,13 @@ def test_checking_a_saved_feature_analysis_holds_what_its_estimate_states(
     assert expected < 3 * held
 
 
-@pytest.mark.parametrize("every", [1, 10])
+# Text is charged at four bytes a character. Names padded with the last letter
+# here take as many.
+@pytest.mark.parametrize(
+    ("every", "pad"), [(1, "0"), (10, "0"), (1, "\N{MATHEMATICAL ITALIC SMALL ALPHA}")]
+)
 def test_the_table_of_found_modules_holds_what_its_estimate_states(
-    tmp_path, every: int
+    tmp_path, every: int, pad: str
 ) -> None:
     from cytearc.datastore._operations.trajectory import _aggregation_table
 
@@ -975,6 +983,7 @@ def test_the_table_of_found_modules_holds_what_its_estimate_states(
         n_bins=2,
         width=15,
         every=every,
+        pad=pad,
     )
     selected = arguments["selected_features"]
 
