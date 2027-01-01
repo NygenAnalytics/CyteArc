@@ -106,7 +106,7 @@ def test_other_normalizers_log_in_an_operation_of_their_own(
     logged = rna.normed(log_transform=True)
 
     assert len(logged._ops) == len(unlogged._ops) + 1
-    assert logged._ops[-1].kind == "unary"
+    assert logged._ops[-1].operands == ()
     scale = 1.0 if normalizer is norm_dummy else 2.0
     np.testing.assert_array_equal(logged.compute(), np.log1p(scale * counts))
 

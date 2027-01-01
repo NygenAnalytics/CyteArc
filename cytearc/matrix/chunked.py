@@ -8,7 +8,7 @@ from typing import Any, Literal, cast
 
 import numpy as np
 import zarr
-from numpy.typing import DTypeLike, NDArray
+from numpy.typing import ArrayLike, DTypeLike, NDArray
 
 from ..utils.moments import ColumnMoments, column_moments
 from ..storage.budget import (
@@ -20,12 +20,7 @@ from ..storage.io_policy import StorageIoPolicy
 from ..storage.geometry import ArrayGeometry, array_geometry
 from ..storage.virtual_arrays import read_selection, virtual_array_reader
 from ._indexing import local_positions
-from ._operations import (
-    _Op,
-    _binary_op,
-    _classify_operand,
-    _unary_op,
-)
+from ._operations import UfuncSide, _classify_operand, _Op
 from ._reductions import ReductionOp, _Reduction
 
 __all__ = ["ChunkedArray"]
@@ -763,7 +758,7 @@ class ChunkedArray:
             self._backing,
             self._rows,
             self._cols,
-            *(op.operand for op in self._ops),
+            *(operand for op in self._ops for _, operand in op.operands),
         ]
         retained: dict[int, int] = {}
         for array in arrays:
@@ -872,13 +867,13 @@ class ChunkedArray:
         return array
 
     def _unary(self, func: Callable[..., NDArray[Any]]) -> "ChunkedArray":
-        return self._with_op(_unary_op(func))
+        return self._with_op(_Op(func))
 
     def _binary(
         self,
         func: Callable[..., NDArray[Any]],
         other: object,
-        side: str,
+        side: UfuncSide,
     ) -> "ChunkedArray":
         if isinstance(other, ChunkedArray):
             raise TypeError(
@@ -887,12 +882,28 @@ class ChunkedArray:
             )
         if isinstance(other, _Reduction):
             other = other._arr
-        kind, operand = _classify_operand(
+        operand = _classify_operand(
             other,
             self._n_rows,
             self._n_cols,
         )
-        return self._with_op(_binary_op(func, operand, side, kind))
+        return self._with_op(_Op(func, (operand,), side))
+
+    def _with_row_and_column_values(
+        self,
+        func: Callable[..., NDArray[Any]],
+        row_values: ArrayLike,
+        column_values: ArrayLike,
+    ) -> "ChunkedArray":
+        """Defer ``func(block, rows, columns)`` with a value per row and per column.
+
+        ``rows`` is the ``(n, 1)`` array of the block's row values and
+        ``columns`` the ``(1, m)`` array of its column values, whichever rows
+        and columns of the result are selected later.
+        """
+        rows = np.reshape(row_values, (self._n_rows, 1))
+        columns = np.reshape(column_values, (1, self._n_cols))
+        return self._with_op(_Op(func, (("col", rows), ("row", columns))))
 
     def __array_ufunc__(
         self,

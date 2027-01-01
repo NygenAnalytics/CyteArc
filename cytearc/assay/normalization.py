@@ -682,8 +682,8 @@ norm_tf_idf.artifact_identity = (  # type: ignore[attr-defined]
 def _pearson_residual_block(
     counts: np.ndarray,
     totals: np.ndarray,
-    *,
     fractions: np.ndarray,
+    *,
     theta: float,
     clip: float,
 ) -> NDArray[np.float64]:
@@ -723,15 +723,10 @@ class PearsonResidualFit:
         return PearsonResidualFit(self.fractions[indices], self.theta, self.clip)
 
     def apply(self, counts: Any, totals: ArrayLike) -> Any:
-        residuals = partial(
-            _pearson_residual_block,
-            fractions=self.fractions.reshape(1, -1),
-            theta=self.theta,
-            clip=self.clip,
-        )
+        residuals = partial(_pearson_residual_block, theta=self.theta, clip=self.clip)
         if isinstance(counts, ChunkedArray):
-            return counts._binary(residuals, np.reshape(totals, (-1, 1)), "left")
-        return residuals(np.asarray(counts), np.asarray(totals))
+            return counts._with_row_and_column_values(residuals, totals, self.fractions)
+        return residuals(np.asarray(counts), np.asarray(totals), self.fractions)
 
     def denominators(self, totals: NDArray[np.float64], source: str) -> Any:
         # The check refuses negative and non-finite totals; zeros stay.

@@ -1,79 +1,70 @@
 from collections.abc import Callable
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
 
 
-type OpKind = Literal["unary", "binary"]
 type BType = Literal["scalar", "col", "row", "full"]
 type UfuncSide = Literal["left", "right"]
 
 
 class _Op:
-    """One deferred element-wise operation."""
+    """One deferred element-wise operation.
 
-    __slots__ = ("kind", "func", "operand", "side", "btype")
+    ``func`` takes a block and then the operands, or with ``side="right"`` the
+    operands first. Each operand is paired with how it broadcasts against the
+    matrix. An array with one value per row or column must be an operand: a
+    selection of the matrix's rows or columns cuts the operands, and cannot cut
+    an array that ``func`` captures.
+    """
+
+    __slots__ = ("func", "operands", "side")
 
     def __init__(
         self,
-        kind: OpKind,
         func: Callable[..., NDArray[Any]],
-        operand: object | None = None,
+        operands: tuple[tuple[BType, object], ...] = (),
         side: UfuncSide = "left",
-        btype: BType | None = None,
     ) -> None:
-        self.kind = kind
         self.func = func
-        self.operand = operand
+        self.operands = operands
         self.side = side
-        self.btype = btype
 
     def apply(self, a: NDArray[Any], start: int, end: int) -> NDArray[Any]:
-        if self.kind == "unary":
-            return np.asarray(self.func(a))
-        operand = self.operand
-        if self.btype in ("col", "full"):
-            operand = np.asarray(operand)[start:end]
+        operands = [
+            np.asarray(operand)[start:end] if btype in ("col", "full") else operand
+            for btype, operand in self.operands
+        ]
         return (
-            np.asarray(self.func(a, operand))
+            np.asarray(self.func(a, *operands))
             if self.side == "left"
-            else np.asarray(self.func(operand, a))
+            else np.asarray(self.func(*operands, a))
         )
 
     def subset_cols(self, col_idx: np.ndarray) -> "_Op":
-        if self.kind == "binary" and self.btype == "row":
-            return _Op(
-                "binary",
-                self.func,
-                np.asarray(self.operand)[..., col_idx],
-                self.side,
-                "row",
-            )
-        if self.kind == "binary" and self.btype == "full":
-            return _Op(
-                "binary",
-                self.func,
-                np.asarray(self.operand)[:, col_idx],
-                self.side,
-                "full",
-            )
-        return self
+        return _Op(
+            self.func,
+            tuple(
+                (btype, np.asarray(operand)[..., col_idx])
+                if btype in ("row", "full")
+                else (btype, operand)
+                for btype, operand in self.operands
+            ),
+            self.side,
+        )
 
     def subset_rows(self, row_idx: np.ndarray) -> "_Op":
-        if self.kind == "binary" and self.btype in ("col", "full"):
-            return _Op(
-                "binary",
-                self.func,
-                np.asarray(self.operand)[row_idx],
-                self.side,
-                self.btype,
-            )
-        return self
-
-
-def _unary_op(func: Callable[..., NDArray[Any]]) -> _Op:
-    return _Op("unary", func=func)
+        return _Op(
+            self.func,
+            tuple(
+                (btype, np.asarray(operand)[row_idx])
+                if btype in ("col", "full")
+                else (btype, operand)
+                for btype, operand in self.operands
+            ),
+            self.side,
+        )
 
 
 def _classify_operand(
@@ -104,19 +95,4 @@ def _classify_operand(
         f"An operand of shape {array.shape} does not broadcast against a "
         f"ChunkedArray of shape {(n_rows, n_cols)}; scale rows with a "
         f"({n_rows}, 1) array"
-    )
-
-
-def _binary_op(
-    func: Callable[..., NDArray[Any]],
-    other: object,
-    side: str,
-    kind: BType,
-) -> _Op:
-    return _Op(
-        "binary",
-        func=func,
-        operand=other,
-        side=cast(UfuncSide, side),
-        btype=kind,
     )

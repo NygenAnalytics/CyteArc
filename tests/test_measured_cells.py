@@ -4094,13 +4094,20 @@ def _cycle_frame(store: DataStore, ref: ArtifactRef, prefix: str = "") -> pd.Dat
     )
 
 
-@pytest.mark.parametrize("normalizer", ["lib_size", "lib_size_log", "dummy"])
+@pytest.mark.parametrize(
+    "normalizer", ["lib_size", "lib_size_log", "dummy", "pearson_residuals"]
+)
 def test_cell_cycle_scores_leave_out_genes_that_a_source_of_their_cells_did_not_measure(
     rna_sources, tmp_path, normalizer
 ) -> None:
+    from cytearc.assay import norm_pearson_residuals
     from cytearc.assay.normalization import norm_dummy, norm_lib_size_log
 
-    method = {"lib_size_log": norm_lib_size_log, "dummy": norm_dummy}.get(normalizer)
+    method = {
+        "lib_size_log": norm_lib_size_log,
+        "dummy": norm_dummy,
+        "pearson_residuals": norm_pearson_residuals,
+    }.get(normalizer)
     # Other normalizers score copies, which keep their summaries from the
     # stores that other tests read.
     stores = {
@@ -4176,27 +4183,28 @@ def test_cell_cycle_scores_leave_out_genes_that_a_source_of_their_cells_did_not_
         )
         pd.testing.assert_frame_equal(found.loc[expected.index], expected, rtol=1e-9)
 
-    # Phase genes that both sources measured are kept whole, while the left
-    # genes still leave the bins and controls.
-    shared_phases = {
-        **_CYCLE,
-        "s_genes": _RNA_SHARED[:10],
-        "g2m_genes": _RNA_SHARED[10:20],
-    }
-    with pytest.warns(UserWarning, match="scores.cell_cycle leaves out 40 genes"):
-        found = _cycle_frame(
-            store,
-            store.scores.cell_cycle(
-                store.snapshot_cell_selection("I"), **shared_phases
+    # Phase genes that both sources measured are kept whole, one gene as well
+    # as ten, while the left genes still leave the bins and controls.
+    for size in (10, 1):
+        shared_phases = {
+            **_CYCLE,
+            "s_genes": _RNA_SHARED[:size],
+            "g2m_genes": _RNA_SHARED[10 : 10 + size],
+        }
+        with pytest.warns(UserWarning, match="scores.cell_cycle leaves out 40 genes"):
+            found = _cycle_frame(
+                store,
+                store.scores.cell_cycle(
+                    store.snapshot_cell_selection("I"), **shared_phases
+                ),
+            )
+        expected = _cycle_frame(
+            intersection,
+            intersection.scores.cell_cycle(
+                intersection.snapshot_cell_selection("I"), **shared_phases
             ),
         )
-    expected = _cycle_frame(
-        intersection,
-        intersection.scores.cell_cycle(
-            intersection.snapshot_cell_selection("I"), **shared_phases
-        ),
-    )
-    pd.testing.assert_frame_equal(found.loc[expected.index], expected, rtol=1e-9)
+        pd.testing.assert_frame_equal(found.loc[expected.index], expected, rtol=1e-9)
 
     # A phase list of the left genes alone keeps no gene over every cell.
     with pytest.raises(ValueError) as refused:
