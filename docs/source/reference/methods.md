@@ -266,20 +266,20 @@ The test takes the pseudotime as known and the cells as the sample. Genes that s
 
 ### Modules of the genes that change
 
-With `n_clusters="auto"`, `trajectory.aggregation` and `trajectory.lineage_aggregation` group the genes that change by the shape of their profiles. Along lineages, a gene takes part when it changes along at least one of them, and its profiles along all of them are standardized together. Modules are added one at a time, each where it brings the genes closest to their modules' averages, for as long as no two averages correlate above `max_module_correlation` and every module holds at least 2% of the genes. Of 15 seeded searches, the one whose modules agree best with those of the others is the result.
+With `n_clusters="auto"`, `trajectory.aggregation` and `trajectory.lineage_aggregation` group the genes that change by the shape of their profiles. Along lineages, a gene takes part when it changes along at least one of them, and its profiles along all of them are standardized together. Modules are added one at a time, each where it brings the genes closest to their modules' averages, for as long as no two averages correlate above `max_module_correlation` and every module holds at least 2% of the genes, five at least. Of 15 seeded searches, the one whose modules agree best with those of the others is the result; up to 200 genes need one search only. A gene that changes along no lineage but passes the test of one takes part too, so on average the false share among the grouped genes is at most the sum over the lineages, 4% with four. It was 0.7% and 0.6% among the planted genes above.
 
-One order of all cells mixes genes of different ends that mature at the same time. The profiles along all lineages keep them apart, as the two datasets above show for the genes at least eight times higher in one end than in any other cell type, 409 in the intestine and 25 in the pancreas. Over all lineages, the genes of each end were in one module, and no two ends shared one: the adjusted Rand index between modules and ends was 1. Along one order it was 0.53 and 0.69, and the goblet and enteroendocrine genes of the intestine shared a module.
+One order of all cells mixes genes of different ends that mature at the same time. The profiles along all lineages keep them apart, as the two datasets above show for the genes at least eight times higher in one end than in any other cell type, 409 in the intestine and 25 in the pancreas. Over all lineages, the genes of each end were in one module, and no two ends shared one: the adjusted Rand index between modules and ends was 1. Along one order it was 0.53 and 0.71, and the goblet and enteroendocrine genes of the intestine shared a module.
 
-The modules also repeat in cells that they were not found in. The cells were split into halves five times, by mouse in the intestine and at random in the pancreas, and each half grouped on its own. The table gives the mean adjusted Rand index between the modules of the halves, over the genes that change in both, about 6,400 in the pancreas and 6,100 in the intestine:
+The modules also repeat in cells that they were not found in. The cells were split into halves five times, by mouse in the intestine and at random in the pancreas, and each half grouped on its own. The table gives the mean adjusted Rand index between the modules of the halves, over the genes that change in both, about 6,900 in the pancreas and 7,000 in the intestine:
 
 | Modules | Pancreas | Intestine |
 | :-- | --: | --: |
-| `n_clusters="auto"`: 16 to 18, and 8 to 12 | 0.35 | 0.52 |
-| 10, of all genes above `min_exp` | 0.22 | 0.33 |
-| 10, of the genes that change | 0.22 | 0.34 |
-| 5, of the genes that change | 0.42 | 0.51 |
+| `n_clusters="auto"`: 16 to 18, and 8 to 13 | 0.34 | 0.46 |
+| 10, of all genes above `min_exp` | 0.22 | 0.30 |
+| 10, of the genes that change | 0.22 | 0.30 |
+| 5, of the genes that change | 0.37 | 0.44 |
 
-Found modules repeat better than as many fixed ones. Five broad modules repeat as well in the intestine and better in the pancreas, and cannot give each end and each stage before the lineages part a module of its own. Once compiled, grouping 9,300 genes along four lineages takes 2 to 4 s on 8 cores.
+Found modules repeat better than the default 10 and than as many fixed ones. Five broad modules repeat about as well, and cannot give each end and each stage before the lineages part a module of its own. Over the 2,500 genes that change most clearly, the agreement rises to 0.55 and 0.57, against 0.37 and 0.40 for the default 10. Once compiled, grouping 9,800 genes along four lineages takes 2 to 4 s on 8 cores.
 
 ## Validation
 
