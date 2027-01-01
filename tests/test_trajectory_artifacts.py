@@ -26,6 +26,7 @@ from cytearc.trajectory.artifacts import (
     CHANGE_STATISTICS,
     FOUND_AGGREGATION_PAYLOAD,
     FATE_PAYLOAD,
+    FOUND_LINEAGE_AGGREGATION_PAYLOAD,
     LINEAGE_AGGREGATION_PAYLOAD,
     LINEAGE_DRIVER_PAYLOAD,
     LINEAGE_MARKER_PAYLOAD,
@@ -41,6 +42,8 @@ from cytearc.trajectory.artifacts import (
     fate_payload_is_valid,
     lineage_aggregation_check_bytes,
     lineage_aggregation_load_bytes,
+    lineage_aggregation_table_bytes,
+    lineage_aggregation_payload,
     lineage_aggregation_payload_is_valid,
     lineage_driver_payload_is_valid,
     lineage_marker_payload_is_valid,
@@ -792,6 +795,23 @@ def _feature_payload(
             n_lineages=n_lineages, expected_input_fingerprints=fingerprints
         )
         names_stored = LINEAGE_AGGREGATION_PAYLOAD
+        if kind == "found_lineage_aggregation":
+            # The features with a module change along the first lineage, and
+            # the others were not tested.
+            for name in CHANGE_STATISTICS:
+                values = np.full((n_selected, n_lineages), np.nan)
+                values[valid] = 0.5
+                if name.startswith("p_value"):
+                    values[valid, 0] = 0.001
+                if name == "mean_expression":
+                    values[~valid] = 0.0
+                group.create_array(
+                    name,
+                    data=values,
+                    chunks=(min(n_selected, 100_000), n_lineages),
+                )
+            arguments.update(n_clusters="auto", n_neighbors=None)
+            names_stored = lineage_aggregation_payload("auto")
     group.attrs.update(
         {
             "artifact_id": "a" * 64,
@@ -854,7 +874,15 @@ _FEATURE_CHECKS = {
     ),
     "lineage_aggregation": (
         lineage_aggregation_payload_is_valid,
-        lineage_aggregation_check_bytes,
+        lambda group, n_selected: lineage_aggregation_check_bytes(
+            group, LINEAGE_AGGREGATION_PAYLOAD, n_selected=n_selected
+        ),
+    ),
+    "found_lineage_aggregation": (
+        lineage_aggregation_payload_is_valid,
+        lambda group, n_selected: lineage_aggregation_check_bytes(
+            group, FOUND_LINEAGE_AGGREGATION_PAYLOAD, n_selected=n_selected
+        ),
     ),
 }
 
@@ -885,7 +913,12 @@ _FEATURE_LOADS = {
         group, LINEAGE_DRIVER_PAYLOAD, n_selected=n_selected, n_lineages=3
     ),
     "lineage_aggregation": lambda group, n_selected: lineage_aggregation_load_bytes(
-        group, n_selected=n_selected
+        group, LINEAGE_AGGREGATION_PAYLOAD, n_selected=n_selected
+    ),
+    "found_lineage_aggregation": lambda group, n_selected: (
+        lineage_aggregation_load_bytes(
+            group, FOUND_LINEAGE_AGGREGATION_PAYLOAD, n_selected=n_selected
+        )
     ),
 }
 
@@ -986,6 +1019,18 @@ _TRACED_PAYLOADS = [
         1,
         id="lineage_aggregation-profiles",
     ),
+    # The same with the statistics of every feature along every lineage, of
+    # which the check keeps a block while it reads the next.
+    pytest.param(
+        "found_lineage_aggregation",
+        200_000,
+        200_000,
+        4,
+        2,
+        1,
+        1,
+        id="found_lineage_aggregation-every-feature",
+    ),
     # Every feature's cluster, read beside the clusters expected of them.
     pytest.param(
         "aggregation", 100_000, 100_000, 3, 2, 1, 10, id="aggregation-clusters"
@@ -1084,6 +1129,73 @@ def test_the_table_of_found_modules_holds_what_its_estimate_states(
     )
     assert held_within_charge(
         held + kept, aggregation_load_bytes(group, names, n_selected=len(selected))
+    )
+
+
+@pytest.mark.parametrize(
+    ("every", "n_lineages", "pad"),
+    [(1, 2, "0"), (10, 5, "0"), (1, 2, "\N{MATHEMATICAL ITALIC SMALL ALPHA}")],
+)
+def test_the_table_of_found_modules_over_lineages_holds_what_its_estimate_states(
+    tmp_path, every: int, n_lineages: int, pad: str
+) -> None:
+    from types import SimpleNamespace
+
+    from cytearc.datastore._operations.trajectory import (
+        _module_column,
+        _TrajectoryFeatureOperationsMixin,
+    )
+
+    root = zarr.open_group(str(tmp_path / "store.zarr"), mode="w")
+    group, arguments = _feature_payload(
+        root,
+        "found_lineage_aggregation",
+        n_features=30_000,
+        identity_rows=30_000,
+        n_lineages=n_lineages,
+        n_bins=1,
+        width=15,
+        every=every,
+        pad=pad,
+    )
+    selected = arguments["selected_features"]
+    lineages = tuple(f"end {number}" for number in range(n_lineages))
+
+    def built(candidate: zarr.Group) -> bool:
+        table = _TrajectoryFeatureOperationsMixin._lineage_feature_table(
+            SimpleNamespace(
+                group=candidate,
+                feature_indices=selected,
+                axes=SimpleNamespace(lineages=lineages),
+            ),
+            CHANGE_STATISTICS,
+            method="any_shape",
+            rows=np.arange(len(selected)),
+        )
+        table["module"] = _module_column(candidate, n_lineages)
+        return len(table) == n_lineages * len(selected)
+
+    complete, held = _traced_check(built, group, {})
+    assert complete
+    names = FOUND_LINEAGE_AGGREGATION_PAYLOAD
+    expected = lineage_aggregation_table_bytes(group, names, n_selected=len(selected))
+    assert held_within_charge(held, expected)
+    assert expected < 3 * held
+    # A loader builds the table beside what it keeps of the features that have
+    # a module: their positions, modules, names, IDs and profiles.
+    valid = selected[group["valid_features"][:]]
+    kept = selected.nbytes + sum(
+        group[name].dtype.itemsize * len(valid)
+        for name in (
+            "feature_indices",
+            "feature_clusters",
+            "feature_names",
+            "feature_ids",
+        )
+    )
+    assert held_within_charge(
+        held + kept + 8 * len(valid) * n_lineages,
+        lineage_aggregation_load_bytes(group, names, n_selected=len(selected)),
     )
 
 

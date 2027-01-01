@@ -44,6 +44,7 @@ from cytearc.trajectory import (
     LineageTreeResult,
 )
 from cytearc.trajectory.artifacts import (
+    FOUND_LINEAGE_AGGREGATION_PAYLOAD,
     LINEAGE_AGGREGATION_PAYLOAD,
     LINEAGE_CURVE_PAYLOAD,
     LINEAGE_DRIVER_PAYLOAD,
@@ -57,6 +58,8 @@ from cytearc.trajectory.curves import (
     project_onto_curve,
 )
 from cytearc.trajectory import build_cluster_tree
+from cytearc.trajectory.feature_dynamics import nearest_feature_profiles_bytes
+from cytearc.trajectory.feature_modules import distinct_modules_bytes
 from cytearc.trajectory.lineage_changes import lineage_noise_bytes
 from cytearc.trajectory.lineage_tree import (
     cluster_distances,
@@ -583,6 +586,7 @@ def test_saved_feature_analyses_load_without_looking_for_arrays_that_they_lack(
     datastore.plots.pseudotime_heatmap(
         aggregation=pseudotime_aggregation, show=False
     ).close()
+    datastore.plots.lineage_heatmap(aggregation=lineage_aggregation, show=False).close()
     reused = trajectory.aggregation(
         pseudotime_scoring,
         features=detected_features,
@@ -784,6 +788,12 @@ def test_loaders_of_analyses_of_every_expressed_feature_run_within_the_budget_th
                 lineage_fate, features=features, n_bins=12, n_clusters=5
             ),
         ),
+        "load_found_lineage_aggregation": (
+            trajectory.load_lineage_aggregation,
+            trajectory.lineage_aggregation(
+                lineage_fate, features=features, n_bins=12, n_clusters="auto"
+            ),
+        ),
     }
     plots = datastore.plots
     _assert_calls_run_within_the_budget_they_name(
@@ -801,9 +811,20 @@ def test_loaders_of_analyses_of_every_expressed_feature_run_within_the_budget_th
                 )
                 for name in ("load_aggregation", "load_found_aggregation")
             },
-            "lineage_heatmap": lambda: plots.lineage_heatmap(
-                aggregation=saved["load_lineage_aggregation"][1], show=False
-            ).close(),
+            **{
+                f"lineage_heatmap of {name}": (
+                    lambda ref=saved[name][1]: plots.lineage_heatmap(
+                        aggregation=ref, show=False
+                    ).close()
+                )
+                for name in (
+                    "load_lineage_aggregation",
+                    "load_found_lineage_aggregation",
+                )
+            },
+            "reused found lineage_aggregation": lambda: trajectory.lineage_aggregation(
+                lineage_fate, features=features, n_bins=12, n_clusters="auto"
+            ),
         },
     )
 
@@ -1266,11 +1287,14 @@ def test_lineage_streams_reserve_the_arrays_their_callers_hold(
     datastore.trajectory.lineage_aggregation(
         lineage_fate, features=mark_hvgs, n_bins=11, n_clusters=5
     )
+    datastore.trajectory.lineage_aggregation(
+        lineage_fate, features=mark_hvgs, n_bins=11, n_clusters="auto"
+    )
 
     scored = _scored(datastore, lineage_fate)
     probabilities = scored["fate"].values.nbytes
     weights = scored["weights"].nbytes
-    markers, shapes, drivers, aggregation = reserved
+    markers, shapes, drivers, aggregation, found = reserved
     # The fate probabilities and the cells' weights stay allocated, and the
     # correlations also hold their regressors and a centered copy of them.
     assert markers >= probabilities + 3 * weights
@@ -1281,7 +1305,72 @@ def test_lineage_streams_reserve_the_arrays_their_callers_hold(
         len(features), len(scored["cells"]), len(LINEAGE_SINKS), 1, 50
     )
     assert drivers >= probabilities + weights
-    assert aggregation >= probabilities + weights
+    # An aggregation then holds three copies of the profiles beside the
+    # operator that bins the cells and the search for nearest profiles, and the
+    # search for the number of modules what it needs of them.
+    n_lineages = len(LINEAGE_SINKS)
+    profiles = 3 * 8 * len(features) * n_lineages * 11
+    operator, _, _ = equal_mass_bin_operator(scored["ordering"], scored["weights"], 11)
+    assert aggregation >= (
+        probabilities
+        + weights
+        + operator.data.nbytes
+        + operator.indices.nbytes
+        + operator.indptr.nbytes
+        + profiles
+        + nearest_feature_profiles_bytes(
+            len(features), n_lineages * 11, 11, datastore.nthreads
+        )
+    )
+    assert found >= probabilities + weights + profiles + lineage_noise_bytes(
+        len(features), len(scored["cells"]), n_lineages, n_lineages, 11
+    ) + distinct_modules_bytes(len(features), n_lineages * 11)
+
+
+def test_what_draws_found_modules_over_lineages_is_charged_beside_their_table(
+    datastore, lineage_fate, mark_hvgs, lineage_aggregation
+):
+    # Modules of the same features and profiles, whose number was found or
+    # given. Only the first have a table, which stays loaded while a drawing
+    # holds a gigabyte.
+    found = datastore.trajectory.lineage_aggregation(
+        lineage_fate, features=mark_hvgs, n_bins=12, n_clusters="auto"
+    )
+    load = datastore.trajectory.load_lineage_aggregation
+    table = load(found).table
+    assert load(lineage_aggregation).table is None
+    whole = datastore.memoryBytes, datastore.resources
+    datastore.memoryBytes, datastore.resources = 1, ResourceBudget(1, 1)
+    needed = []
+    try:
+        for ref in (found, lineage_aggregation):
+            with pytest.raises(MemoryBudgetError) as refusal:
+                datastore._load_lineage_aggregation(
+                    ref, drawing_bytes=lambda *_sizes: 10**9
+                )
+            needed.append(refusal.value.needed_bytes)
+    finally:
+        datastore.memoryBytes, datastore.resources = whole
+    assert needed[0] - needed[1] >= table.memory_usage(deep=True).sum() > 0
+
+
+def test_found_modules_over_lineages_that_lost_an_array_are_refused(
+    datastore, lineage_fate, mark_hvgs
+):
+    found = datastore.trajectory.lineage_aggregation(
+        lineage_fate, features=mark_hvgs, n_bins=12, n_clusters="auto"
+    )
+    load = datastore.trajectory.load_lineage_aggregation
+    copied = _forged(datastore, found, payload=FOUND_LINEAGE_AGGREGATION_PAYLOAD)
+    pd.testing.assert_frame_equal(load(copied).table, load(found).table)
+
+    del artifact_group(datastore.zw, copied)["p_value"]
+    for use in (
+        lambda: load(copied),
+        lambda: datastore.plots.lineage_heatmap(aggregation=copied, show=False),
+    ):
+        with pytest.raises(ValueError, match="payload is invalid"):
+            use()
 
 
 def test_lineage_aggregation_checks_the_bin_operator_against_the_budget(

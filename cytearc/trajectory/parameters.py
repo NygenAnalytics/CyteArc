@@ -103,7 +103,7 @@ def aggregation_module_settings(
     ann_params: Mapping[str, Any] | None,
     max_module_correlation: object,
 ) -> dict[str, Any]:
-    """Return the settings of a pseudotime aggregation's modules as its record holds them.
+    """Return the settings of an aggregation's modules, along pseudotime or along lineages, as its record holds them.
 
     A number of modules cuts a graph of each feature's ``n_neighbors``
     nearest features, 11 when None, by the distance that ``ann_params``

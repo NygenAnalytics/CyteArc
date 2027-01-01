@@ -235,6 +235,7 @@ _EXPECTED_RESULT_FIELDS = {
         "cell_selection",
         "feature_selection",
         "fate",
+        "table",
     ),
     trajectory.CurveProjection: (
         "lineages",
@@ -336,10 +337,11 @@ def test_result_facades_and_constructor_fields_are_stable():
     ):
         assert mapping_parameters[name].default is None
     assert mapping_parameters["reference"].default is inspect.Parameter.empty
-    aggregation_parameters = inspect.signature(
-        trajectory.PseudotimeAggregationResult
-    ).parameters
-    assert aggregation_parameters["table"].default is None
+    for aggregation in (
+        trajectory.PseudotimeAggregationResult,
+        trajectory.LineageAggregationResult,
+    ):
+        assert inspect.signature(aggregation).parameters["table"].default is None
 
 
 def test_result_records_accept_valid_inputs_and_attach_identity_once():

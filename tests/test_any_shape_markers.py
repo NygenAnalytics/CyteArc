@@ -388,16 +388,19 @@ def test_each_method_keeps_its_own_result(simulated_lineages, lineages):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("search", ["pseudotime", "every lineage", "one lineage"])
+@pytest.mark.parametrize(
+    "search", ["pseudotime", "every lineage", "one lineage", "auto", "ten modules"]
+)
 def test_a_search_runs_within_the_budget_that_its_refusals_name(
-    many_ends, monkeypatch, search
+    request, monkeypatch, search
 ):
-    store = many_ends.store
-    settings = {
-        "features": many_ends.genes,
-        "method": "any_shape",
-        "invalidate_cache": True,
-    }
+    # No gene changes clearly enough among the few cells of many ends for
+    # modules of its own.
+    cells = request.getfixturevalue(
+        "simulated_lineages" if search == "auto" else "many_ends"
+    )
+    store = cells.store
+    settings = {"features": cells.genes, "invalidate_cache": True}
 
     def run(budget: int):
         resources = ResourceBudget(budget, 1)
@@ -405,10 +408,20 @@ def test_a_search_runs_within_the_budget_that_its_refusals_name(
         monkeypatch.setattr(store, "resources", resources)
         monkeypatch.setattr(store.RNA, "resources", resources)
         if search == "pseudotime":
-            return store.trajectory.markers(many_ends.pseudotime, **settings)
+            return store.trajectory.markers(
+                cells.pseudotime, method="any_shape", **settings
+            )
+        if search == "auto":
+            return store.trajectory.lineage_aggregation(
+                cells.fate, n_clusters="auto", **settings
+            )
+        if search == "ten modules":
+            return store.trajectory.lineage_aggregation(
+                cells.fate, n_clusters=10, n_bins=10, **settings
+            )
         lineages = ["end 1"] if search == "one lineage" else None
         return store.trajectory.lineage_markers(
-            many_ends.fate, lineages=lineages, **settings
+            cells.fate, lineages=lineages, method="any_shape", **settings
         )
 
     # Each refusal names a budget that runs the search, or at which a later
@@ -416,7 +429,10 @@ def test_a_search_runs_within_the_budget_that_its_refusals_name(
     saved = len(store.artifacts.list(from_assay="RNA"))
     refusals, _ = climb_refusals(run, at_needs=True)
     assert len(store.artifacts.list(from_assay="RNA")) == saved + 1
-    assert any(refusal.item.startswith("what the test holds") for refusal in refusals)
+    if search != "ten modules":
+        assert any(
+            refusal.item.startswith("what the test holds") for refusal in refusals
+        )
 
     # At the least budget the genes are read one by one. More memory is filled
     # with more genes at once, which have to fit with what the test holds of

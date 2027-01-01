@@ -49,6 +49,7 @@ from cytearc.trajectory.artifacts import (
     LINEAGE_TREE_INPUTS,
     LINEAGE_TREE_PARAMETERS,
     LINEAGE_TREE_PAYLOAD,
+    lineage_aggregation_payload,
     lineage_aggregation_payload_is_valid,
     lineage_curve_payload_is_valid,
     lineage_driver_payload_is_valid,
@@ -117,6 +118,14 @@ _AGGREGATION_RECORD: dict[str, Any] = {
     "ann_params": resolve_aggregation_ann_params(None, dim=100),
     "nan_cluster_value": -1,
 }
+# With modules whose number is found, a record holds no neighbor graph.
+_FOUND_AGGREGATION_RECORD: dict[str, Any] = {
+    **_AGGREGATION_RECORD,
+    "n_neighbours": None,
+    "n_clusters": "auto",
+    "ann_params": {},
+    "max_module_correlation": 0.85,
+}
 _CURVE_RECORD: dict[str, Any] = {
     "lineages": ["A", "B"],
     "n_points": 100,
@@ -146,6 +155,11 @@ _RECORDS: dict[str, tuple[_Validator, dict[str, Any], str]] = {
     "aggregation": (
         validate_lineage_aggregation_parameters,
         _AGGREGATION_RECORD,
+        "Lineage-aggregation parameters",
+    ),
+    "found_aggregation": (
+        validate_lineage_aggregation_parameters,
+        _FOUND_AGGREGATION_RECORD,
         "Lineage-aggregation parameters",
     ),
     "curves": (
@@ -762,6 +776,40 @@ def test_aggregation_record_round_trips_as_normalized_values() -> None:
         "ann_params": resolve_aggregation_ann_params(None, dim=100),
         "nan_cluster_value": -1,
     }
+
+
+def test_a_record_of_found_modules_round_trips_as_normalized_values() -> None:
+    assert validate_lineage_aggregation_parameters(_FOUND_AGGREGATION_RECORD) == {
+        **_FEATURE_FIELDS,
+        "n_bins": 50,
+        "smoothing": 1.0,
+        "min_exp": 1e-3,
+        "z_scale": True,
+        "n_neighbours": None,
+        "n_clusters": "auto",
+        "ann_params": {},
+        "max_module_correlation": 0.85,
+        "nan_cluster_value": -1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"n_neighbours": 11}, "records no neighbor graph"),
+        ({"ann_params": {"space": "l2"}}, "records no neighbor graph"),
+        ({"nan_cluster_value": 1}, "nan_cluster_value must be below 1"),
+        ({"max_module_correlation": 1.0}, "max_module_correlation must be less than"),
+        ({"max_module_correlation": 0.0}, "max_module_correlation must be greater"),
+    ],
+)
+def test_a_record_of_found_modules_rejects_each_malformed_parameter(
+    changes: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=re.escape(message)):
+        validate_lineage_aggregation_parameters(
+            {**_FOUND_AGGREGATION_RECORD, **changes}
+        )
 
 
 def test_aggregation_record_accepts_the_unresolved_settings_of_a_request() -> None:
@@ -1439,6 +1487,41 @@ def _aggregation_payload(chunk_rows: int | None) -> _Stored:
     )
 
 
+# Feature 0 changes along both lineages, feature 3 along the second only and
+# feature 4 along the first only. Feature 2 changes along neither: it was
+# tested along the first, and its values do not differ along the second.
+_FOUND_P_VALUES = np.array(
+    [[1e-6, 1e-4], [0.4, _NAN], [0.02, 1e-5], [1e-3, 0.6]], dtype=np.float64
+)
+
+
+def _found_aggregation_payload(chunk_rows: int | None) -> _Stored:
+    """Store the same profiles with modules whose number was found, and how each feature changes."""
+    stored = _aggregation_payload(chunk_rows)
+    group = zarr.open_group(store=MemoryStore(stored.contents), mode="r")
+    tested = np.isfinite(_FOUND_P_VALUES)
+    return _stored_payload(
+        {
+            **{
+                name: np.asarray(group["candidate"][name][...])
+                for name in LINEAGE_AGGREGATION_PAYLOAD
+                if name not in ("feature_names", "feature_ids")
+            },
+            "mean_expression": np.array([[2.0, 1.0], [0.5, 0.0], [1.0, 1.5], [3.0, 2]]),
+            "p_value": _FOUND_P_VALUES,
+            "p_value_adjusted": np.minimum(2.0 * _FOUND_P_VALUES, 1.0),
+            "log2_fold_change": np.where(tested, 1.5, _NAN),
+            "peak_pseudotime": np.where(tested, 0.4, _NAN),
+        },
+        lineage_aggregation_payload("auto"),
+        lineage_aggregation_payload_is_valid,
+        {**stored.arguments, "n_clusters": "auto", "n_neighbors": None},
+        chunk_rows=chunk_rows,
+        n_features=6,
+        input_fingerprints=list(_INPUT_FINGERPRINTS),
+    )
+
+
 # Two curves of four points in two dimensions; cells 2 and 3 are unscored.
 _CURVE_VALID = np.array([True, True, False, False, True, True])
 
@@ -1512,6 +1595,7 @@ _PAYLOADS: dict[str, Callable[[int | None], _Stored]] = {
     "lineage_aggregation": _aggregation_payload,
     "lineage_curves": _curve_payload,
     "lineage_drivers": _driver_payload,
+    "lineage_found_aggregation": _found_aggregation_payload,
     "lineage_markers": _marker_payload,
     "lineage_shape_markers": _shape_marker_payload,
     "lineage_tree": _tree_payload,
@@ -1549,6 +1633,7 @@ def _candidate(kind: str, *, chunk_rows: int | None = None) -> _Candidate:
 _FEATURE_KINDS = (
     "lineage_aggregation",
     "lineage_drivers",
+    "lineage_found_aggregation",
     "lineage_markers",
     "lineage_shape_markers",
 )
@@ -1658,6 +1743,7 @@ _LAST_BLOCK_TAMPERS: dict[str, _Tamper] = {
     "lineage_aggregation": _set("data", (3, 1, 2), _NAN),
     "lineage_curves": _set("distance", (5, 1), -1.0),
     "lineage_drivers": _set("ci_high", (4, 0), 2.0),
+    "lineage_found_aggregation": _set("p_value_adjusted", (3, 1), 1.5),
     "lineage_markers": _set("r_value", (4, 1), 1.5),
     "lineage_shape_markers": _set("p_value_adjusted", (4, 1), 1.5),
 }
@@ -1926,12 +2012,78 @@ _AGGREGATION_TAMPERS: dict[str, _Tamper] = {
 }
 
 
-@pytest.mark.parametrize("tamper", sorted(_AGGREGATION_TAMPERS))
-def test_aggregation_payload_rejects_each_tampered_record(tamper: str) -> None:
-    candidate = _candidate("lineage_aggregation")
+# Found modules allow any number of modules, and hold each feature that changes,
+# so these change the number of modules or of features another way.
+_FIXED_NUMBER_TAMPERS = {
+    "as-many-valid-features-as-neighbors",
+    "module-beyond-the-modules",
+}
+
+
+@pytest.mark.parametrize(
+    ("kind", "tamper"),
+    [
+        (kind, tamper)
+        for kind in ("lineage_aggregation", "lineage_found_aggregation")
+        for tamper in sorted(_AGGREGATION_TAMPERS)
+        if kind == "lineage_aggregation" or tamper not in _FIXED_NUMBER_TAMPERS
+    ],
+)
+def test_aggregation_payload_rejects_each_tampered_record(
+    kind: str, tamper: str
+) -> None:
+    candidate = _candidate(kind)
 
     _AGGREGATION_TAMPERS[tamper](candidate)
     assert not candidate.is_valid()
+
+
+def _change_an_excluded_feature(candidate: _Candidate) -> None:
+    candidate.group["p_value"][1, 0] = 1e-4
+    candidate.group["p_value_adjusted"][1, 0] = 2e-4
+    candidate.refresh()
+
+
+_FOUND_TAMPERS: dict[str, _Tamper] = {
+    "module-without-features": _relabel(2, 3),
+    "changing-feature-without-a-module": _exclude(3),
+    "module-of-a-feature-that-changes-along-none": _set(
+        "p_value_adjusted", (2, 1), 0.02
+    ),
+    "excluded-feature-that-changes": _change_an_excluded_feature,
+    "infinite-mean": _set("mean_expression", (1, 0), np.inf),
+    "missing-mean": _set("mean_expression", (1, 1), _NAN),
+    "adjusted-below-the-p-value": _set("p_value_adjusted", (0, 1), 1e-5),
+    "test-without-a-peak": _set("peak_pseudotime", (3, 0), _NAN),
+    "size-without-a-test": _set("log2_fold_change", (1, 1), 1.0),
+    "negative-size": _set("log2_fold_change", (0, 0), -0.5),
+    "integer-means": _rewrite(
+        "mean_expression", lambda values: values.astype(np.int64)
+    ),
+    "p-values-of-every-feature": _rewrite(
+        "p_value", lambda values: np.vstack([values, values[:2]])
+    ),
+    "sizes-of-one-lineage": _rewrite("log2_fold_change", lambda values: values[:, 0]),
+    "annotated-peaks": _annotate("peak_pseudotime"),
+}
+
+
+@pytest.mark.parametrize("tamper", sorted(_FOUND_TAMPERS))
+def test_payload_of_found_modules_rejects_each_tampered_change(tamper: str) -> None:
+    candidate = _candidate("lineage_found_aggregation")
+
+    _FOUND_TAMPERS[tamper](candidate)
+    assert not candidate.is_valid()
+
+
+def test_found_modules_are_not_taken_for_a_number_of_modules() -> None:
+    found = _candidate("lineage_found_aggregation")
+    fixed = _candidate("lineage_aggregation")
+
+    assert not found.is_valid(n_clusters=2, n_neighbors=2)
+    assert not fixed.is_valid(n_clusters="auto", n_neighbors=None)
+    # A number of modules needs the neighbors that they were cut from.
+    assert not fixed.is_valid(n_neighbors=None)
 
 
 def test_aggregation_payload_tolerates_rounding_in_bin_pseudotime() -> None:
@@ -2141,6 +2293,14 @@ def test_tree_payload_accepts_any_spanning_tree(edges: list[list[int]]) -> None:
                 ]
             },
             id="aggregation-other-inputs",
+        ),
+        pytest.param(
+            "lineage_found_aggregation", {"n_lineages": 3}, id="found-lineages"
+        ),
+        pytest.param(
+            "lineage_found_aggregation",
+            {"selected_features": np.array([0, 2, 3])},
+            id="found-smaller-selection",
         ),
         pytest.param("lineage_curves", {"n_cells": 7}, id="curves-cells"),
         pytest.param("lineage_curves", {"n_lineages": 1}, id="curves-lineages"),

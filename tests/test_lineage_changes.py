@@ -894,6 +894,20 @@ def test_streams_must_cover_the_features_in_order_with_finite_values():
         )
 
 
+def test_the_tested_profiles_are_those_of_a_number_of_modules():
+    rng = np.random.default_rng(17)
+    ordering, fates = rng.random(300), rng.dirichlet(np.ones(3), 300)
+    values = rng.poisson(1.0, size=(7, 300)).astype(float)
+    weights = lineage_weights(ordering, fates, np.array([2, 0]), 10, 1.5)
+
+    noise = _noise(values, weights, block=3)
+
+    # Those of the two lineages by themselves, in the order they are tested.
+    operator, _, _ = equal_mass_bin_operator(ordering, fates[:, [2, 0]], 10)
+    expected = lineage_profiles(values.T, operator, bin_smoothing_matrix(10, 1.5), 2)
+    np.testing.assert_allclose(noise.profiles, expected, rtol=1e-12)
+
+
 def test_a_tested_lineage_needs_cells():
     fates = np.column_stack([np.ones(20), np.zeros(20)])
 
