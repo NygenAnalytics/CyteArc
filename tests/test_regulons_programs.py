@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -8,7 +9,10 @@ from scipy.stats import fisher_exact
 from sklearn.metrics import adjusted_rand_score
 
 from cytearc.regulons.programs import (
+    GENE_STATUSES,
     GeneProgramParameters,
+    closest_programs,
+    coexpression_links,
     gene_programs,
     program_regulators,
     program_scores,
@@ -101,6 +105,394 @@ def test_gene_programs_validates_inputs(profiles, message):
 def test_gene_program_parameters_reject_invalid_settings(kwargs, message):
     with pytest.raises(ValueError, match=message):
         GeneProgramParameters(**kwargs)
+
+
+def _reference_profiles():
+    """Sixty samples of 140 genes that follow five factors, whose programs CyteArc 1.9.0 saved."""
+    # RandomState keeps its stream across NumPy releases.
+    rng = np.random.RandomState(11)
+    factors = rng.standard_normal((60, 5))
+    loadings = np.zeros((5, 140))
+    planted = (
+        (0, 40, 0.5),
+        (40, 70, 0.6),
+        (70, 90, 0.7),
+        (90, 102, 0.8),
+        (102, 108, 0.9),
+    )
+    for program, (start, stop, lowest) in enumerate(planted):
+        loadings[program, start:stop] = np.linspace(0.95, lowest, stop - start)
+    # Genes between two programs, and one that is the same everywhere.
+    loadings[0, 40:44] = 0.5
+    values = factors @ loadings + rng.standard_normal((60, 140)) * 0.6
+    values[:, 139] = 2.0
+    return pd.DataFrame(np.round(values, 6), columns=[f"G{i}" for i in range(140)])
+
+
+@pytest.mark.parametrize(
+    ("run", "parameters"),
+    [
+        ("default", GeneProgramParameters()),
+        # Fine settings split the planted programs, so every link counts.
+        ("fine", GeneProgramParameters(resolution=2.5, nNeighbors=6, minSize=4)),
+    ],
+)
+def test_gene_programs_equal_those_of_earlier_releases(run, parameters):
+    saved = pd.read_csv(Path(__file__).parent / "data/gene_programs/programs_1_9_0.csv")
+    saved = saved[saved["run"] == run].drop(columns="run").reset_index(drop=True)
+
+    programs = gene_programs(_reference_profiles(), parameters=parameters)
+
+    pd.testing.assert_frame_equal(
+        programs.astype({"source": "str", "target": "str"}),
+        saved.astype({"source": "str", "target": "str"}),
+        rtol=0,
+        atol=1e-9,
+    )
+
+
+def test_gene_programs_skip_constant_genes_whatever_their_value():
+    # The mean of a column of 0.1 is not 0.1 in binary, which leaves rounding.
+    rng = np.random.default_rng(0)
+    profiles = pd.DataFrame(rng.normal(size=(117, 60))).add_prefix("G")
+    for index in range(15):
+        profiles[f"constant{index}"] = 0.1
+
+    assert gene_programs(profiles).empty
+    links = coexpression_links(profiles)
+    assert not links["gene_1"].str.startswith("constant").any()
+    assert not links["gene_2"].str.startswith("constant").any()
+
+
+def _links_by_definition(profiles, n_neighbors, least):
+    """Rank every correlation of every gene, one gene at a time."""
+    correlation = profiles.corr().to_numpy()
+    names = list(profiles.columns)
+    links = {}
+    for gene in range(len(names)):
+        others = [other for other in range(len(names)) if other != gene]
+        others.sort(key=lambda other: -correlation[gene, other])
+        for other in others[:n_neighbors]:
+            if correlation[gene, other] >= least:
+                pair = (names[min(gene, other)], names[max(gene, other)])
+                links[pair] = correlation[gene, other]
+    return links
+
+
+@pytest.mark.parametrize(("n_neighbors", "least"), [(15, 0.2), (3, 0.0), (8, 0.55)])
+@pytest.mark.parametrize("block_size", [1, 7, 2048])
+def test_coexpression_links_join_each_gene_to_its_most_correlated(
+    n_neighbors, least, block_size
+):
+    profiles = _planted(seed=3, n_samples=40, per_program=12)[0]
+    expected = _links_by_definition(profiles, n_neighbors, least)
+
+    links = coexpression_links(
+        profiles,
+        parameters=GeneProgramParameters(nNeighbors=n_neighbors, minCorrelation=least),
+        block_size=block_size,
+    )
+
+    assert list(links.columns) == ["gene_1", "gene_2", "correlation"]
+    pairs = list(zip(links["gene_1"], links["gene_2"], strict=True))
+    # Each pair is listed once, its genes in the order of the profiles.
+    assert len(set(pairs)) == len(pairs)
+    assert set(pairs) == set(expected)
+    np.testing.assert_allclose(
+        links["correlation"], [expected[pair] for pair in pairs], rtol=1e-12
+    )
+    assert links["correlation"].is_monotonic_decreasing
+
+
+def test_coexpression_links_hold_the_graph_that_gene_programs_partitions():
+    from scipy.sparse import coo_matrix
+
+    from cytearc.clustering import leiden_membership
+
+    profiles = _reference_profiles()
+    parameters = GeneProgramParameters(resolution=2.5, nNeighbors=6, minSize=4)
+    position = {gene: index for index, gene in enumerate(profiles.columns)}
+
+    links = coexpression_links(profiles, parameters=parameters)
+    first = links["gene_1"].map(position).to_numpy(dtype=np.int64)
+    second = links["gene_2"].map(position).to_numpy(dtype=np.int64)
+    graph = coo_matrix((links["correlation"], (first, second)), shape=(139, 139))
+    labels = leiden_membership((graph + graph.T).tocsr(), 2.5, 0)
+
+    # Each program is one community of the links, without its weakest genes.
+    programs = gene_programs(profiles, parameters=parameters)
+    for _, program in programs.groupby("source"):
+        community = {labels[position[gene]] for gene in program["target"]}
+        assert len(community) == 1
+    assert programs["source"].nunique() == 11
+
+
+def test_coexpression_links_can_be_none():
+    rng = np.random.default_rng(0)
+    profiles = pd.DataFrame(rng.normal(size=(200, 30))).add_prefix("G")
+
+    links = coexpression_links(
+        profiles, parameters=GeneProgramParameters(minCorrelation=0.9)
+    )
+
+    assert links.empty
+    assert list(links.columns) == ["gene_1", "gene_2", "correlation"]
+
+
+def _program_table(**genes):
+    return pd.DataFrame(
+        [(program, gene) for program, held in genes.items() for gene in held],
+        columns=["source", "target"],
+    )
+
+
+def test_closest_programs_look_up_every_gene():
+    profiles, names, truth, _ = _planted(seed=5)
+    parameters = GeneProgramParameters(nNeighbors=10)
+    profiles["flat"] = 0.1
+    # A gene that the programs are found without, though it follows the first.
+    given = [gene for gene in names if gene != "G0"]
+    programs = gene_programs(profiles[given], parameters=parameters)
+
+    fit = closest_programs(
+        profiles, programs, candidates=given, parameters=parameters
+    ).set_index("gene")
+
+    assert list(fit.index) == list(profiles.columns)
+    assert list(fit.columns) == ["program", "closest_program", "correlation", "status"]
+    held = programs.set_index("target")
+    grouped = fit.loc[held.index]
+    assert (grouped["status"] == "grouped").all()
+    assert grouped["program"].tolist() == held["source"].tolist()
+    # Each planted gene follows its own program, about as closely as
+    # gene_programs found, which judged the genes before it dropped weak ones.
+    assert len(held) == len(truth) - 1
+    assert grouped["closest_program"].tolist() == held["source"].tolist()
+    np.testing.assert_allclose(grouped["correlation"], held["membership"], atol=0.01)
+    # The gene left out follows the program of the genes planted with it.
+    assert fit.loc["G0", "status"] == "not_candidate"
+    assert pd.isna(fit.loc["G0", "program"])
+    assert fit.loc["G0", "closest_program"] == held.loc["G1", "source"]
+    assert fit.loc["G0", "correlation"] > 0.8
+    assert fit.loc["flat", "status"] == "constant"
+    assert fit.loc["flat", ["program", "closest_program", "correlation"]].isna().all()
+    noise = fit.loc[names[len(truth) :]]
+    assert (noise["status"] == "weak").all()
+    assert noise["program"].isna().all()
+    # Genes of no program correlate with the scores that program_scores gives.
+    scores = program_scores(profiles, programs)
+    for gene, row in noise.iterrows():
+        expected = scores.corrwith(profiles[gene])
+        assert row["closest_program"] == expected.idxmax()
+        assert row["correlation"] == pytest.approx(expected.max())
+
+
+def test_closest_programs_leave_a_gene_out_of_its_own_program():
+    rng = np.random.default_rng(8)
+    profiles = pd.DataFrame(rng.normal(size=(30, 6)), columns=list("abcdef"))
+    programs = _program_table(P1=["a", "b", "c"], P2=["d", "e"])
+    standard = (profiles - profiles.mean()) / profiles.std()
+
+    fit = closest_programs(profiles, programs).set_index("gene")
+
+    for gene in profiles.columns:
+        expected = {}
+        for program, members in programs.groupby("source")["target"]:
+            others = [member for member in members if member != gene]
+            expected[program] = np.corrcoef(
+                profiles[gene], standard[others].mean(axis=1)
+            )[0, 1]
+        best = max(expected, key=expected.get)
+        assert fit.loc[gene, "closest_program"] == best
+        assert fit.loc[gene, "correlation"] == pytest.approx(expected[best])
+
+
+def test_closest_programs_say_which_genes_a_program_missed():
+    signal = np.random.default_rng(2).normal(size=(40, 2))
+    profiles = pd.DataFrame(
+        {f"a{i}": signal[:, 0] + 0.01 * i * signal[:, 1] for i in range(5)}
+    )
+    profiles["b"] = signal[:, 1]
+    programs = _program_table(P1=["a0", "a1", "a2", "a3"])
+
+    fit = closest_programs(profiles, programs).set_index("gene")
+
+    assert fit.loc["a4", "status"] == "missed"
+    assert fit.loc["a4", "closest_program"] == "P1"
+    assert fit.loc["b", "status"] == "weak"
+    # A stricter least membership turns the same fit into a weak one.
+    strict = GeneProgramParameters(minMembership=0.9999999)
+    fit = closest_programs(profiles, programs, parameters=strict).set_index("gene")
+    assert fit.loc["a4", "status"] == "weak"
+
+
+def test_closest_programs_ask_the_least_membership_of_gene_programs():
+    # With ten samples, chance alone reaches 0.3, and alpha sets the limit:
+    # the correlation whose Fisher z is the normal quantile of alpha over the
+    # number of candidates, over the root of seven.
+    from scipy.stats import norm
+
+    rng = np.random.default_rng(4)
+    direction, other = np.linalg.qr(
+        np.column_stack([np.ones(10), rng.normal(size=(10, 2))])
+    )[0][:, 1:].T
+    limit = np.tanh(norm.isf(0.05 / 6) / np.sqrt(7))
+    assert limit > 0.3
+
+    def follows(correlation):
+        return correlation * direction + np.sqrt(1 - correlation**2) * other
+
+    profiles = pd.DataFrame(
+        {
+            "a": direction,
+            "b": 2 * direction,
+            "above": follows(limit + 1e-6),
+            "below": follows(limit - 1e-6),
+            "noise": other,
+            "flat": np.ones(10),
+            "anti": -other,
+        }
+    )
+    programs = _program_table(P1=["a", "b"])
+
+    # Constant genes do not count towards the candidates, six of which vary.
+    fit = closest_programs(profiles, programs).set_index("gene")
+    assert fit["status"].to_dict() == {
+        "a": "grouped",
+        "b": "grouped",
+        "above": "missed",
+        "below": "weak",
+        "noise": "weak",
+        "flat": "constant",
+        "anti": "weak",
+    }
+    # With fewer candidates the same correlation is less likely by chance.
+    fit = closest_programs(
+        profiles, programs, candidates=["a", "b", "below"]
+    ).set_index("gene")
+    assert fit.loc["below", "status"] == "missed"
+    assert fit.loc["above", "status"] == "not_candidate"
+
+
+def test_closest_programs_take_programs_without_a_profile():
+    signal = np.random.default_rng(6).normal(size=12)
+    profiles = pd.DataFrame(
+        {"up": signal, "down": -signal, "lone": signal**2, "flat": 1.0, "other": signal}
+    )
+    # Two genes that cancel, a gene alone, and a constant gene.
+    programs = _program_table(P1=["up", "down"], P2=["lone"], P3=["flat"])
+
+    fit = closest_programs(profiles, programs).set_index("gene")
+
+    # Nothing follows P1 or P3, which have no profile, except the two genes of
+    # P1, each compared with the other; and P2 holds no gene beside its own.
+    assert fit["closest_program"].fillna("none").to_dict() == {
+        "up": "P2",
+        "down": "P2",
+        "lone": "none",
+        "flat": "none",
+        "other": "P2",
+    }
+    assert (fit.loc[["up", "down", "lone", "flat"], "status"] == "grouped").all()
+    alone = closest_programs(
+        profiles[["up", "down"]], _program_table(P1=["up", "down"])
+    )
+    np.testing.assert_allclose(alone["correlation"], [-1.0, -1.0])
+
+
+def test_closest_programs_without_programs_find_none():
+    profiles = _planted(seed=1, n_samples=20, per_program=5)[0]
+    strict = GeneProgramParameters(minMembership=0.99)
+    programs = gene_programs(profiles, parameters=strict)
+    assert programs.empty
+
+    fit = closest_programs(profiles, programs, parameters=strict)
+
+    assert (fit["status"] == "weak").all()
+    assert fit[["program", "closest_program", "correlation"]].isna().all().all()
+    # With no candidate that varies, there is no least membership to reach.
+    fit = closest_programs(profiles, programs, candidates=[])
+    assert (fit["status"] == "not_candidate").all()
+
+
+def test_closest_programs_do_not_depend_on_the_order_of_genes():
+    profiles = _reference_profiles()
+    programs = gene_programs(profiles)
+    shuffled = np.random.default_rng(0).permutation(profiles.shape[1])
+
+    fit = closest_programs(profiles, programs).set_index("gene")
+    moved = closest_programs(
+        profiles.iloc[:, shuffled], programs.sample(frac=1, random_state=0)
+    ).set_index("gene")
+
+    pd.testing.assert_frame_equal(moved.loc[fit.index], fit, rtol=1e-12)
+    assert set(fit["status"]) <= set(GENE_STATUSES)
+
+
+@pytest.mark.parametrize(
+    ("columns", "message"),
+    [
+        (["a", "a", "b", "c", "d"], "unique"),
+        (["a", "b", "c", "d", "gap"], "finite values.*: 'gap'$"),
+    ],
+)
+@pytest.mark.parametrize("call", ["links", "closest"])
+def test_links_and_closest_programs_refuse_unusable_profiles(call, columns, message):
+    values = np.random.default_rng(0).normal(size=(8, 5))
+    values[3, 4] = np.nan if columns[4] == "gap" else 0.0
+    profiles = pd.DataFrame(values, columns=columns)
+    parameters = GeneProgramParameters(nNeighbors=2)
+
+    def run(table):
+        if call == "links":
+            return coexpression_links(table, parameters=parameters)
+        return closest_programs(table, _program_table(P1=["b", "c"]))
+
+    with pytest.raises(ValueError, match=message):
+        run(profiles)
+    with pytest.raises(ValueError, match="four samples"):
+        run(profiles.iloc[:3])
+
+
+def test_coexpression_links_refuse_too_few_genes_and_empty_blocks():
+    profiles = pd.DataFrame(np.random.default_rng(0).normal(size=(8, 5)))
+    with pytest.raises(ValueError, match="more varying genes than nNeighbors"):
+        coexpression_links(profiles)
+    with pytest.raises(ValueError, match="block_size"):
+        coexpression_links(
+            profiles, parameters=GeneProgramParameters(nNeighbors=2), block_size=0
+        )
+
+
+@pytest.mark.parametrize(
+    ("programs", "candidates", "error", "message"),
+    [
+        (_program_table(P1=["a", "b"], P2=["b"]), None, ValueError, "repeats 'b'$"),
+        (_program_table(P1=["a", "x"]), None, ValueError, "^profiles must.*lacks 'x'$"),
+        (
+            _program_table(P1=["a", "b"]),
+            ["a", "c"],
+            ValueError,
+            "^candidates must hold the genes of programs; it lacks 'b'$",
+        ),
+        (
+            _program_table(P1=["a"]),
+            ["a", "y"],
+            ValueError,
+            "^profiles must hold the genes of candidates; it lacks 'y'$",
+        ),
+        (_program_table(P1=["a"]), "a", TypeError, "candidates must be a sequence"),
+        (pd.DataFrame({"target": ["a"]}), None, ValueError, "source and target"),
+    ],
+)
+def test_closest_programs_refuse_genes_they_cannot_place(
+    programs, candidates, error, message
+):
+    profiles = pd.DataFrame(
+        np.random.default_rng(0).normal(size=(8, 3)), columns=list("abc")
+    )
+    with pytest.raises(error, match=message):
+        closest_programs(profiles, programs, candidates=candidates)
 
 
 def test_program_regulators_nominate_annotated_factors(tmp_path):

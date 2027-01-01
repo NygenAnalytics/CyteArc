@@ -45,7 +45,9 @@ gene programs. Docs: <https://docs.nygen.io/CyteArc/tutorials/regulons>,
   (`resolution=15` gave 117 metacells for about 2,600 PBMCs).
 - Gene programs: `gene_programs(rna[genes])`; `program_regulators(programs, database, annotations,
   profiles=rna)` runs cisTarget on each program and correlates each factor's expression with it;
-  `set_overlaps(programs, regulons, genes)` relates programs to regulons. `gene_programs` splits
+  `set_overlaps(programs, regulons, genes)` relates programs to regulons.
+  `closest_programs(rna, programs, candidates=genes)` gives the program that every measured gene follows most closely (`closest_program`, `correlation`), also for genes that the programs were found without, and a `status` that says why a gene is in none: `constant`, `not_candidate`, `weak`, or `missed` (it follows one closely enough, but the search left it out).
+  `coexpression_links(rna[genes])` gives the gene pairs that `gene_programs` groups, for a network plot. Pass both the `parameters` that `gene_programs` was given. `gene_programs` splits
   its gene graph with Leiden's default backend (`"cytearc"`), so programs from earlier releases,
   whose default was `"igraph"`, can differ from new ones.
 - Region-to-gene links: `link_regions_to_genes(peak_ids, read_gene_annotation(gtf), upstream=...,

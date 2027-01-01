@@ -111,12 +111,18 @@ metacells.
 
 ## Gene programs and specificity
 
+`gene_programs` links each gene to the genes it correlates with most, then groups linked genes into programs. `coexpression_links` returns those links, for example to draw a program as a network. `closest_programs` looks up any measured gene: the program it follows most closely, also when the programs were found without it, and why it is in none.
+
 `regulon_specificity` and `connection_specificity` take a table of activity in memory. For the scores of many cells, the `ds.regulons` methods above give the same scores from the stored artifact without reading it whole.
 
 ```{eval-rst}
 .. autofunction:: cytearc.regulons.gene_programs
 
 .. autoclass:: cytearc.regulons.GeneProgramParameters
+
+.. autofunction:: cytearc.regulons.closest_programs
+
+.. autofunction:: cytearc.regulons.coexpression_links
 
 .. autofunction:: cytearc.regulons.program_scores
 

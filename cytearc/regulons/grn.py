@@ -8,7 +8,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-from ..utils.arguments import RANDOM_STATE_MAX, integer_argument
+from ..utils.arguments import RANDOM_STATE_MAX, integer_argument, names_argument
 from ..utils.shutdown import shutdown_checkpoint
 from .boosting import fit_boosted_trees, sort_factor_cells
 
@@ -134,9 +134,9 @@ def infer_grn(
             f"{type(expression).__name__}: the fits read every value, so pass "
             "expression.toarray() of the cells and genes to model"
         )
-    names = _names(gene_names, "gene_names")
-    tf_set = set(_names(tf_names, "tf_names"))
-    targets = names if targets is None else _names(targets, "targets")
+    names = names_argument(gene_names, "gene_names")
+    tf_set = set(names_argument(tf_names, "tf_names"))
+    targets = names if targets is None else names_argument(targets, "targets")
     matrix = np.asarray(expression)
     if matrix.ndim != 2:
         raise ValueError("expression must be a cells-by-genes matrix")
@@ -183,16 +183,6 @@ def infer_grn(
             "correlation": _pair_correlations(matrix, tf_codes, target_codes),
         }
     ).astype({"TF": "str", "target": "str"})
-
-
-def _names(names: Sequence[str], argument: str) -> list[str]:
-    """Return names as texts, refusing one text, which would read as its letters."""
-    if isinstance(names, str | bytes):
-        raise TypeError(
-            f"{argument} must be a sequence of names, not the text {names!r}; "
-            f"pass [{names!r}] for one name"
-        )
-    return [str(name) for name in names]
 
 
 def grn_fit_bytes(n_cells: int, n_regulators: int, *, nthreads: int) -> int:

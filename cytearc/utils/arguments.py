@@ -326,6 +326,16 @@ def integer_argument(
     return resolved
 
 
+def names_argument(names: Sequence[str] | np.ndarray, argument: str) -> list[str]:
+    """Return names as texts, refusing one text, which would read as its letters."""
+    if isinstance(names, str | bytes):
+        raise TypeError(
+            f"{argument} must be a sequence of names, not the text {names!r}; "
+            f"pass [{names!r}] for one name"
+        )
+    return [str(name) for name in names]
+
+
 def sequence_items(values: Any) -> list[Any] | None:
     """The items of a sequence or a one-dimensional array, or None for anything else."""
     if isinstance(values, np.ndarray):
