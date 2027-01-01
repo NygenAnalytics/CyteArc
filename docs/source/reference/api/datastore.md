@@ -736,7 +736,7 @@ changing = table[table["status"] == "changes"]
 changing.sort_values("log2_fold_change", ascending=False).groupby("lineage").head(10)
 ```
 
-A feature changes when its adjusted p-value is at most 0.01, a false discovery rate of 1%, along each lineage for `lineage_markers`. A change before two lineages part counts for both, and what the cells of other lineages bring into a lineage's profile does not make a feature change along it. The table has the columns of {py:class}`cytearc.PseudotimeAggregationResult`'s `table` except the module, among them the size of the change and the pseudotime of the peak. [Methods and limitations](../reference/methods#trajectory-changes-method) describes the test and compares it with others. Each method keeps its own results, so asking for one never replaces those of the other.
+A feature changes when its adjusted p-value is at most 0.01, a false discovery rate of 1%, along each lineage for `lineage_markers`. A change before two lineages part counts for both. Cells of undecided fate bring what other lineages express into a lineage's profile, and a feature changes only if neither this nor any part of it explains its profile. The table has the columns of {py:class}`cytearc.PseudotimeAggregationResult`'s `table` except the module, among them the size of the change and the pseudotime of the peak. [Methods and limitations](../reference/methods#trajectory-changes-method) describes the test and compares it with others. Each method keeps its own results, so asking for one never replaces those of the other.
 
 {py:meth}`cytearc.datastore.namespaces.CompareAccessor.test` computes Mann-Whitney
 p-values from the exact permutation null, ties included, when the two groups can be formed in at

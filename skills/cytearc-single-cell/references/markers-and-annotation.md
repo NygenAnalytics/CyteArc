@@ -292,7 +292,7 @@ for lineage, rows in by_lineage[by_lineage["status"] == "changes"].groupby("line
     print(lineage, len(rows), top["feature_name"].tolist())
 ```
 
-A change before two lineages part counts for both. To find what sets lineages apart where they part, use `trajectory.drivers`.
+A change before two lineages part counts for both. A gene that changes far more along another lineage can be missed, because cells of undecided fate carry both changes. To find what sets lineages apart where they part, use `trajectory.drivers`.
 
 `trajectory.aggregation(n_clusters="auto")` runs the same test along a pseudotime and groups the genes that change into as many modules as their profiles hold.
 
