@@ -296,6 +296,27 @@ def test_distinct_programs_ignore_the_names_of_the_genes():
     pd.testing.assert_frame_equal(programs, expected, check_exact=True)
 
 
+def test_distinct_programs_ignore_how_the_profiles_are_stored():
+    profiles = _gradual_profiles()
+    by_row, by_column = (
+        pd.DataFrame(
+            np.array(profiles, order=order),
+            index=profiles.index,
+            columns=profiles.columns,
+            copy=False,
+        )
+        for order in ("C", "F")
+    )
+    assert by_row.to_numpy().flags.c_contiguous
+    assert by_column.to_numpy().flags.f_contiguous
+
+    pd.testing.assert_frame_equal(
+        gene_programs(by_row, parameters=_DISTINCT),
+        gene_programs(by_column, parameters=_DISTINCT),
+        check_exact=True,
+    )
+
+
 @pytest.mark.parametrize("change", ["scale and level", "samples", "rounding"])
 def test_distinct_programs_ignore_what_correlations_ignore(change):
     profiles = _gradual_profiles()

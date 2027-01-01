@@ -6,9 +6,9 @@ groups, each from its own cells), each gene is linked to the genes it
 correlates with most, and the gene graph is partitioned with the Leiden
 algorithm, or as many programs are found as have distinct average profiles.
 The links can be drawn as a network, and every measured gene can be looked up
-by the program that it follows most closely. Motif enrichment
-of each program's genes then nominates the transcription factors that may
-drive it, and overlap tests relate programs to regulons.
+by the program that it follows most closely. Motif enrichment of each
+program's genes then nominates the transcription factors that may drive it,
+and overlap tests relate programs to regulons.
 """
 
 from collections.abc import Callable, Sequence
