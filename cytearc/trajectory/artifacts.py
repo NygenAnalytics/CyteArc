@@ -1982,7 +1982,7 @@ def aggregation_check_bytes(group: Any, *, n_selected: int) -> int:
     and their validity and positions.
     """
     arrays = _payload_arrays(group, FOUND_AGGREGATION_PAYLOAD)
-    if len(arrays) < len(AGGREGATION_PAYLOAD):
+    if not arrays.keys() >= set(AGGREGATION_PAYLOAD):
         return _check_bytes(arrays)
     statistics = [arrays[name] for name in CHANGE_STATISTICS if name in arrays]
     blockwise = [

@@ -1023,3 +1023,25 @@ def test_a_payload_that_lacks_an_array_is_refused_within_its_estimates(
     assert _FEATURE_LOADS[kind](group, n_selected) >= estimate(
         group, n_selected=n_selected
     )
+
+
+@pytest.mark.parametrize("kind", list(_FEATURE_CHECKS))
+def test_a_payload_that_lacks_any_one_array_is_refused(tmp_path, kind: str) -> None:
+    root = zarr.open_group(str(tmp_path / "store.zarr"), mode="w")
+    group, arguments = _feature_payload(root, kind, n_features=300, identity_rows=300)
+    check, estimate = _FEATURE_CHECKS[kind]
+    n_selected = len(arguments["selected_features"])
+    names = sorted(group.array_keys())
+    assert check(group, **arguments)
+    for absent in names:
+        lacking = root.create_group(f"without_{absent}")
+        lacking.attrs.update(dict(group.attrs))
+        for name in names:
+            if name != absent:
+                lacking.create_array(
+                    name, data=group[name][...], chunks=group[name].chunks
+                )
+        # A budget is held against the estimates before the check refuses.
+        needed = estimate(lacking, n_selected=n_selected)
+        assert 0 < needed <= _FEATURE_LOADS[kind](lacking, n_selected), absent
+        assert not check(lacking, **arguments), absent
