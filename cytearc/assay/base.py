@@ -30,6 +30,7 @@ from ..utils.arguments import RANDOM_STATE_MAX, bool_argument, integer_argument
 from ..utils.arrays import array_digest, regex_match_mask
 from ..utils.compute import controlled_compute
 from ..utils.logging import logger
+from ..utils.memory_budget import MemoryBudgetError
 from ..utils.warnings import warn
 from .normalization import (
     PearsonResidualNormalizer,
@@ -49,7 +50,7 @@ from .normalization import (
 )
 
 if TYPE_CHECKING:
-    from ..trajectory.feature_modules import ProfileChanges
+    from ..trajectory.feature_changes import ProfileChanges
 
 type PercentFeatures = dict[str, str]
 
@@ -1060,13 +1061,15 @@ class Assay:
         norm_params: dict[str, Any],
         held_bytes: int = 0,
         test_profiles: bool = False,
+        min_cells: int = 0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, "ProfileChanges | None"]:
         """Aggregate normalized features along a cell ordering in memory.
 
         Returns the features-by-bins profiles, the streamed feature indices,
-        the mask of features that pass the expression and variability filter,
-        and with ``test_profiles`` how the profiles of the features change,
-        for which those that pass the filter are tested. Nothing is written,
+        the mask of features that pass the expression and variability filter
+        and that at least ``min_cells`` cells express, and with
+        ``test_profiles`` how the profiles of the features change, for which
+        those that pass the filter are tested. Nothing is written,
         so a caller can validate the result before it starts an artifact.
         ``held_bytes`` is what the caller holds beside the profiles, such as
         what clustering them takes, which the memory budget must also fit.
@@ -1091,8 +1094,9 @@ class Assay:
             + ordering_idx.nbytes
             + max(0, int(held_bytes))
         )
+        scratch_itemsize = AGGREGATION_SCRATCH_ITEMSIZE
         if test_profiles:
-            from ..trajectory.feature_modules import (
+            from ..trajectory.feature_changes import (
                 profile_changes,
                 profile_noise,
                 profile_noise_bytes,
@@ -1100,12 +1104,25 @@ class Assay:
             )
 
             window = effective_window if smoothen else 1
-            weights = profile_weights(ordering_idx, window, effective_bins)
-            noise = np.empty((n_features, 2 * effective_bins + 6), dtype=np.float64)
-            mean_expression = np.empty(n_features, dtype=np.float64)
             resident_bytes += profile_noise_bytes(
                 n_features, len(ordering_idx), window, effective_bins, self.nthreads
             )
+            if resident_bytes >= self.resources.memoryBytes:
+                raise MemoryBudgetError(
+                    f"Testing {n_features} features over {len(ordering_idx)} cells "
+                    f"needs about {resident_bytes} bytes, which exceeds the memory "
+                    f"budget of {self.resources.memoryBytes} bytes.",
+                    needed_bytes=resident_bytes + 1,
+                    budget_bytes=int(self.resources.memoryBytes),
+                    item="what the test holds of the features and cells",
+                    remedy="test fewer features",
+                )
+            # A block also holds the profile of each feature and what the test
+            # needs of it, whatever the number of cells.
+            scratch_itemsize += -(-8 * (3 * effective_bins + 6) // len(ordering_idx))
+            weights = profile_weights(ordering_idx, window, effective_bins)
+            noise = np.empty((n_features, 2 * effective_bins + 6), dtype=np.float64)
+            mean_expression = np.empty(n_features, dtype=np.float64)
         offset = 0
         tested = 0
         for item in self.iter_normed_feature_wise(
@@ -1114,7 +1131,7 @@ class Assay:
             batch_size,
             "Binning over cell-ordering",
             False,
-            scratch_itemsize=AGGREGATION_SCRATCH_ITEMSIZE,
+            scratch_itemsize=scratch_itemsize,
             resident_bytes=resident_bytes,
             **norm_params,
         ):
@@ -1133,7 +1150,10 @@ class Assay:
                 n_bins=effective_bins,
                 smooth=smoothen,
                 z_scale=z_scale,
+                nthreads=self.nthreads,
             )
+            if min_cells:
+                batch_valid &= np.count_nonzero(values > 0.0, axis=1) >= min_cells
             del values
             stop = offset + aggregated.shape[0]
             data[offset:stop] = aggregated

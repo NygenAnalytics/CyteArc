@@ -110,9 +110,20 @@ from ...trajectory.feature_dynamics import (
     validate_pseudotime_regressor,
 )
 from ...trajectory.feature_modules import (
-    ProfileChanges,
     distinct_modules_bytes as _distinct_modules_bytes_impl,
+)
+from ...trajectory.feature_changes import (
+    MIN_PROFILE_BINS,
+    ProfileChanges,
     require_profile_bins as _require_profile_bins_impl,
+)
+from ...trajectory.lineage_changes import (
+    LineageNoise,
+    LineageWeights,
+    lineage_noise_bytes as _lineage_noise_bytes_impl,
+    lineage_profile_changes as _lineage_profile_changes_impl,
+    lineage_weights as _lineage_weights_impl,
+    stream_lineage_noise as _stream_lineage_noise_impl,
 )
 from ...trajectory.parameters import (
     FATE_PARAMETERS as _FATE_PARAMETERS,
@@ -138,14 +149,13 @@ from ...trajectory.artifacts import (
     LINEAGE_DRIVER_METHODS as _LINEAGE_DRIVER_METHODS,
     LINEAGE_DRIVER_PAYLOAD as _LINEAGE_DRIVER_PAYLOAD,
     LINEAGE_MARKER_INPUTS as _LINEAGE_MARKER_INPUTS,
-    LINEAGE_MARKER_METHODS as _LINEAGE_MARKER_METHODS,
-    LINEAGE_MARKER_PAYLOAD as _LINEAGE_MARKER_PAYLOAD,
+    LINEAGE_MARKER_SEARCHES as _LINEAGE_MARKER_SEARCHES,
     LINEAGE_MEMBERSHIP_INPUTS as _LINEAGE_MEMBERSHIP_INPUTS,
     LINEAGE_MEMBERSHIP_PAYLOAD as _LINEAGE_MEMBERSHIP_PAYLOAD,
     LINEAGE_TREE_INPUTS as _LINEAGE_TREE_INPUTS,
     LINEAGE_TREE_PAYLOAD as _LINEAGE_TREE_PAYLOAD,
     MARKER_INPUTS as _MARKER_INPUTS,
-    MARKER_PAYLOAD as _MARKER_PAYLOAD,
+    MARKER_SEARCHES as _MARKER_SEARCHES,
     PSEUDOTIME_INPUTS as _PSEUDOTIME_INPUTS,
     STATES_INPUTS as _STATES_INPUTS,
     STATES_LABELS_MISSING as _STATES_LABELS_MISSING,
@@ -178,7 +188,9 @@ from ...trajectory.artifacts import (
     marker_check_bytes as _marker_check_bytes_impl,
     marker_load_bytes as _marker_load_bytes_impl,
     marker_payload_is_valid as _marker_payload_is_valid,
+    marker_search as _marker_search,
     pseudotime_payload_is_valid as _pseudotime_payload_is_valid,
+    recorded_marker_method as _recorded_marker_method,
     selection_size as _selection_size,
     states_payload_is_valid as _states_payload_is_valid,
     stored_states_bytes as _stored_states_bytes_impl,
@@ -297,6 +309,7 @@ from ...trajectory.results import (
     PseudotimeScoreResult,
     TrajectoryStatesResult,
     change_columns as _change_columns,
+    marker_columns as _marker_columns,
 )
 from ...utils.arguments import (
     bool_argument,
@@ -398,6 +411,38 @@ def _feature_names_at(assay: Assay, feature_indices: np.ndarray) -> np.ndarray:
     """Return the names of the selected features, which errors cite."""
     names, _ = _feature_identity_arrays(assay)
     return np.asarray(read_array_rows_chunkwise(names, feature_indices)).astype(str)
+
+
+def _normalized_feature_blocks(
+    assay: Assay,
+    cell_indices: np.ndarray,
+    feature_indices: np.ndarray,
+    batch_size: int | None,
+    message: str,
+    *,
+    resident_bytes: int,
+    norm_params: dict[str, Any],
+    bytes_per_feature: int = 0,
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Yield blocks of normalized values, cells by features, and their feature indices.
+
+    Beside ``resident_bytes``, each block leaves room in the memory budget for
+    another copy of its values, and for ``bytes_per_feature`` that what reads
+    it holds of each feature, whatever the number of cells.
+    """
+    for item in assay.iter_normed_feature_wise(
+        cell_indices,
+        feature_indices,
+        batch_size,
+        message,
+        False,
+        scratch_itemsize=LINEAGE_SCRATCH_ITEMSIZE
+        + -(-bytes_per_feature // len(cell_indices)),
+        resident_bytes=resident_bytes,
+        **norm_params,
+    ):
+        feature_major, labels = cast(tuple[np.ndarray, np.ndarray], item)
+        yield np.asarray(feature_major, dtype=np.float64).T, labels
 
 
 def _measured_features(
@@ -5607,12 +5652,30 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         pseudotime: ArtifactRef,
         *,
         features: ArtifactRef,
+        method: Literal["correlation", "any_shape"] = "correlation",
         min_cells: int = 10,
         gene_batch_size: int | None = None,
         invalidate_cache: bool = False,
         **norm_params: Any,
     ) -> ArtifactRef:
-        """Store feature correlations with an explicit pseudotime artifact.
+        """Store how each feature is associated with an explicit pseudotime artifact.
+
+        ``method="correlation"`` correlates each feature with pseudotime, which
+        finds features that rise or fall all along it.
+
+        ``method="any_shape"`` finds features that change along pseudotime in
+        any way, such as those that rise and then fall, whose correlation can
+        be near zero. It averages each feature in 50 bins of cells along
+        pseudotime, after a rolling mean over 200 cells or a tenth of them,
+        whichever is fewer, and asks whether this profile varies more than the
+        noise of the cells makes it vary. The differences between cells next to
+        each other in pseudotime show how noisy a feature is, as
+        :meth:`aggregation` describes for ``n_clusters="auto"``. The saved
+        table also says by how much each feature changes and where it peaks.
+
+        P-values are adjusted by Benjamini-Hochberg over the tested features.
+        They treat cells as independent and are not inference across
+        biological replicates.
 
         Features that some source of a merged store's cells did not measure
         are left out, with a warning, as the DataStore API reference's
@@ -5621,10 +5684,13 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         Args:
             pseudotime: Explicit pseudotime artifact defining cells and ordering.
             features: Explicit assay-scoped feature-selection artifact.
+            method: How to find features, ``"correlation"`` with pseudotime or
+                a change of ``"any_shape"`` along it.
             min_cells: Minimum number of expressing cells required for a feature.
             gene_batch_size: Number of features loaded per batch. When None,
                 selected features are grouped into chunk-aligned blocks that
                 fit the operation memory budget.
+            invalidate_cache: Compute a new result even when one matches.
             **norm_params: Extra keyword arguments forwarded to normalized expression.
 
         Returns:
@@ -5632,8 +5698,11 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
 
         Raises:
             UnmeasuredCellsError: If the assay did not measure a valid pseudotime cell.
+            ValueError: If ``method`` is neither ``"correlation"`` nor
+                ``"any_shape"``.
         """
         invalidate_cache = bool_argument(invalidate_cache, "invalidate_cache")
+        search = _marker_search(_MARKER_SEARCHES, method)
         from ...features.markers import find_markers_by_regression
 
         reject_unknown_normalization_params(
@@ -5654,11 +5723,8 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 ),
                 "normalization_method": callable_identity(assay.normMethod),
                 "size_factor": getattr(assay, "sf", None),
-                "association_method": "pearson",
-                "p_value_method": "student_t",
-                "adjustment_method": "fdr_bh",
-                "adjustment_scope": "tested_features",
                 "min_cells": min_cells,
+                **search.methods,
             }
         )
         resolved_norm_params = validated_parameters["normalization"]
@@ -5686,9 +5752,16 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             )
         )
         feature_index = axes.feature_indices
+        n_cells = len(axes.cell_indices)
+        if method == "any_shape" and n_cells < MIN_PROFILE_BINS:
+            raise ValueError(
+                f"method='any_shape' needs at least {MIN_PROFILE_BINS} scored cells; "
+                f"the pseudotime scores {n_cells}"
+            )
         logger.info(
-            f"Pseudotime markers: correlating features "
-            f"(cells={len(axes.cell_indices)}, features={len(feature_index)}, "
+            f"Pseudotime markers: "
+            f"{'correlating' if method == 'correlation' else 'testing'} features "
+            f"(cells={n_cells}, features={len(feature_index)}, "
             f"batch_size={gene_batch_size if gene_batch_size is not None else 'auto'})"
         )
         arguments = PseudotimeMarkerArguments(
@@ -5706,6 +5779,9 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             adjustment_method=validated_parameters["adjustment_method"],
             adjustment_scope=validated_parameters["adjustment_scope"],
             min_cells=min_cells,
+            window_size=validated_parameters.get("window_size"),
+            window_fraction=validated_parameters.get("window_fraction"),
+            n_bins=validated_parameters.get("n_bins"),
             gene_batch_size=gene_batch_size,
             nthreads=int(
                 getattr(
@@ -5728,7 +5804,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                         shape=(assay.feats.N,),
                         dtype_kind="f",
                     )
-                    for name in ("r_value", "p_value", "p_value_adjusted")
+                    for name in search.payload[:-2]
                 ),
                 ArrayRequirement("feature_names", shape=(assay.feats.N,)),
                 ArrayRequirement("feature_ids", shape=(assay.feats.N,)),
@@ -5743,10 +5819,11 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 work="Pseudotime marker search",
                 held_bytes=axes.nbytes,
                 check_bytes=lambda group: _marker_check_bytes_impl(
-                    group, n_selected=len(feature_index)
+                    group, search.payload, n_selected=len(feature_index)
                 ),
                 check=lambda group: _marker_payload_is_valid(
                     group,
+                    search.payload,
                     n_features=assay.feats.N,
                     selected_features=feature_index,
                     expected_feature_ids_fingerprint=identity.ids_fingerprint,
@@ -5758,34 +5835,60 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             return planned.ref
         self._require_writable("run_pseudotime_marker_search")
         check_normalization()
-        markers = find_markers_by_regression(
-            assay=assay,
-            cell_idx=axes.cell_indices,
-            feat_idx=feature_index,
-            regressor=axes.ordering,
-            min_cells=min_cells,
-            batch_size=gene_batch_size,
-            **resolved_norm_params,
-        ).reindex(feature_index)
-        # A feature the regression did not return is missing after the reindex.
-        if markers["r_value"].isna().any():
-            raise ValueError(
-                "Pseudotime marker correlations are missing or not finite for "
-                "some selected features"
+        markers: Mapping[str, Any]
+        if method == "correlation":
+            correlated = find_markers_by_regression(
+                assay=assay,
+                cell_idx=axes.cell_indices,
+                feat_idx=feature_index,
+                regressor=axes.ordering,
+                min_cells=min_cells,
+                batch_size=gene_batch_size,
+                **resolved_norm_params,
+            ).reindex(feature_index)
+            # A feature the regression did not return is missing after the reindex.
+            if correlated["r_value"].isna().any():
+                raise ValueError(
+                    "Pseudotime marker correlations are missing or not finite for "
+                    "some selected features"
+                )
+            markers = {name: correlated[name].values for name in search.payload[:-2]}
+        else:
+            window = min(
+                validated_parameters["window_size"],
+                max(1, int(validated_parameters["window_fraction"] * n_cells)),
             )
+            _, _, _, changes = assay._aggregate_ordering_profiles(
+                cell_idx=axes.cell_indices,
+                cell_ordering=axes.ordering,
+                feat_idx=feature_index,
+                min_exp=-np.inf,
+                min_cells=min_cells,
+                effective_window=window,
+                effective_bins=min(validated_parameters["n_bins"], n_cells),
+                smoothen=True,
+                z_scale=False,
+                batch_size=gene_batch_size,
+                norm_params=resolved_norm_params,
+                held_bytes=axes.nbytes,
+                test_profiles=True,
+            )
+            markers = {name: getattr(changes, name) for name in search.payload[:-2]}
         with artifact_transaction(self.zw, planned) as marker_group:
             check_normalization()
-            for name in ("r_value", "p_value", "p_value_adjusted"):
+            for name, found in markers.items():
                 values = np.full(assay.feats.N, np.nan, dtype=np.float64)
-                values[feature_index] = np.asarray(markers[name].values)
+                values[feature_index] = np.asarray(found)
                 _write_feature_vector(marker_group, name, values)
             identity.store(marker_group, "pseudotime marker computation")
             marker_group.attrs["payload_fingerprint"] = fingerprint_stored_arrays(
                 marker_group,
-                _MARKER_PAYLOAD,
+                search.payload,
             )
             check_normalization()
-        logger.info(f"Stored pseudotime marker scores for {len(markers)} features")
+        logger.info(
+            f"Stored pseudotime marker scores for {len(feature_index)} features"
+        )
         return planned.ref
 
     @validation_scoped
@@ -5802,14 +5905,23 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             input_names=_MARKER_INPUTS,
             validate_parameters=_validate_marker_parameters,
             work="Loading pseudotime markers",
-            load_bytes=lambda group, _parameters, n_selected, _n_cells: (
-                _marker_load_bytes_impl(group, n_selected=n_selected)
+            load_bytes=lambda group, parameters, n_selected, _n_cells: (
+                _marker_load_bytes_impl(
+                    group,
+                    _MARKER_SEARCHES[
+                        _recorded_marker_method(_MARKER_SEARCHES, parameters)
+                    ].payload,
+                    n_selected=n_selected,
+                )
             ),
         )
         group = record.group
         feature_indices = record.feature_indices
+        method = _recorded_marker_method(_MARKER_SEARCHES, record.parameters)
+        payload = _MARKER_SEARCHES[method].payload
         if not _marker_payload_is_valid(
             group,
+            payload,
             n_features=record.assay.feats.N,
             selected_features=feature_indices,
             expected_feature_ids_fingerprint=record.ids_fingerprint,
@@ -5821,22 +5933,14 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 as_zarr_array(group[name], name=name),
                 feature_indices,
             )
-            for name in (
-                "feature_names",
-                "feature_ids",
-                "r_value",
-                "p_value",
-                "p_value_adjusted",
-            )
+            for name in ("feature_names", "feature_ids", *payload[:-2])
         }
         table = pd.DataFrame(
             {
                 "feature_index": feature_indices,
-                "feature_name": columns["feature_names"].astype(str),
-                "feature_id": columns["feature_ids"].astype(str),
-                "r_value": columns["r_value"],
-                "p_value": columns["p_value"],
-                "p_value_adjusted": columns["p_value_adjusted"],
+                "feature_name": columns.pop("feature_names").astype(str),
+                "feature_id": columns.pop("feature_ids").astype(str),
+                **_marker_columns(method, columns),
             }
         )
         return PseudotimeMarkerResult(
@@ -5846,6 +5950,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             cell_selection=record.cell_selection,
             feature_selection=record.feature_selection,
             pseudotime=record.pseudotime,
+            method=method,
         )
 
     @validation_scoped
@@ -6457,23 +6562,16 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             + feature_names.nbytes
             + 4 * len(feature_indices) * weights.shape[1] * 8
         )
-
-        def blocks() -> Iterator[tuple[np.ndarray, np.ndarray]]:
-            for item in assay.iter_normed_feature_wise(
+        return _stream_weighted_correlations_impl(
+            _normalized_feature_blocks(
+                assay,
                 cell_indices,
                 feature_indices,
                 batch_size,
                 message,
-                False,
-                scratch_itemsize=LINEAGE_SCRATCH_ITEMSIZE,
                 resident_bytes=resident_bytes,
-                **norm_params,
-            ):
-                feature_major, labels = cast(tuple[np.ndarray, np.ndarray], item)
-                yield np.asarray(feature_major, dtype=np.float64).T, labels
-
-        return _stream_weighted_correlations_impl(
-            blocks(),
+                norm_params=norm_params,
+            ),
             feature_indices,
             weights,
             regressors,
@@ -6482,12 +6580,82 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             feature_names=feature_names,
         )
 
+    def _stream_lineage_noise(
+        self,
+        assay: Assay,
+        axes: _LineageCells,
+        feature_indices: np.ndarray,
+        *,
+        n_bins: int,
+        smoothing: float,
+        batch_size: int | None,
+        norm_params: dict[str, Any],
+        message: str,
+    ) -> tuple[LineageNoise, LineageWeights]:
+        """Stream normalized features and measure how their profiles and cells vary along each lineage.
+
+        Every lineage of the fate map takes part, whichever ``axes`` selects,
+        so that what one lineage's cells bring into another's profile is
+        known, and a lineage's result does not depend on the others selected.
+        """
+        fate = axes.fate
+        _, columns = _select_lineages_impl(fate.sink_labels, axes.lineages)
+        nthreads = int(getattr(assay, "nthreads", self.nthreads))
+        feature_names = _feature_names_at(assay, feature_indices)
+        # What the axes hold, the feature names, the scored cells' weights for
+        # every lineage, and what the test holds of the cells and features.
+        # Each block adds the bins of its features along every lineage.
+        resident_bytes = (
+            axes.nbytes
+            + feature_names.nbytes
+            + 8 * len(axes.cell_indices) * len(fate.sink_labels)
+            + _lineage_noise_bytes_impl(
+                len(feature_indices),
+                len(axes.cell_indices),
+                len(fate.sink_labels),
+                len(columns),
+                n_bins,
+            )
+        )
+        if resident_bytes >= self.memoryBytes:
+            raise MemoryBudgetError(
+                f"Testing {len(feature_indices)} features over "
+                f"{len(axes.cell_indices)} cells and {len(columns)} lineages needs "
+                f"about {resident_bytes} bytes, which exceeds the memory budget of "
+                f"{self.memoryBytes} bytes.",
+                needed_bytes=resident_bytes + 1,
+                budget_bytes=int(self.memoryBytes),
+                item="what the test holds of the features beside the fate weights",
+                remedy="test fewer features or lineages",
+            )
+        weights = _lineage_weights_impl(
+            axes.ordering, fate.values[fate.valid], columns, n_bins, smoothing
+        )
+        noise = _stream_lineage_noise_impl(
+            _normalized_feature_blocks(
+                assay,
+                axes.cell_indices,
+                feature_indices,
+                batch_size,
+                message,
+                resident_bytes=resident_bytes,
+                bytes_per_feature=8 * len(fate.sink_labels) * n_bins,
+                norm_params=norm_params,
+            ),
+            feature_indices,
+            weights,
+            nthreads=nthreads,
+            feature_names=feature_names,
+        )
+        return noise, weights
+
     @validation_scoped
     def _trajectory_lineage_markers(
         self,
         fate: ArtifactRef,
         *,
         features: ArtifactRef,
+        method: Literal["correlation", "any_shape"] = "correlation",
         lineages: list[Any] | None = None,
         min_cells: float = 10.0,
         gene_batch_size: int | None = None,
@@ -6496,14 +6664,34 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
     ) -> ArtifactRef:
         """Store each lineage's fate-weighted feature associations with pseudotime.
 
-        :meth:`markers` correlates features with one pseudotime over every
+        :meth:`markers` tests features along one pseudotime over every
         scored cell, so a gene that rises on one branch is diluted by the
         others. Here each lineage weighs every scored cell by its fate
-        probability, and a feature's weighted Pearson correlation with
-        pseudotime is computed per lineage. P-values come from a Student t
-        test on Kish's effective number of cells, ``(sum w)^2 / sum w^2``, and
-        are adjusted by Benjamini-Hochberg within each lineage over its
-        tested features. They treat cells as independent and are not
+        probability.
+
+        ``method="correlation"`` computes a feature's weighted Pearson
+        correlation with pseudotime per lineage, which finds features that
+        rise or fall all along it. P-values come from a Student t test on
+        Kish's effective number of cells, ``(sum w)^2 / sum w^2``.
+
+        ``method="any_shape"`` finds features that change along a lineage in
+        any way, such as those that rise and then fall. It averages each
+        feature in 50 bins of cells along each lineage and smooths these
+        profiles, as :meth:`lineage_aggregation` does by default. A feature
+        changes along a lineage when its profile varies more than the noise
+        of the lineage's cells makes it vary. Each cell is compared with the
+        cell before it in the lineages that it may belong to, which shows how
+        noisy the feature is. A cell that may belong to two lineages also
+        brings what it expresses into both profiles, so a strong marker of one
+        lineage would seem to change along the other. How much the cells of
+        other lineages bring is estimated from the profiles of those lineages,
+        and a feature changes only if neither this nor any part of it explains
+        its profile. A change before two lineages part is one of both, also if
+        few cells reach the end of one. The saved table also says by how much
+        each feature changes along each lineage and where it peaks.
+
+        P-values are adjusted by Benjamini-Hochberg within each lineage over
+        its tested features. They treat cells as independent and are not
         inference across biological replicates.
 
         Features that some source of a merged store's cells did not measure
@@ -6515,8 +6703,11 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 that directs it, and its probabilities define the cells, their
                 order, and their weights.
             features: Explicit assay-scoped feature-selection artifact.
+            method: How to find features, by their ``"correlation"`` with
+                pseudotime or a change of ``"any_shape"`` along it.
             lineages: Sink labels to analyze, in order. ``None`` analyses
-                every sink.
+                every sink. The results of a lineage are the same whichever
+                others are analyzed.
             min_cells: Smallest fate weight, in cells, that a feature's
                 expressing cells must carry in a lineage for it to be tested.
             gene_batch_size: Number of features loaded per batch. ``None``
@@ -6530,8 +6721,11 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
 
         Raises:
             UnmeasuredCellsError: If the assay did not measure a scored cell.
+            ValueError: If ``method`` is neither ``"correlation"`` nor
+                ``"any_shape"``.
         """
         invalidate_cache = bool_argument(invalidate_cache, "invalidate_cache")
+        search = _marker_search(_LINEAGE_MARKER_SEARCHES, method)
         reject_unknown_normalization_params(
             norm_params,
             caller="run_lineage_marker_search",
@@ -6561,7 +6755,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 "size_factor": getattr(assay, "sf", None),
                 "lineages": list(axes.lineages),
                 "min_cells": min_cells,
-                **_LINEAGE_MARKER_METHODS,
+                **search.methods,
             }
         )
         check_normalization = _normalization_guard(
@@ -6599,10 +6793,13 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             adjustment_method=validated["adjustment_method"],
             adjustment_scope=validated["adjustment_scope"],
             min_cells=validated["min_cells"],
+            n_bins=validated.get("n_bins"),
+            smoothing=validated.get("smoothing"),
             gene_batch_size=gene_batch_size,
             nthreads=int(getattr(assay, "nthreads", self.nthreads)),
             invalidate_cache=invalidate_cache,
         )
+        statistics = search.payload[:-3]
         planned = arguments.plan(
             self.zw,
             scope="assay",
@@ -6613,7 +6810,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                     ArrayRequirement(
                         name, shape=(n_features, n_lineages), dtype_kind="f"
                     )
-                    for name in ("r_value", "p_value", "p_value_adjusted")
+                    for name in statistics
                 ),
                 ArrayRequirement(
                     "effective_cells", shape=(n_lineages,), dtype_kind="f"
@@ -6628,10 +6825,11 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 work="Lineage marker search",
                 held_bytes=feature_indices.nbytes + axes.nbytes,
                 check_bytes=lambda group: _lineage_statistics_check_bytes_impl(
-                    group, _LINEAGE_MARKER_PAYLOAD, n_selected=len(feature_indices)
+                    group, search.payload, n_selected=len(feature_indices)
                 ),
                 check=lambda group: _lineage_marker_payload_is_valid(
                     group,
+                    search.payload,
                     n_features=n_features,
                     n_lineages=n_lineages,
                     selected_features=feature_indices,
@@ -6645,39 +6843,59 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         self._require_writable("run_lineage_marker_search")
         check_normalization()
         logger.info(
-            f"Lineage markers: correlating {len(feature_indices)} features over "
+            f"Lineage markers: "
+            f"{'correlating' if method == 'correlation' else 'testing'} "
+            f"{len(feature_indices)} features over "
             f"{len(axes.cell_indices)} cells and {n_lineages} lineages"
         )
-        r_values, status = self._lineage_feature_statistics(
-            assay,
-            axes.cell_indices,
-            feature_indices,
-            axes.weights,
-            np.repeat(axes.ordering[:, np.newaxis], n_lineages, axis=1),
-            min_mass=validated["min_cells"],
-            batch_size=gene_batch_size,
-            norm_params=validated["normalization"],
-            message="Finding lineage markers",
-            # The weights are the axes' own; the repeated ordering is new.
-            held_bytes=axes.nbytes - axes.weights.nbytes,
-        )
         effective = _kish_effective_sizes_impl(axes.weights)
-        p_values, status = _kish_p_values_impl(r_values, status, effective)
-        adjusted = _adjust_lineage_p_values_impl(p_values, status)
-        r_values = np.where(status == LINEAGE_OK, r_values, np.nan)
+        if method == "correlation":
+            r_values, status = self._lineage_feature_statistics(
+                assay,
+                axes.cell_indices,
+                feature_indices,
+                axes.weights,
+                np.repeat(axes.ordering[:, np.newaxis], n_lineages, axis=1),
+                min_mass=validated["min_cells"],
+                batch_size=gene_batch_size,
+                norm_params=validated["normalization"],
+                message="Finding lineage markers",
+                # The weights are the axes' own; the repeated ordering is new.
+                held_bytes=axes.nbytes - axes.weights.nbytes,
+            )
+            p_values, status = _kish_p_values_impl(r_values, status, effective)
+            markers = {
+                "r_value": np.where(status == LINEAGE_OK, r_values, np.nan),
+                "p_value": p_values,
+                "p_value_adjusted": _adjust_lineage_p_values_impl(p_values, status),
+            }
+        else:
+            noise, weights = self._stream_lineage_noise(
+                assay,
+                axes,
+                feature_indices,
+                n_bins=validated["n_bins"],
+                smoothing=validated["smoothing"],
+                batch_size=gene_batch_size,
+                norm_params=validated["normalization"],
+                message="Finding lineage markers",
+            )
+            changes = _lineage_profile_changes_impl(
+                noise,
+                weights,
+                tested=noise.expressing >= validated["min_cells"],
+                log_transform=validated["normalization"]["log_transform"],
+            )
+            markers = {name: getattr(changes, name) for name in statistics}
         with artifact_transaction(self.zw, planned) as group:
             check_normalization()
-            for name, values in (
-                ("r_value", r_values),
-                ("p_value", p_values),
-                ("p_value_adjusted", adjusted),
-            ):
+            for name, values in markers.items():
                 _write_feature_matrix(group, name, feature_indices, values, n_features)
             _write_feature_vector(group, "effective_cells", effective)
             identity.store(group, "lineage marker search")
             group.attrs["payload_fingerprint"] = fingerprint_stored_arrays(
                 group,
-                _LINEAGE_MARKER_PAYLOAD,
+                search.payload,
             )
             check_normalization()
         logger.info(f"Stored lineage markers for {n_lineages} lineages")
@@ -6693,12 +6911,12 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         input_names: frozenset[str],
         validate_parameters: Callable[[Mapping[str, Any]], dict[str, Any]],
         work: str,
-        load_bytes: Callable[[Any, int, int], int],
+        load_bytes: Callable[[Any, Mapping[str, Any], int, int], int],
     ) -> _LineageFeatureRecord:
         """Validate a saved lineage feature analysis's record and load its fate map's cells.
 
-        ``load_bytes(group, n_selected, n_lineages)`` is what checking and
-        loading the saved payload holds, which the caller does once the fate
+        ``load_bytes(group, parameters, n_selected, n_lineages)`` is what checking
+        and loading the saved payload holds, which the caller does once the fate
         map is loaded, beside the positions of the selected features and the
         fate map's cells, as ``_lineage_cells_bytes`` counts them for each
         cell of its graph; the check of that graph names it, as the saved
@@ -6725,7 +6943,9 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             later_bytes=lambda cells, _load: (
                 positions
                 + _lineage_cells_bytes(cells, len(lineages), len(fate_record.sinks))
-                + load_bytes(group, len(head.feature_indices), len(lineages))
+                + load_bytes(
+                    group, head.parameters, len(head.feature_indices), len(lineages)
+                )
             ),
             later_item=_saved_table_item(len(head.feature_indices)),
             work=work,
@@ -6754,8 +6974,15 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         self,
         record: _LineageFeatureRecord,
         names: tuple[str, ...],
+        *,
+        method: str = "correlation",
     ) -> pd.DataFrame:
-        """Return the long table of per-feature, per-lineage statistics."""
+        """Return the long table of per-feature, per-lineage statistics.
+
+        ``names`` are the saved arrays of statistics, of which
+        ``trajectory.results.marker_columns`` makes the columns that a marker
+        search by ``method`` gives.
+        """
         group = record.group
         indices = record.feature_indices
         identity = {
@@ -6780,8 +7007,12 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                     "lineage": [lineage] * len(indices),
                 }
             )
-            for name in names:
-                frame[name] = np.asarray(statistics[name][:, column], dtype=np.float64)
+            along = {
+                name: np.asarray(statistics[name][:, column], dtype=np.float64)
+                for name in names
+            }
+            for name, values in _marker_columns(method, along).items():
+                frame[name] = values
             frames.append(frame)
         return pd.concat(frames, ignore_index=True)
 
@@ -6799,17 +7030,22 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             input_names=_LINEAGE_MARKER_INPUTS,
             validate_parameters=_validate_lineage_marker_parameters,
             work="Loading lineage markers",
-            load_bytes=lambda group, n_selected, n_lineages: (
+            load_bytes=lambda group, parameters, n_selected, n_lineages: (
                 _lineage_statistics_load_bytes_impl(
                     group,
-                    _LINEAGE_MARKER_PAYLOAD,
+                    _LINEAGE_MARKER_SEARCHES[
+                        _recorded_marker_method(_LINEAGE_MARKER_SEARCHES, parameters)
+                    ].payload,
                     n_selected=n_selected,
                     n_lineages=n_lineages,
                 )
             ),
         )
+        method = _recorded_marker_method(_LINEAGE_MARKER_SEARCHES, record.parameters)
+        payload = _LINEAGE_MARKER_SEARCHES[method].payload
         if not _lineage_marker_payload_is_valid(
             record.group,
+            payload,
             n_features=record.assay.feats.N,
             n_lineages=len(record.axes.lineages),
             selected_features=record.feature_indices,
@@ -6819,9 +7055,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             raise ValueError("Lineage-marker artifact payload is invalid")
         return LineageMarkerResult(
             ref=ref,
-            table=self._lineage_feature_table(
-                record, ("r_value", "p_value", "p_value_adjusted")
-            ),
+            table=self._lineage_feature_table(record, payload[:-3], method=method),
             assay=record.assay.name,
             lineages=record.axes.lineages,
             effective_cells=np.asarray(
@@ -6830,6 +7064,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             cell_selection=record.cell_selection,
             feature_selection=record.feature_selection,
             fate=record.fate,
+            method=method,
         )
 
     @validation_scoped
@@ -7080,7 +7315,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             input_names=_LINEAGE_DRIVER_INPUTS,
             validate_parameters=_validate_lineage_driver_parameters,
             work="Loading lineage drivers",
-            load_bytes=lambda group, n_selected, n_lineages: (
+            load_bytes=lambda group, _parameters, n_selected, n_lineages: (
                 _lineage_statistics_load_bytes_impl(
                     group,
                     _LINEAGE_DRIVER_PAYLOAD,
@@ -7404,23 +7639,16 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 space=str(resolved_ann_params["space"]),
             )
         )
-
-        def blocks() -> Iterator[tuple[np.ndarray, np.ndarray]]:
-            for item in assay.iter_normed_feature_wise(
+        profiles, means = _stream_lineage_profiles_impl(
+            _normalized_feature_blocks(
+                assay,
                 axes.cell_indices,
                 feature_indices,
                 batch_size,
                 "Binning features along lineages",
-                False,
-                scratch_itemsize=LINEAGE_SCRATCH_ITEMSIZE,
                 resident_bytes=resident_bytes,
-                **validated["normalization"],
-            ):
-                feature_major, labels = cast(tuple[np.ndarray, np.ndarray], item)
-                yield np.asarray(feature_major, dtype=np.float64).T, labels
-
-        profiles, means = _stream_lineage_profiles_impl(
-            blocks(),
+                norm_params=validated["normalization"],
+            ),
             feature_indices,
             operator,
             smoothing_matrix,
@@ -7527,7 +7755,9 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         names the call in refusals.
         """
 
-        def load_bytes(group: Any, n_selected: int, n_lineages: int) -> int:
+        def load_bytes(
+            group: Any, _parameters: Mapping[str, Any], n_selected: int, n_lineages: int
+        ) -> int:
             loading = _lineage_aggregation_load_bytes_impl(group, n_selected=n_selected)
             if drawing_bytes is None:
                 return loading

@@ -666,13 +666,16 @@ def test_aggregation_logs_the_configured_normalizer(
     )
 
 
+@pytest.mark.parametrize("fixture", ["pseudotime_markers", "pseudotime_shape_markers"])
 def test_marker_loader_rejects_each_tampered_record(
+    request,
     datastore,
-    pseudotime_markers,
     detected_features,
+    fixture,
 ):
     from cytearc.storage.artifacts import artifact_group
 
+    pseudotime_markers = request.getfixturevalue(fixture)
     with pytest.raises(TypeError, match="ref must be an ArtifactRef"):
         datastore.trajectory.load_markers("markers")
     with pytest.raises(ValueError, match="assay-scoped pseudotime_markers"):
@@ -686,6 +689,12 @@ def test_marker_loader_rejects_each_tampered_record(
                 "parameters",
                 "min_cells",
                 0,
+                "parameters do not match the required contract",
+            ),
+            (
+                "parameters",
+                "association_method",
+                "spearman",
                 "parameters do not match the required contract",
             ),
             (
@@ -1537,19 +1546,112 @@ def test_aggregate_feature_profiles_orders_filters_and_bins():
         )
 
 
-def test_aggregate_feature_profiles_rejects_profiles_that_lose_finiteness():
+@pytest.mark.parametrize("n_features", [0, 1, 2, 3, 5, 9, 22])
+def test_profiles_have_the_same_bits_on_any_number_of_threads(monkeypatch, n_features):
+    from cytearc.trajectory import feature_dynamics
+
+    rng = np.random.default_rng(n_features)
+    values = rng.lognormal(size=(3_001, n_features))
+    values[:, 1::4] = 0.0
+    ordering = rng.permutation(len(values))
+    numbers = 7 * np.arange(n_features)
+    widths: list[int] = []
+    profiles = feature_dynamics._binned_profiles
+
+    def recorded(part, *args, **options):
+        widths.append(part.shape[1])
+        return profiles(part, *args, **options)
+
+    monkeypatch.setattr(feature_dynamics, "_binned_profiles", recorded)
+
+    def aggregated(nthreads: int) -> tuple[np.ndarray, np.ndarray, list[int]]:
+        widths.clear()
+        binned, valid = aggregate_feature_profiles(
+            values,
+            ordering,
+            numbers,
+            min_expression=0.01,
+            window_size=40,
+            n_bins=20,
+            smooth=True,
+            z_scale=True,
+            nthreads=nthreads,
+        )
+        return binned, valid, sorted(widths)
+
+    expected, kept, whole = aggregated(1)
+    assert whole == [n_features]
+    assert expected.shape == (n_features, 20)
+    np.testing.assert_array_equal(kept, np.arange(n_features) % 4 != 1)
+    for nthreads in (2, 3, 4, 50):
+        binned, valid, parts = aggregated(nthreads)
+        np.testing.assert_array_equal(binned, expected)
+        np.testing.assert_array_equal(valid, kept)
+        # Each thread has an even share of the features, two at the least.
+        assert sum(parts) == n_features
+        assert len(parts) == max(1, min(nthreads, n_features // 2))
+        assert parts[-1] - parts[0] <= 1
+
+
+def test_profiles_on_several_threads_name_the_features_without_finite_values():
+    values = np.ones((4, 8))
+    values[2, [1, 5, 6]] = np.nan
+
+    # Also those of the other thread.
+    with pytest.raises(ValueError, match=r"non-finite values: \[11, 15, 16\]"):
+        aggregate_feature_profiles(
+            values,
+            np.arange(4),
+            np.arange(10, 18),
+            min_expression=0.0,
+            window_size=1,
+            n_bins=2,
+            smooth=False,
+            z_scale=False,
+            nthreads=2,
+        )
+
+
+def test_aggregations_divide_their_features_among_the_threads_of_the_assay(
+    datastore, pseudotime_scoring, detected_features, monkeypatch
+):
+    from cytearc.trajectory import feature_dynamics
+
+    threads: list[int] = []
+    profiles = feature_dynamics.aggregate_feature_profiles
+
+    def recorded(*args, **options):
+        threads.append(options["nthreads"])
+        return profiles(*args, **options)
+
+    monkeypatch.setattr(feature_dynamics, "aggregate_feature_profiles", recorded)
+    monkeypatch.setattr(datastore.RNA, "nthreads", 3)
+    datastore.trajectory.aggregation(
+        pseudotime_scoring,
+        features=detected_features,
+        window_size=20,
+        chunk_size=10,
+        n_clusters=3,
+        invalidate_cache=True,
+    )
+
+    assert set(threads) == {3}
+
+
+@pytest.mark.parametrize("nthreads", [1, 2])
+def test_aggregate_feature_profiles_rejects_profiles_that_lose_finiteness(nthreads):
     import warnings
 
-    options = {"min_expression": 0.0, "z_scale": False}
+    options = {"min_expression": 0.0, "z_scale": False, "nthreads": nthreads}
     # Finite values near the float64 limit overflow the rolling-window sums.
     with (
-        np.errstate(over="ignore", invalid="ignore"),
+        pytest.warns(RuntimeWarning, match="overflow"),
         pytest.raises(ValueError, match="Smoothed feature profiles contain non-finite"),
     ):
         aggregate_feature_profiles(
-            np.array([[1e308, 0.0], [1e308, 1.0], [1e308, 2.0]]),
-            np.arange(3),
-            np.array([4, 7]),
+            np.array([[1e308, 0.0, 1.0, 1.0], [1e308, 1.0, 1.0, 2.0]]),
+            np.arange(2),
+            np.array([4, 7, 8, 9]),
             window_size=2,
             n_bins=1,
             smooth=True,

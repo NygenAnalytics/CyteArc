@@ -183,8 +183,9 @@ _SIGNATURE_DIGESTS = {
     # number of modules, in place of n_neighbours, n_clusters: int |
     # Literal["auto"] = 10, and max_module_correlation: float | None = None.
     # to_anndata gained the keyword-only cell_order: CellOrder =
-    # "source", "source" or "stored".
-    DataStore: "3377919db21ffeff18abbf600401b1d663242b9f3944d76653992cd223f60d53",
+    # "source", "source" or "stored". run_pseudotime_marker_search gained
+    # method: Literal["correlation", "any_shape"] = "correlation".
+    DataStore: "ae182b279cfcf0fd496f330a38c2a6d794f0b9cabefdf053ad02c981fafd25ba",
     # artifacts.prune_incomplete(*, dry_run: bool = True) -> list[str] was added.
     ArtifactAccessor: "6d4befabbbc91b00684038f44e0b3063905c84437587be0994c26370efa2570c",
 }

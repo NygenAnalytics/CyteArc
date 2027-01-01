@@ -550,6 +550,8 @@ def equal_mass_bin_operator(
     ordering: np.ndarray,
     weights: np.ndarray,
     n_bins: int,
+    *,
+    least_weight: float | None = None,
 ) -> tuple[csc_matrix, np.ndarray, np.ndarray]:
     """Return the operator that averages cells into equal-mass lineage bins.
 
@@ -562,7 +564,9 @@ def equal_mass_bin_operator(
     operator is stored by cell, the order in which
     :func:`lineage_profiles` reads it, and its arrays are written in place
     after a counting pass, so building it holds no more than
-    :func:`bin_operator_bytes`.
+    :func:`bin_operator_bytes`. A lineage needs a total weight of at least
+    ``least_weight``, ``n_bins`` when None, so that each of its bins holds at
+    least one cell's weight.
 
     Returns:
         The operator, lineages times bins by cells; the weighted mean of
@@ -570,8 +574,7 @@ def equal_mass_bin_operator(
         weight.
 
     Raises:
-        ValueError: If a lineage's total weight is below ``n_bins``, so that
-            its bins would hold less than one cell's weight.
+        ValueError: If a lineage's total weight is below ``least_weight``.
     """
     order_values = np.asarray(ordering, dtype=np.float64)
     cell_weights = np.ascontiguousarray(weights, dtype=np.float64)
@@ -583,7 +586,7 @@ def equal_mass_bin_operator(
     if not np.isfinite(cell_weights).all() or np.any(cell_weights < 0.0):
         raise ValueError("weights must be finite and non-negative")
     totals = cell_weights.sum(axis=0)
-    small = np.flatnonzero(totals < n_bins)
+    small = np.flatnonzero(totals < (n_bins if least_weight is None else least_weight))
     if small.size:
         raise ValueError(
             f"Lineage {int(small[0])} carries a total weight of "

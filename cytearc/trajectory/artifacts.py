@@ -22,7 +22,7 @@ from ..storage.geometry import array_geometry
 from ..storage.partition import row_band, scan_band
 from ..storage.selections import validate_cell_selection
 from ..storage.types import as_zarr_array
-from .feature_modules import CHANGING_PROFILE_FDR
+from .feature_changes import CHANGING_PROFILE_FDR
 from .parameters import (
     AGGREGATION_ANN_PARAMETER_NAMES,
     AGGREGATION_ANN_STATIC_PARAMETER_NAMES,
@@ -135,6 +135,9 @@ CHANGE_STATISTICS = (
     "peak_pseudotime",
 )
 FOUND_AGGREGATION_PAYLOAD = (*AGGREGATION_PAYLOAD, *CHANGE_STATISTICS)
+# What a marker search of ``method="any_shape"`` saves, in place of
+# correlations.
+PROFILE_MARKER_PAYLOAD = (*CHANGE_STATISTICS, "feature_names", "feature_ids")
 DIFFUSION_PAYLOAD = ("row", "col", "data")
 _BASE_ARTIFACT_ATTRIBUTES = frozenset(
     {
@@ -157,11 +160,40 @@ _AGGREGATION_ATTRIBUTES = _RESULT_ATTRIBUTES | {
 }
 
 
-_MARKER_METHODS = {
-    "association_method": "pearson",
-    "p_value_method": "student_t",
-    "adjustment_method": "fdr_bh",
-    "adjustment_scope": "tested_features",
+@dataclass(frozen=True, slots=True)
+class MarkerSearch:
+    """What a ``method`` of a marker search records among its parameters, and the arrays it saves."""
+
+    methods: Mapping[str, Any]
+    payload: tuple[str, ...]
+
+
+#: The marker searches along one order of cells. The profiles that
+#: ``"any_shape"`` tests are those of the pseudotime aggregation's defaults,
+#: whose window is held to a fraction of the cells, so that it does not level a
+#: peak where there are few.
+MARKER_SEARCHES = {
+    "correlation": MarkerSearch(
+        {
+            "association_method": "pearson",
+            "p_value_method": "student_t",
+            "adjustment_method": "fdr_bh",
+            "adjustment_scope": "tested_features",
+        },
+        MARKER_PAYLOAD,
+    ),
+    "any_shape": MarkerSearch(
+        {
+            "association_method": "profile_variance",
+            "p_value_method": "f_distribution",
+            "adjustment_method": "fdr_bh",
+            "adjustment_scope": "tested_features",
+            "window_size": 200,
+            "window_fraction": 0.1,
+            "n_bins": 50,
+        },
+        PROFILE_MARKER_PAYLOAD,
+    ),
 }
 
 
@@ -216,13 +248,45 @@ def validate_states_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
     return validated
 
 
+def marker_search(searches: Mapping[str, MarkerSearch], method: Any) -> MarkerSearch:
+    """Return the marker search that the argument ``method`` names.
+
+    Raises:
+        ValueError: If ``searches`` has no such method.
+    """
+    if not isinstance(method, str) or method not in searches:
+        raise ValueError(
+            f"method must be {' or '.join(map(repr, searches))}, got {method!r}"
+        )
+    return searches[method]
+
+
+def recorded_marker_method(
+    searches: Mapping[str, MarkerSearch], parameters: Mapping[str, Any]
+) -> str:
+    """Return the ``method`` whose association the parameters of a marker search record.
+
+    Raises:
+        ValueError: If they record that of no method.
+    """
+    recorded = parameters.get("association_method")
+    for method, search in searches.items():
+        if recorded == search.methods["association_method"]:
+            return method
+    named = (repr(search.methods["association_method"]) for search in searches.values())
+    raise ValueError(f"association_method must be {' or '.join(named)}")
+
+
 def validate_marker_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
+    methods = MARKER_SEARCHES[
+        recorded_marker_method(MARKER_SEARCHES, parameters)
+    ].methods
     require_exact_record_keys(
         parameters,
-        MARKER_PARAMETERS,
+        MARKER_PARAMETERS | methods.keys(),
         "Pseudotime-marker parameters",
     )
-    validated: dict[str, Any] = {
+    return {
         "normalization": _normalization_parameters(parameters["normalization"]),
         "normalization_method": _normalization_method(
             parameters["normalization_method"]
@@ -233,12 +297,8 @@ def validate_marker_parameters(parameters: Mapping[str, Any]) -> dict[str, Any]:
             "min_cells",
             minimum=1,
         ),
+        **_fixed_methods(parameters, methods),
     }
-    for name, expected in _MARKER_METHODS.items():
-        if parameters[name] != expected:
-            raise ValueError(f"{name} must be {expected!r}")
-        validated[name] = expected
-    return validated
 
 
 def _ann_parameters(value: Any) -> dict[str, Any]:
@@ -890,8 +950,61 @@ def states_payload_is_valid(
     return True
 
 
+def _saved_changes_are_valid(
+    group: Any,
+    payload: Sequence[str],
+    *,
+    shape: tuple[int, ...],
+    selected_features: np.ndarray,
+    expected_feature_ids_fingerprint: str,
+    expected_feature_names_fingerprint: str,
+) -> bool:
+    """Check how the profiles of the selected features change, saved with ``payload``.
+
+    Each of :data:`CHANGE_STATISTICS` has the ``shape``, whose first axis is
+    every feature. The rows of features outside the selection must be missing.
+    """
+    if not payload_fingerprint_matches(group, payload):
+        return False
+    arrays = {
+        name: _array_contract(group, name, shape=shape, dtype_kinds=frozenset({"f"}))
+        for name in CHANGE_STATISTICS
+    }
+    if any(array is None for array in arrays.values()) or not _identity_arrays_match(
+        group,
+        n_features=shape[0],
+        expected_feature_ids_fingerprint=expected_feature_ids_fingerprint,
+        expected_feature_names_fingerprint=expected_feature_names_fingerprint,
+    ):
+        return False
+    selected_indices = np.asarray(selected_features, dtype=np.int64)
+    block_rows = min(
+        row_band(array_geometry(array), unit="chunk", fallback=1)
+        for array in arrays.values()
+    )
+    for start in range(0, shape[0], block_rows):
+        stop = min(start + block_rows, shape[0])
+        selected = np.isin(
+            np.arange(start, stop, dtype=np.int64),
+            selected_indices,
+            assume_unique=True,
+        )
+        rows = {
+            name: np.asarray(array[start:stop], dtype=np.float64)
+            for name, array in arrays.items()
+            if array is not None
+        }
+        if not all(np.isnan(values[~selected]).all() for values in rows.values()):
+            return False
+        kept = {name: values[selected] for name, values in rows.items()}
+        if not _change_statistics_are_valid(kept):
+            return False
+    return True
+
+
 def marker_payload_is_valid(
     group: Any,
+    payload: Sequence[str] = MARKER_PAYLOAD,
     *,
     n_features: int,
     selected_features: np.ndarray,
@@ -900,11 +1013,22 @@ def marker_payload_is_valid(
 ) -> bool:
     """Check a stored marker payload against the selected features.
 
+    ``payload`` is :data:`MARKER_PAYLOAD` for correlations and
+    :data:`PROFILE_MARKER_PAYLOAD` for changes in any shape.
     ``selected_features`` are the indices of a feature selection, so they are
     unique and smaller than ``n_features``.
     """
     if set(group.attrs) != _RESULT_ATTRIBUTES:
         return False
+    if payload == PROFILE_MARKER_PAYLOAD:
+        return _saved_changes_are_valid(
+            group,
+            payload,
+            shape=(n_features,),
+            selected_features=selected_features,
+            expected_feature_ids_fingerprint=expected_feature_ids_fingerprint,
+            expected_feature_names_fingerprint=expected_feature_names_fingerprint,
+        )
     if not payload_fingerprint_matches(group, MARKER_PAYLOAD):
         return False
     stat_arrays = [
@@ -1295,6 +1419,12 @@ LINEAGE_MARKER_PAYLOAD = (
     "feature_names",
     "feature_ids",
 )
+LINEAGE_PROFILE_MARKER_PAYLOAD = (
+    *CHANGE_STATISTICS,
+    "effective_cells",
+    "feature_names",
+    "feature_ids",
+)
 LINEAGE_DRIVER_PAYLOAD = (
     "r_value",
     "p_value",
@@ -1340,6 +1470,22 @@ LINEAGE_MARKER_METHODS = {
     "adjustment_method": "fdr_bh",
     "adjustment_scope": "tested_features_per_lineage",
 }
+#: The marker searches along the lineages of a fate map. The profiles that
+#: ``"any_shape"`` tests are those of the lineage aggregation's defaults.
+LINEAGE_MARKER_SEARCHES = {
+    "correlation": MarkerSearch(LINEAGE_MARKER_METHODS, LINEAGE_MARKER_PAYLOAD),
+    "any_shape": MarkerSearch(
+        {
+            "association_method": "fate_weighted_profile_variance",
+            "p_value_method": "f_distribution",
+            "adjustment_method": "fdr_bh",
+            "adjustment_scope": "tested_features_per_lineage",
+            "n_bins": 50,
+            "smoothing": 2.0,
+        },
+        LINEAGE_PROFILE_MARKER_PAYLOAD,
+    ),
+}
 LINEAGE_DRIVER_METHODS = {
     "association_method": "pearson",
     "p_value_method": "fisher_z",
@@ -1350,8 +1496,8 @@ LINEAGE_DRIVER_METHODS = {
 
 def _fixed_methods(
     parameters: Mapping[str, Any],
-    methods: Mapping[str, str],
-) -> dict[str, str]:
+    methods: Mapping[str, Any],
+) -> dict[str, Any]:
     for name, expected in methods.items():
         if parameters[name] != expected:
             raise ValueError(f"{name} must be {expected!r}")
@@ -1372,9 +1518,12 @@ def _feature_analysis_parameters(parameters: Mapping[str, Any]) -> dict[str, Any
 def validate_lineage_marker_parameters(
     parameters: Mapping[str, Any],
 ) -> dict[str, Any]:
+    methods = LINEAGE_MARKER_SEARCHES[
+        recorded_marker_method(LINEAGE_MARKER_SEARCHES, parameters)
+    ].methods
     require_exact_record_keys(
         parameters,
-        LINEAGE_MARKER_PARAMETERS,
+        LINEAGE_MARKER_PARAMETERS | methods.keys(),
         "Lineage-marker parameters",
     )
     return {
@@ -1382,7 +1531,7 @@ def validate_lineage_marker_parameters(
         "min_cells": real_parameter(
             parameters["min_cells"], "min_cells", minimum=0.0, minimum_open=True
         ),
-        **_fixed_methods(parameters, LINEAGE_MARKER_METHODS),
+        **_fixed_methods(parameters, methods),
     }
 
 
@@ -1585,6 +1734,7 @@ def _feature_statistics_valid(
 
 def lineage_marker_payload_is_valid(
     group: Any,
+    payload: Sequence[str] = LINEAGE_MARKER_PAYLOAD,
     *,
     n_features: int,
     n_lineages: int,
@@ -1592,9 +1742,33 @@ def lineage_marker_payload_is_valid(
     expected_feature_ids_fingerprint: str,
     expected_feature_names_fingerprint: str,
 ) -> bool:
-    """Check a stored lineage-marker payload against its features and lineages."""
+    """Check a stored lineage-marker payload against its features and lineages.
+
+    ``payload`` is :data:`LINEAGE_MARKER_PAYLOAD` for correlations and
+    :data:`LINEAGE_PROFILE_MARKER_PAYLOAD` for changes in any shape.
+    """
     if set(group.attrs) != LINEAGE_RESULT_ATTRIBUTES:
         return False
+    sizes = _array_contract(
+        group,
+        "effective_cells",
+        shape=(n_lineages,),
+        dtype_kinds=frozenset({"f"}),
+    )
+    if sizes is None:
+        return False
+    effective = np.asarray(sizes[:], dtype=np.float64)
+    if not np.isfinite(effective).all() or np.any(effective <= 0.0):
+        return False
+    if payload == LINEAGE_PROFILE_MARKER_PAYLOAD:
+        return _saved_changes_are_valid(
+            group,
+            payload,
+            shape=(n_features, n_lineages),
+            selected_features=selected_features,
+            expected_feature_ids_fingerprint=expected_feature_ids_fingerprint,
+            expected_feature_names_fingerprint=expected_feature_names_fingerprint,
+        )
     if not payload_fingerprint_matches(group, LINEAGE_MARKER_PAYLOAD):
         return False
     stat_arrays = [
@@ -1606,16 +1780,7 @@ def lineage_marker_payload_is_valid(
         )
         for name in LINEAGE_MARKER_PAYLOAD[:3]
     ]
-    sizes = _array_contract(
-        group,
-        "effective_cells",
-        shape=(n_lineages,),
-        dtype_kinds=frozenset({"f"}),
-    )
-    if any(array is None for array in stat_arrays) or sizes is None:
-        return False
-    effective = np.asarray(sizes[:], dtype=np.float64)
-    if not np.isfinite(effective).all() or np.any(effective <= 0.0):
+    if any(array is None for array in stat_arrays):
         return False
     if not _identity_arrays_match(
         group,
@@ -1921,18 +2086,36 @@ def _statistics_bytes(
     return kept + max(reading, _selection_bytes(rows))
 
 
-def marker_check_bytes(group: Any, *, n_selected: int) -> int:
+def _changes_bytes(arrays: Mapping[str, zarr.Array], n_selected: int) -> int:
+    """What checking saved :data:`CHANGE_STATISTICS` holds.
+
+    The check keeps every array's block of one part of the features, and a
+    copy of its selected features, while it reads the blocks of the next.
+    """
+    n_arrays = len(CHANGE_STATISTICS)
+    return _statistics_bytes(
+        [arrays[name] for name in CHANGE_STATISTICS],
+        n_selected,
+        blocks=2 * n_arrays - 1,
+        copies=n_arrays,
+    )
+
+
+def marker_check_bytes(group: Any, names: Sequence[str], *, n_selected: int) -> int:
     """Return the most bytes that :func:`marker_payload_is_valid` holds.
 
-    Beside fingerprinting the payload and stamping the frozen feature names
-    and IDs, the check reads the correlations, p-values and adjusted
+    ``names`` are the payload's arrays. Beside fingerprinting them and
+    stamping the frozen feature names and IDs, the check reads the correlations, p-values and adjusted
     p-values of the features a block of stored chunk rows at a time, and
     keeps the three blocks of one, which it checks together, while it reads
-    those of the next.
+    those of the next. :func:`_changes_bytes` states what it holds instead
+    where the search saved changes in any shape.
     """
-    arrays = _payload_arrays(group, MARKER_PAYLOAD)
-    if len(arrays) < len(MARKER_PAYLOAD):
+    arrays = _payload_arrays(group, names)
+    if len(arrays) < len(names):
         return _check_bytes(arrays)
+    if names == PROFILE_MARKER_PAYLOAD:
+        return _check_bytes(arrays, _changes_bytes(arrays, n_selected))
     statistics = [arrays[name] for name in MARKER_PAYLOAD[:3]]
     return _check_bytes(
         arrays, _statistics_bytes(statistics, n_selected, blocks=3, copies=2)
@@ -1947,25 +2130,28 @@ def _read_rows_bytes(steps: _Steps, array: zarr.Array, n_rows: int) -> None:
     steps.step(max(0, row_read_bytes(geometry, int(n_rows)) - kept), keeping=kept)
 
 
-def marker_load_bytes(group: Any, *, n_selected: int) -> int:
+def marker_load_bytes(group: Any, names: Sequence[str], *, n_selected: int) -> int:
     """Return the most bytes that loading a saved pseudotime-marker table holds, beside its pseudotime.
 
     The payload is checked as :func:`marker_check_bytes` states, then the
     names, IDs and statistics of the ``n_selected`` selected features are
     read and kept, and the table copies the names and IDs as text, makes a
     Python string of each, and copies the statistics and the features'
-    positions.
+    positions, and with changes in any shape each feature's status and the
+    code that picks it.
     """
-    arrays = _payload_arrays(group, MARKER_PAYLOAD)
-    check = marker_check_bytes(group, n_selected=n_selected)
-    if len(arrays) < len(MARKER_PAYLOAD):
+    arrays = _payload_arrays(group, names)
+    check = marker_check_bytes(group, names, n_selected=n_selected)
+    if len(arrays) < len(names):
         return check
     steps = _Steps()
     steps.step(check)
-    for name in ("feature_names", "feature_ids", *MARKER_PAYLOAD[:3]):
+    for name in (*names[-2:], *names[:-2]):
         _read_rows_bytes(steps, arrays[name], n_selected)
     text = _row_bytes(arrays["feature_names"]) + _row_bytes(arrays["feature_ids"])
-    steps.step(int(n_selected) * (2 * text + 2 * STRING_BYTES + 32))
+    # The features' positions stand beside the names and IDs of the payload.
+    columns = 8 * (len(names) - 1) + (16 if names == PROFILE_MARKER_PAYLOAD else 0)
+    steps.step(int(n_selected) * (2 * text + 2 * STRING_BYTES + columns))
     return steps.most
 
 
@@ -2092,11 +2278,14 @@ def lineage_statistics_check_bytes(
     ``names`` are the payload's arrays. Beside fingerprinting them and
     stamping the frozen feature names and IDs, the check reads each array of
     statistics, features by lineages, a block of stored chunk rows at a
-    time, keeping the block before it while it reads one.
+    time, keeping the block before it while it reads one, or those that
+    :func:`_changes_bytes` states for changes in any shape.
     """
     arrays = _payload_arrays(group, names)
     if len(arrays) < len(names):
         return _check_bytes(arrays)
+    if names == LINEAGE_PROFILE_MARKER_PAYLOAD:
+        return _check_bytes(arrays, _changes_bytes(arrays, n_selected))
     statistics = [
         array
         for name, array in arrays.items()
@@ -2117,8 +2306,9 @@ def lineage_statistics_load_bytes(
     and copied as text, and each array of statistics read at them. The long
     table takes a frame for each of the ``n_lineages`` lineages, which makes
     a Python string of each name and ID and copies the positions, the
-    lineage's label and statistics, and then joins the frames into a copy of
-    every column, whose text it shares.
+    lineage's label and statistics, with changes in any shape each feature's
+    status, and then joins the frames into a copy of every column, whose text
+    it shares.
     """
     arrays = _payload_arrays(group, names)
     n_selected = int(n_selected)
@@ -2141,7 +2331,7 @@ def lineage_statistics_load_bytes(
     ]
     for name in statistics:
         _read_rows_bytes(steps, arrays[name], n_selected)
-    columns = 8 * (len(statistics) + 2)
+    columns = 8 * (len(statistics) + 2 + (names == LINEAGE_PROFILE_MARKER_PAYLOAD))
     frames = n_lineages * n_selected * (2 * STRING_BYTES + text + columns)
     joined = n_lineages * n_selected * (columns + 16)
     steps.step(frames + joined)

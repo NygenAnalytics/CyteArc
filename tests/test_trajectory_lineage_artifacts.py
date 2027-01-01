@@ -41,6 +41,7 @@ from cytearc.trajectory.artifacts import (
     LINEAGE_FEATURE_INPUTS,
     LINEAGE_MARKER_INPUTS,
     LINEAGE_MARKER_METHODS,
+    LINEAGE_MARKER_SEARCHES,
     LINEAGE_MARKER_PARAMETERS,
     LINEAGE_MARKER_PAYLOAD,
     LINEAGE_RESULT_ATTRIBUTES,
@@ -80,6 +81,13 @@ _MARKER_RECORD: dict[str, Any] = {
     "adjustment_method": "fdr_bh",
     "adjustment_scope": "tested_features_per_lineage",
     "min_cells": 10.0,
+}
+_SHAPE_MARKER_RECORD: dict[str, Any] = {
+    **_MARKER_RECORD,
+    "association_method": "fate_weighted_profile_variance",
+    "p_value_method": "f_distribution",
+    "n_bins": 50,
+    "smoothing": 2.0,
 }
 _DRIVER_RECORD: dict[str, Any] = {
     "normalization": _NORMALIZATION,
@@ -125,6 +133,11 @@ _RECORDS: dict[str, tuple[_Validator, dict[str, Any], str]] = {
         _MARKER_RECORD,
         "Lineage-marker parameters",
     ),
+    "shape_markers": (
+        validate_lineage_marker_parameters,
+        _SHAPE_MARKER_RECORD,
+        "Lineage-marker parameters",
+    ),
     "drivers": (
         validate_lineage_driver_parameters,
         _DRIVER_RECORD,
@@ -146,8 +159,8 @@ _RECORDS: dict[str, tuple[_Validator, dict[str, Any], str]] = {
         "Lineage-tree parameters",
     ),
 }
-_FEATURE_RECORD_KINDS = ("aggregation", "drivers", "markers")
-_LINEAGE_RECORD_KINDS = ("aggregation", "curves", "drivers", "markers")
+_FEATURE_RECORD_KINDS = ("aggregation", "drivers", "markers", "shape_markers")
+_LINEAGE_RECORD_KINDS = ("aggregation", "curves", "drivers", "markers", "shape_markers")
 
 # The normalized fields that markers, drivers and aggregations share.
 _FEATURE_FIELDS = {
@@ -226,6 +239,25 @@ def test_lineage_contracts_name_their_persisted_fields() -> None:
         "feature_names",
         "feature_ids",
     )
+    # Each method of a marker search has its own record and arrays.
+    assert set(LINEAGE_MARKER_SEARCHES) == {"correlation", "any_shape"}
+    correlation = LINEAGE_MARKER_SEARCHES["correlation"]
+    assert correlation.methods == LINEAGE_MARKER_METHODS
+    assert correlation.payload == LINEAGE_MARKER_PAYLOAD
+    assert LINEAGE_MARKER_SEARCHES["any_shape"].methods == {
+        name: _SHAPE_MARKER_RECORD[name]
+        for name in _SHAPE_MARKER_RECORD.keys() - {*_FEATURE_FIELDS, "min_cells"}
+    }
+    assert LINEAGE_MARKER_SEARCHES["any_shape"].payload == (
+        "mean_expression",
+        "p_value",
+        "p_value_adjusted",
+        "log2_fold_change",
+        "peak_pseudotime",
+        "effective_cells",
+        "feature_names",
+        "feature_ids",
+    )
     assert LINEAGE_AGGREGATION_PAYLOAD == (
         "data",
         "feature_indices",
@@ -277,6 +309,34 @@ def test_marker_record_round_trips_as_normalized_values() -> None:
 
     assert validated == {**_FEATURE_FIELDS, "min_cells": 10.0, **LINEAGE_MARKER_METHODS}
     assert list(validated["normalization_method"]) == ["module", "qualname"]
+
+
+def test_shape_marker_record_round_trips_with_the_profiles_it_tests() -> None:
+    validated = validate_lineage_marker_parameters(_SHAPE_MARKER_RECORD)
+
+    assert validated == {**_SHAPE_MARKER_RECORD, "lineages": ("A", "B")}
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"n_bins": 40}, "n_bins must be 50"),
+        ({"smoothing": 1.0}, "smoothing must be 2.0"),
+        ({"p_value_method": "student_t_kish"}, "p_value_method must be 'f_distri"),
+        # The settings of the other method.
+        ({"association_method": "fate_weighted_pearson"}, "persisted contract"),
+        (
+            {"association_method": "profile_variance"},
+            "must be 'fate_weighted_pearson' or 'fate_weighted_profile_variance'",
+        ),
+    ],
+    ids=["bins", "smoothing", "p-values", "correlation", "one-order"],
+)
+def test_shape_marker_record_rejects_other_profiles_and_methods(
+    changes: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=re.escape(message)):
+        validate_lineage_marker_parameters({**_SHAPE_MARKER_RECORD, **changes})
 
 
 def test_marker_record_normalizes_numpy_scalars_and_integer_reals() -> None:
@@ -1284,6 +1344,33 @@ def _marker_payload(chunk_rows: int | None) -> _Stored:
     )
 
 
+def _shape_marker_payload(chunk_rows: int | None) -> _Stored:
+    """Store changes in any shape of the same features, of which feature 1 is untested in the first lineage and has no ratio in the second."""
+    return _stored_payload(
+        {
+            "mean_expression": np.where(
+                np.isin(np.arange(5), _STAT_SELECTED)[:, np.newaxis], [[0.4, 0.0]], _NAN
+            ),
+            "p_value": _P_VALUES,
+            "p_value_adjusted": _ADJUSTED_P_VALUES,
+            "log2_fold_change": np.where(np.isnan(_P_VALUES), _NAN, [[1.5, 0.0]])
+            * np.array([1.0, _NAN, 1.0, 1.0, 1.0])[:, np.newaxis],
+            "peak_pseudotime": np.where(np.isnan(_P_VALUES), _NAN, [[0.1, 0.9]]),
+            "effective_cells": np.array([12.5, 8.0]),
+        },
+        LINEAGE_MARKER_SEARCHES["any_shape"].payload,
+        lineage_marker_payload_is_valid,
+        {
+            "payload": LINEAGE_MARKER_SEARCHES["any_shape"].payload,
+            "n_features": 5,
+            "n_lineages": 2,
+            "selected_features": _STAT_SELECTED,
+        },
+        chunk_rows=chunk_rows,
+        n_features=5,
+    )
+
+
 def _driver_payload(chunk_rows: int | None) -> _Stored:
     return _stored_payload(
         {
@@ -1426,6 +1513,7 @@ _PAYLOADS: dict[str, Callable[[int | None], _Stored]] = {
     "lineage_curves": _curve_payload,
     "lineage_drivers": _driver_payload,
     "lineage_markers": _marker_payload,
+    "lineage_shape_markers": _shape_marker_payload,
     "lineage_tree": _tree_payload,
 }
 
@@ -1458,7 +1546,12 @@ def _candidate(kind: str, *, chunk_rows: int | None = None) -> _Candidate:
     return _Candidate(group, stored.names, stored.validator, dict(stored.arguments))
 
 
-_FEATURE_KINDS = ("lineage_aggregation", "lineage_drivers", "lineage_markers")
+_FEATURE_KINDS = (
+    "lineage_aggregation",
+    "lineage_drivers",
+    "lineage_markers",
+    "lineage_shape_markers",
+)
 
 
 def _set(name: str, index: Any, value: Any) -> _Tamper:
@@ -1566,6 +1659,7 @@ _LAST_BLOCK_TAMPERS: dict[str, _Tamper] = {
     "lineage_curves": _set("distance", (5, 1), -1.0),
     "lineage_drivers": _set("ci_high", (4, 0), 2.0),
     "lineage_markers": _set("r_value", (4, 1), 1.5),
+    "lineage_shape_markers": _set("p_value_adjusted", (4, 1), 1.5),
 }
 
 
@@ -1672,10 +1766,45 @@ _MARKER_TAMPERS: dict[str, _Tamper] = {
 
 
 @pytest.mark.parametrize("tamper", sorted(_MARKER_TAMPERS))
-def test_marker_payload_rejects_each_tampered_effective_size(tamper: str) -> None:
-    candidate = _candidate("lineage_markers")
+@pytest.mark.parametrize("kind", ["lineage_markers", "lineage_shape_markers"])
+def test_marker_payload_rejects_each_tampered_effective_size(
+    kind: str, tamper: str
+) -> None:
+    candidate = _candidate(kind)
 
     _MARKER_TAMPERS[tamper](candidate)
+    assert not candidate.is_valid()
+
+
+_CHANGE_TAMPERS: dict[str, _Tamper] = {
+    "infinite-mean": _set("mean_expression", (0, 0), np.inf),
+    "mean-missing-of-a-selected-feature": _set("mean_expression", (1, 0), _NAN),
+    "mean-of-unselected-feature": _set("mean_expression", (2, 0), 0.1),
+    "negative-p-value": _set("p_value", (0, 0), -0.01),
+    "adjusted-below-the-p-value": _set("p_value_adjusted", (0, 0), 0.005),
+    "adjusted-above-one": _set("p_value_adjusted", (0, 1), 1.5),
+    "adjusted-without-a-test": _set("p_value_adjusted", (1, 0), 0.5),
+    "p-value-without-an-adjusted-one": _set("p_value_adjusted", (0, 0), _NAN),
+    "negative-size": _set("log2_fold_change", (0, 0), -0.5),
+    "infinite-size": _set("log2_fold_change", (4, 0), np.inf),
+    "size-without-a-test": _set("log2_fold_change", (1, 0), 1.0),
+    "peak-without-a-test": _set("peak_pseudotime", (1, 0), 0.5),
+    "test-without-a-peak": _set("peak_pseudotime", (4, 1), _NAN),
+    "peak-of-unselected-feature": _set("peak_pseudotime", (3, 1), 0.5),
+    "integer-means": _rewrite(
+        "mean_expression", lambda values: np.zeros(values.shape, dtype=np.int64)
+    ),
+    "short-sizes": _rewrite("log2_fold_change", lambda values: values[:-1]),
+    "peaks-of-one-lineage": _rewrite("peak_pseudotime", lambda values: values[:, 0]),
+    "annotated-means": _annotate("mean_expression"),
+}
+
+
+@pytest.mark.parametrize("tamper", sorted(_CHANGE_TAMPERS))
+def test_shape_marker_payload_rejects_each_tampered_change(tamper: str) -> None:
+    candidate = _candidate("lineage_shape_markers")
+
+    _CHANGE_TAMPERS[tamper](candidate)
     assert not candidate.is_valid()
 
 
@@ -1939,6 +2068,22 @@ def test_tree_payload_accepts_any_spanning_tree(edges: list[list[int]]) -> None:
             "lineage_markers",
             {"selected_features": np.array([0, 1])},
             id="markers-tested-feature-outside-the-selection",
+        ),
+        pytest.param(
+            "lineage_shape_markers", {"n_features": 6}, id="shape-markers-features"
+        ),
+        pytest.param(
+            "lineage_shape_markers", {"n_lineages": 3}, id="shape-markers-lineages"
+        ),
+        pytest.param(
+            "lineage_shape_markers",
+            {"selected_features": np.array([0, 1])},
+            id="shape-markers-tested-feature-outside-the-selection",
+        ),
+        pytest.param(
+            "lineage_shape_markers",
+            {"payload": LINEAGE_MARKER_PAYLOAD},
+            id="shape-markers-of-the-other-method",
         ),
         pytest.param("lineage_drivers", {"n_cells": 41}, id="drivers-cells"),
         pytest.param("lineage_drivers", {"n_lineages": 1}, id="drivers-lineages"),

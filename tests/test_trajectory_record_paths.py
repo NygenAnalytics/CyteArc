@@ -6,6 +6,7 @@ validator it relies on, refuses it instead of loading, reusing or writing it.
 The others pin the record and payload forms that validation must accept.
 """
 
+import re
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -41,12 +42,15 @@ from cytearc.trajectory.artifacts import (
     FOUND_AGGREGATION_PAYLOAD,
     FATE_PAYLOAD,
     MARKER_PAYLOAD,
+    MARKER_SEARCHES,
     PSEUDOTIME_PAYLOAD,
     aggregation_payload,
     aggregation_payload_is_valid,
     fate_payload_is_valid,
     marker_payload_is_valid,
+    marker_search,
     pseudotime_payload_is_valid,
+    recorded_marker_method,
     true_array_indices,
     validate_aggregation_parameters,
     validate_marker_parameters,
@@ -1426,6 +1430,14 @@ _MARKER_RECORD = {
     "adjustment_scope": "tested_features",
     "min_cells": 10,
 }
+_SHAPE_MARKER_RECORD = {
+    **_MARKER_RECORD,
+    "association_method": "profile_variance",
+    "p_value_method": "f_distribution",
+    "window_size": 200,
+    "window_fraction": 0.1,
+    "n_bins": 50,
+}
 _AGGREGATION_RECORD = {
     "normalization": _MARKER_RECORD["normalization"],
     "normalization_method": _MARKER_RECORD["normalization_method"],
@@ -1555,6 +1567,77 @@ def test_marker_record_of_an_assay_without_size_factor_is_valid() -> None:
     record = {**_MARKER_RECORD, "size_factor": None}
 
     assert validate_marker_parameters(record) == record
+
+
+def test_each_marker_method_records_what_it_does() -> None:
+    assert set(MARKER_SEARCHES) == {"correlation", "any_shape"}
+    for method, record in (
+        ("correlation", _MARKER_RECORD),
+        ("any_shape", _SHAPE_MARKER_RECORD),
+    ):
+        assert validate_marker_parameters(record) == record
+        assert recorded_marker_method(MARKER_SEARCHES, record) == method
+        search = marker_search(MARKER_SEARCHES, method)
+        assert search.methods.items() <= record.items()
+    assert MARKER_SEARCHES["correlation"].payload == MARKER_PAYLOAD
+    assert MARKER_SEARCHES["any_shape"].payload == (
+        "mean_expression",
+        "p_value",
+        "p_value_adjusted",
+        "log2_fold_change",
+        "peak_pseudotime",
+        "feature_names",
+        "feature_ids",
+    )
+
+
+@pytest.mark.parametrize("method", ["any shape", "pearson", None, ["any_shape"]])
+def test_an_unknown_marker_method_is_refused_by_name(method: Any) -> None:
+    with pytest.raises(
+        ValueError,
+        match=re.escape(f"method must be 'correlation' or 'any_shape', got {method!r}"),
+    ):
+        marker_search(MARKER_SEARCHES, method)
+
+
+@pytest.mark.parametrize(
+    ("record", "changes", "message"),
+    [
+        (_SHAPE_MARKER_RECORD, {"n_bins": 40}, "n_bins must be 50"),
+        (_SHAPE_MARKER_RECORD, {"window_size": 100}, "window_size must be 200"),
+        (_SHAPE_MARKER_RECORD, {"window_fraction": 1}, "window_fraction must be 0.1"),
+        (
+            _SHAPE_MARKER_RECORD,
+            {"p_value_method": "student_t"},
+            "p_value_method must be 'f_distribution'",
+        ),
+        (
+            _SHAPE_MARKER_RECORD,
+            {"association_method": "pearson"},
+            "does not match its persisted contract",
+        ),
+        (_MARKER_RECORD, {"n_bins": 50}, "does not match its persisted contract"),
+        (
+            _MARKER_RECORD,
+            {"association_method": "spearman"},
+            "association_method must be 'pearson' or 'profile_variance'",
+        ),
+    ],
+    ids=[
+        "bins",
+        "window",
+        "fraction",
+        "p-values",
+        "correlation",
+        "bins-of-one",
+        "neither",
+    ],
+)
+def test_marker_record_rejects_settings_of_the_other_method(
+    record: dict[str, Any], changes: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=re.escape(message)):
+        validate_marker_parameters({**record, **changes})
 
 
 def test_aggregation_record_accepts_only_supported_ann_spaces() -> None:
@@ -1877,6 +1960,82 @@ def test_marker_payload_rejects_each_tampered_array(tamper: str) -> None:
 
     _MARKER_PAYLOAD_TAMPERS[tamper](group)
     assert not is_valid()
+
+
+def _shape_marker_payload(
+    chunk_rows: int | None = None,
+) -> tuple[zarr.Group, Callable[..., bool]]:
+    """Store changes of features 0, 2 and 3 of four, of which feature 2 was not tested."""
+    payload = MARKER_SEARCHES["any_shape"].payload
+    group = _payload_group(
+        {
+            "mean_expression": np.array([0.5, np.nan, 0.0, 2.0]),
+            "p_value": np.array([0.01, np.nan, np.nan, 1.0]),
+            "p_value_adjusted": np.array([0.02, np.nan, np.nan, 1.0]),
+            "log2_fold_change": np.array([1.5, np.nan, np.nan, 0.0]),
+            "peak_pseudotime": np.array([0.9, np.nan, np.nan, 0.1]),
+            "feature_names": np.array(["g0", "g1", "g2", "g3"]),
+            "feature_ids": np.array(["id0", "id1", "id2", "id3"]),
+        },
+        payload,
+        chunk_rows=chunk_rows,
+    )
+    ids = fingerprint_stored_strings(group["feature_ids"])
+    names = fingerprint_stored_strings(group["feature_names"])
+
+    def is_valid(**changes: Any) -> bool:
+        arguments = {
+            "payload": payload,
+            "n_features": 4,
+            "selected_features": np.array([0, 2, 3]),
+            "expected_feature_ids_fingerprint": ids,
+            "expected_feature_names_fingerprint": names,
+        }
+        return marker_payload_is_valid(group, **(arguments | changes))
+
+    return group, is_valid
+
+
+_SHAPE = MARKER_SEARCHES["any_shape"].payload
+_SHAPE_MARKER_TAMPERS: dict[str, Callable[[zarr.Group], None]] = {
+    "unknown-attribute": lambda group: group.attrs.update({"schema_version": 1}),
+    "changed-value": lambda group: group["p_value"].__setitem__(0, 0.011),
+    "extra-array": lambda group: group.create_array("r_value", data=np.zeros(4)),
+    "integer-means": _replace_and_refresh(
+        _SHAPE, "mean_expression", np.array([1, 0, 0, 2])
+    ),
+    "undecodable-ids": _replace_and_refresh(
+        _SHAPE, "feature_ids", np.array([b"\xff", b"id1", b"id2", b"id3"], dtype="S3")
+    ),
+    "value-of-unselected-feature": _set_and_refresh(_SHAPE, "mean_expression", 1, 0.5),
+    "peak-without-a-test": _set_and_refresh(_SHAPE, "peak_pseudotime", 2, 0.5),
+    "adjusted-above-one": _set_and_refresh(_SHAPE, "p_value_adjusted", 3, 1.5),
+}
+
+
+@pytest.mark.filterwarnings("ignore::zarr.errors.UnstableSpecificationWarning")
+@pytest.mark.parametrize("chunk_rows", [None, 1])
+@pytest.mark.parametrize("tamper", sorted(_SHAPE_MARKER_TAMPERS))
+def test_shape_marker_payload_rejects_each_tampered_array(
+    tamper: str, chunk_rows: int | None
+) -> None:
+    group, is_valid = _shape_marker_payload(chunk_rows)
+    assert is_valid()
+
+    _SHAPE_MARKER_TAMPERS[tamper](group)
+    assert not is_valid()
+
+
+@pytest.mark.filterwarnings("ignore::zarr.errors.UnstableSpecificationWarning")
+def test_shape_marker_payload_must_match_its_features_and_method() -> None:
+    _, is_valid = _shape_marker_payload()
+
+    assert is_valid()
+    assert not is_valid(selected_features=np.array([0, 2]))
+    assert not is_valid(selected_features=np.array([0, 1, 2, 3]))
+    assert not is_valid(n_features=5)
+    assert not is_valid(expected_feature_names_fingerprint="0" * 64)
+    assert not is_valid(payload=MARKER_PAYLOAD)
 
 
 def _aggregation_payload(
