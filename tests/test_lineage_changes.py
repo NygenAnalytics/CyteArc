@@ -861,17 +861,18 @@ def test_a_lineage_is_tested_alike_whichever_others_are():
 
 def test_blocks_and_threads_do_not_change_what_is_read():
     rng = np.random.default_rng(15)
-    time, _, fates = _branching(500, (0.7, 0.3))
-    values = rng.poisson(0.5, size=(41, 500)).astype(float) - 1.0
-    weights = lineage_weights(time, fates, np.arange(2), 20, 2.0)
+    time, _, fates = _branching(500, (0.5, 0.3, 0.2))
+    values = rng.gamma(0.5, size=(203, 500)) - 1.0
+    weights = lineage_weights(time, fates, np.array([2, 0]), 50, 2.0)
 
     whole = _noise(values, weights)
-    parts = _noise(values, weights, block=7, nthreads=4)
+    for block, nthreads in ((1, 1), (7, 4), (100, 2)):
+        parts = _noise(values, weights, block=block, nthreads=nthreads)
 
-    for name in LineageNoise.__dataclass_fields__:
-        np.testing.assert_allclose(
-            getattr(parts, name), getattr(whole, name), rtol=1e-12, atol=1e-12
-        )
+        # To the last digit, so that a memory budget, which sets how many
+        # features are read at once, does not change what is saved.
+        for name in LineageNoise.__dataclass_fields__:
+            np.testing.assert_array_equal(getattr(parts, name), getattr(whole, name))
 
 
 def test_streams_must_cover_the_features_in_order_with_finite_values():
@@ -904,17 +905,24 @@ def test_a_tested_lineage_needs_cells():
 
 
 @pytest.mark.parametrize(
-    ("n_features", "n_cells", "n_lineages", "n_tested"),
-    [(12_000, 400, 3, 3), (20, 300_000, 4, 1), (200, 2_000, 14, 14)],
-    ids=["many features", "many cells", "many lineages"],
+    ("n_features", "n_cells", "n_lineages", "n_tested", "rate"),
+    [
+        (12_000, 400, 3, 3, 0.5),
+        # Values in every cell, as those of proteins are, put all features in
+        # one group.
+        (12_000, 400, 3, 1, 50.0),
+        (20, 300_000, 4, 1, 0.5),
+        (200, 2_000, 14, 14, 0.5),
+    ],
+    ids=["many features", "values in every cell", "many cells", "many lineages"],
 )
 def test_the_test_holds_no_more_than_it_charges(
-    n_features, n_cells, n_lineages, n_tested
+    n_features, n_cells, n_lineages, n_tested, rate
 ):
     rng = np.random.default_rng(16)
     ordering = rng.random(n_cells)
     fates = rng.dirichlet(np.ones(n_lineages), n_cells)
-    values = np.asfortranarray(rng.poisson(0.5, size=(n_cells, 250)).astype(float))
+    values = np.asfortranarray(rng.poisson(rate, size=(n_cells, 250)).astype(float))
     order = np.arange(n_features)
     starts = range(0, n_features, 250)
 

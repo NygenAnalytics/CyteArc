@@ -5,12 +5,18 @@ cluster 1 to cluster 2, and its fate map takes clusters 2, 3, and 4 as sinks,
 which gives three lineages that share the cells of the other clusters. The
 PBMC data hold no differentiation process; these results test mechanics,
 provenance, and reuse. ``simulated_lineages`` is a store of its own, of cells
-whose process and genes are known.
+whose process and genes are known, and ``many_ends`` one of few cells, many
+genes and many lineages.
 """
 
 import pytest
 
-from tests.simulated_lineages import SimulatedLineages, simulate_lineages
+from tests.simulated_lineages import (
+    SimulatedLineages,
+    StoredTrajectory,
+    simulate_lineages,
+    simulate_many_ends,
+)
 
 LINEAGE_SINKS = [2, 3, 4]
 
@@ -18,6 +24,11 @@ LINEAGE_SINKS = [2, 3, 4]
 @pytest.fixture(scope="session")
 def simulated_lineages(tmp_path_factory) -> SimulatedLineages:
     return simulate_lineages(tmp_path_factory.mktemp("simulated_lineages"))
+
+
+@pytest.fixture(scope="session")
+def many_ends(tmp_path_factory) -> StoredTrajectory:
+    return simulate_many_ends(tmp_path_factory.mktemp("many_ends"))
 
 
 @pytest.fixture(scope="session")

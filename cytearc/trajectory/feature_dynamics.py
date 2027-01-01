@@ -129,12 +129,27 @@ def aggregate_feature_profiles(
 
     if n_parts == 1:
         return profiles(0, n_features)
-    with ThreadPoolExecutor(n_parts, thread_name_prefix="cytearc-profiles") as pool:
-        parts = list(pool.map(profiles, edges[:-1], edges[1:]))
+    try:
+        with ThreadPoolExecutor(n_parts, thread_name_prefix="cytearc-profiles") as pool:
+            parts = list(pool.map(profiles, edges[:-1], edges[1:]))
+    except ValueError:
+        # A thread names only its own features.
+        _require_finite(values, feature_indices)
+        raise
     return (
         np.concatenate([binned for binned, _ in parts]),
         np.concatenate([valid for _, valid in parts]),
     )
+
+
+def _require_finite(values: np.ndarray, feature_indices: np.ndarray) -> None:
+    """Refuse ``values``, cells by features, and name every feature with one that is not finite."""
+    finite = np.isfinite(values).all(axis=0)
+    if not finite.all():
+        raise ValueError(
+            "Normalized features contain non-finite values: "
+            f"{feature_indices[~finite].tolist()}"
+        )
 
 
 def _binned_profiles(
@@ -153,12 +168,7 @@ def _binned_profiles(
     # Fancy indexing returns a new C-order array, which can be updated in
     # place and gives the column reductions a fixed summation order.
     ordered = np.ascontiguousarray(values[ordering_indices])
-    finite_columns = np.isfinite(ordered).all(axis=0)
-    if not finite_columns.all():
-        invalid_columns = feature_indices[~finite_columns]
-        raise ValueError(
-            f"Normalized features contain non-finite values: {invalid_columns.tolist()}"
-        )
+    _require_finite(ordered, feature_indices)
     if smooth:
         ordered = rolling_window(ordered, window_size)
         if not np.isfinite(ordered).all():

@@ -406,7 +406,9 @@ class LineageMarkerResult:
     search, each for the cells of the lineage: with ``"any_shape"`` a
     feature's ``mean_expression`` weighs every cell by its fate probability,
     and ``"not tested"`` marks a feature whose expressing cells carry less
-    than ``min_cells`` of that weight.
+    than ``min_cells`` of that weight. For its ``log2_fold_change``, each bin
+    of the profile is drawn toward the profile's mean by the noise of its own
+    cells, because the bins at the end of a small lineage average few.
 
     ``effective_cells`` gives each lineage's Kish effective number of cells,
     which the p-values of correlations use.

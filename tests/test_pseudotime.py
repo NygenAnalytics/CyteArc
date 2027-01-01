@@ -1595,9 +1595,10 @@ def test_profiles_have_the_same_bits_on_any_number_of_threads(monkeypatch, n_fea
 
 def test_profiles_on_several_threads_name_the_features_without_finite_values():
     values = np.ones((4, 8))
-    values[2, [5, 6]] = np.nan
+    values[2, [1, 5, 6]] = np.nan
 
-    with pytest.raises(ValueError, match=r"non-finite values: \[15, 16\]"):
+    # Also those of the other thread.
+    with pytest.raises(ValueError, match=r"non-finite values: \[11, 15, 16\]"):
         aggregate_feature_profiles(
             values,
             np.arange(4),
@@ -1637,19 +1638,20 @@ def test_aggregations_divide_their_features_among_the_threads_of_the_assay(
     assert set(threads) == {3}
 
 
-def test_aggregate_feature_profiles_rejects_profiles_that_lose_finiteness():
+@pytest.mark.parametrize("nthreads", [1, 2])
+def test_aggregate_feature_profiles_rejects_profiles_that_lose_finiteness(nthreads):
     import warnings
 
-    options = {"min_expression": 0.0, "z_scale": False}
+    options = {"min_expression": 0.0, "z_scale": False, "nthreads": nthreads}
     # Finite values near the float64 limit overflow the rolling-window sums.
     with (
-        np.errstate(over="ignore", invalid="ignore"),
+        pytest.warns(RuntimeWarning, match="overflow"),
         pytest.raises(ValueError, match="Smoothed feature profiles contain non-finite"),
     ):
         aggregate_feature_profiles(
-            np.array([[1e308, 0.0], [1e308, 1.0], [1e308, 2.0]]),
-            np.arange(3),
-            np.array([4, 7]),
+            np.array([[1e308, 0.0, 1.0, 1.0], [1e308, 1.0, 1.0, 2.0]]),
+            np.arange(2),
+            np.array([4, 7, 8, 9]),
             window_size=2,
             n_bins=1,
             smooth=True,

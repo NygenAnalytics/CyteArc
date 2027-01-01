@@ -113,6 +113,7 @@ from ...trajectory.feature_modules import (
     distinct_modules_bytes as _distinct_modules_bytes_impl,
 )
 from ...trajectory.feature_changes import (
+    MIN_PROFILE_BINS,
     ProfileChanges,
     require_profile_bins as _require_profile_bins_impl,
 )
@@ -411,6 +412,38 @@ def _feature_names_at(assay: Assay, feature_indices: np.ndarray) -> np.ndarray:
     """Return the names of the selected features, which errors cite."""
     names, _ = _feature_identity_arrays(assay)
     return np.asarray(read_array_rows_chunkwise(names, feature_indices)).astype(str)
+
+
+def _normalized_feature_blocks(
+    assay: Assay,
+    cell_indices: np.ndarray,
+    feature_indices: np.ndarray,
+    batch_size: int | None,
+    message: str,
+    *,
+    resident_bytes: int,
+    norm_params: dict[str, Any],
+    bytes_per_feature: int = 0,
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Yield blocks of normalized values, cells by features, and their feature indices.
+
+    Beside ``resident_bytes``, each block leaves room in the memory budget for
+    another copy of its values, and for ``bytes_per_feature`` that what reads
+    it holds of each feature, whatever the number of cells.
+    """
+    for item in assay.iter_normed_feature_wise(
+        cell_indices,
+        feature_indices,
+        batch_size,
+        message,
+        False,
+        scratch_itemsize=LINEAGE_SCRATCH_ITEMSIZE
+        + -(-bytes_per_feature // len(cell_indices)),
+        resident_bytes=resident_bytes,
+        **norm_params,
+    ):
+        feature_major, labels = cast(tuple[np.ndarray, np.ndarray], item)
+        yield np.asarray(feature_major, dtype=np.float64).T, labels
 
 
 def _measured_features(
@@ -5721,6 +5754,11 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         )
         feature_index = axes.feature_indices
         n_cells = len(axes.cell_indices)
+        if method == "any_shape" and n_cells < MIN_PROFILE_BINS:
+            raise ValueError(
+                f"method='any_shape' needs at least {MIN_PROFILE_BINS} scored cells; "
+                f"the pseudotime scores {n_cells}"
+            )
         logger.info(
             f"Pseudotime markers: "
             f"{'correlating' if method == 'correlation' else 'testing'} features "
@@ -6519,23 +6557,16 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             + feature_names.nbytes
             + 4 * len(feature_indices) * weights.shape[1] * 8
         )
-
-        def blocks() -> Iterator[tuple[np.ndarray, np.ndarray]]:
-            for item in assay.iter_normed_feature_wise(
+        return _stream_weighted_correlations_impl(
+            _normalized_feature_blocks(
+                assay,
                 cell_indices,
                 feature_indices,
                 batch_size,
                 message,
-                False,
-                scratch_itemsize=LINEAGE_SCRATCH_ITEMSIZE,
                 resident_bytes=resident_bytes,
-                **norm_params,
-            ):
-                feature_major, labels = cast(tuple[np.ndarray, np.ndarray], item)
-                yield np.asarray(feature_major, dtype=np.float64).T, labels
-
-        return _stream_weighted_correlations_impl(
-            blocks(),
+                norm_params=norm_params,
+            ),
             feature_indices,
             weights,
             regressors,
@@ -6568,6 +6599,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         feature_names = _feature_names_at(assay, feature_indices)
         # What the axes hold, the feature names, the scored cells' weights for
         # every lineage, and what the test holds of the cells and features.
+        # Each block adds the bins of its features along every lineage.
         resident_bytes = (
             axes.nbytes
             + feature_names.nbytes
@@ -6594,23 +6626,17 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         weights = _lineage_weights_impl(
             axes.ordering, fate.values[fate.valid], columns, n_bins, smoothing
         )
-
-        def blocks() -> Iterator[tuple[np.ndarray, np.ndarray]]:
-            for item in assay.iter_normed_feature_wise(
+        noise = _stream_lineage_noise_impl(
+            _normalized_feature_blocks(
+                assay,
                 axes.cell_indices,
                 feature_indices,
                 batch_size,
                 message,
-                False,
-                scratch_itemsize=LINEAGE_SCRATCH_ITEMSIZE,
                 resident_bytes=resident_bytes,
-                **norm_params,
-            ):
-                feature_major, labels = cast(tuple[np.ndarray, np.ndarray], item)
-                yield np.asarray(feature_major, dtype=np.float64).T, labels
-
-        noise = _stream_lineage_noise_impl(
-            blocks(),
+                bytes_per_feature=8 * len(fate.sink_labels) * n_bins,
+                norm_params=norm_params,
+            ),
             feature_indices,
             weights,
             nthreads=nthreads,
@@ -7604,23 +7630,16 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 space=str(resolved_ann_params["space"]),
             )
         )
-
-        def blocks() -> Iterator[tuple[np.ndarray, np.ndarray]]:
-            for item in assay.iter_normed_feature_wise(
+        profiles, means = _stream_lineage_profiles_impl(
+            _normalized_feature_blocks(
+                assay,
                 axes.cell_indices,
                 feature_indices,
                 batch_size,
                 "Binning features along lineages",
-                False,
-                scratch_itemsize=LINEAGE_SCRATCH_ITEMSIZE,
                 resident_bytes=resident_bytes,
-                **validated["normalization"],
-            ):
-                feature_major, labels = cast(tuple[np.ndarray, np.ndarray], item)
-                yield np.asarray(feature_major, dtype=np.float64).T, labels
-
-        profiles, means = _stream_lineage_profiles_impl(
-            blocks(),
+                norm_params=validated["normalization"],
+            ),
             feature_indices,
             operator,
             smoothing_matrix,

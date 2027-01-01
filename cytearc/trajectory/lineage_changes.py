@@ -458,6 +458,7 @@ def _least_scatter(
 @njit(cache=True, parallel=True, nogil=True)
 def _least_scatters(
     profiles: np.ndarray,
+    bins: np.ndarray,
     leaks: np.ndarray,
     counts: np.ndarray,
     halvings: int,
@@ -465,16 +466,26 @@ def _least_scatters(
 ) -> None:
     """Fill ``scatters``, features by lineages by ways to count the bins.
 
-    Each bin of ``profiles``, features by lineages by bins, may hold any part
-    of its ``leaks``. ``counts`` holds how much it counts, for each lineage
-    and way to count.
+    Each bin of ``profiles``, features by tested lineages by bins, may hold
+    any part of what other lineages bring in, which ``leaks`` gives from the
+    feature's ``bins``, features by bins of every lineage. ``counts`` holds
+    how much a bin counts, for each lineage and way to count. Each sum runs
+    over the bins in order, so a feature's results do not depend on the
+    features beside it.
     """
+    n_bins = profiles.shape[2]
     for feature in prange(profiles.shape[0]):
+        lows = np.empty(n_bins, dtype=np.float64)
+        highs = np.empty(n_bins, dtype=np.float64)
         for lineage in range(profiles.shape[1]):
-            measured = profiles[feature, lineage]
-            cleared = measured - leaks[feature, lineage]
-            lows = np.minimum(measured, cleared)
-            highs = np.maximum(measured, cleared)
+            for place in range(n_bins):
+                brought = 0.0
+                for source in range(bins.shape[1]):
+                    share = leaks[lineage * n_bins + place, source]
+                    brought += share * bins[feature, source]
+                measured = profiles[feature, lineage, place]
+                lows[place] = min(measured, measured - brought)
+                highs[place] = max(measured, measured - brought)
             for way in range(counts.shape[1]):
                 scatters[feature, lineage, way] = _least_scatter(
                     lows, highs, counts[lineage, way], halvings
@@ -490,14 +501,20 @@ def _fill_profiles(
     noise: LineageNoise, bins: np.ndarray, weights: LineageWeights
 ) -> None:
     """Fill the parts of ``noise`` that follow from the unsmoothed bins of every lineage."""
-    noise.profiles[:] = np.einsum(
-        "ab,ftb->fta", weights.smoothing, bins[:, weights.tested]
-    )
-    leaks = (bins.reshape(len(bins), -1) @ weights.leaks.T).reshape(
-        noise.profiles.shape
-    )
+    for column, lineage in enumerate(weights.tested):
+        np.einsum(
+            "ab,fb->fa",
+            weights.smoothing,
+            bins[:, lineage],
+            out=noise.profiles[:, column],
+        )
     _least_scatters(
-        noise.profiles, leaks, _bin_counts(weights), _HALVINGS, noise.scatters
+        noise.profiles,
+        bins.reshape(len(bins), -1),
+        weights.leaks,
+        _bin_counts(weights),
+        _HALVINGS,
+        noise.scatters,
     )
 
 
@@ -752,7 +769,8 @@ def lineage_noise_bytes(
     are tested. These are the weights of the cells, in their order and as an
     operator, beside what builds it; what links the bins of the lineages,
     which takes a few square matrices of them; and what the test needs of each
-    feature.
+    feature, with a copy of its values in the stretches of a lineage while the
+    features seen in about as many cells are tested, which may be all of them.
     """
     rows = int(n_lineages) * int(n_bins)
     tested = int(n_tested)
@@ -760,5 +778,5 @@ def lineage_noise_bytes(
     operator = bin_operator_bytes(cells, int(n_lineages), int(n_bins))
     ordered = 8 * cells * (int(n_lineages) + 1)
     bins = 8 * rows * (4 * rows + 4 * tested * int(n_bins))
-    each = 2 + 2 * _STRETCHES + tested * (_STRETCHES + int(n_bins) + 4 + 2 + 2 + 5)
+    each = 2 + 3 * _STRETCHES + tested * (_STRETCHES + int(n_bins) + 4 + 2 + 2 + 5)
     return operator + ordered + bins + 8 * int(n_features) * each

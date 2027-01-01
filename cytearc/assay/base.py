@@ -30,6 +30,7 @@ from ..utils.arguments import RANDOM_STATE_MAX, bool_argument, integer_argument
 from ..utils.arrays import array_digest, regex_match_mask
 from ..utils.compute import controlled_compute
 from ..utils.logging import logger
+from ..utils.memory_budget import MemoryBudgetError
 from ..utils.warnings import warn
 from .normalization import (
     PearsonResidualNormalizer,
@@ -1093,6 +1094,7 @@ class Assay:
             + ordering_idx.nbytes
             + max(0, int(held_bytes))
         )
+        scratch_itemsize = AGGREGATION_SCRATCH_ITEMSIZE
         if test_profiles:
             from ..trajectory.feature_changes import (
                 profile_changes,
@@ -1102,12 +1104,25 @@ class Assay:
             )
 
             window = effective_window if smoothen else 1
-            weights = profile_weights(ordering_idx, window, effective_bins)
-            noise = np.empty((n_features, 2 * effective_bins + 6), dtype=np.float64)
-            mean_expression = np.empty(n_features, dtype=np.float64)
             resident_bytes += profile_noise_bytes(
                 n_features, len(ordering_idx), window, effective_bins, self.nthreads
             )
+            if resident_bytes >= self.resources.memoryBytes:
+                raise MemoryBudgetError(
+                    f"Testing {n_features} features over {len(ordering_idx)} cells "
+                    f"needs about {resident_bytes} bytes, which exceeds the memory "
+                    f"budget of {self.resources.memoryBytes} bytes.",
+                    needed_bytes=resident_bytes + 1,
+                    budget_bytes=int(self.resources.memoryBytes),
+                    item="what the test holds of the features and cells",
+                    remedy="test fewer features",
+                )
+            # A block also holds the profile of each feature and what the test
+            # needs of it, whatever the number of cells.
+            scratch_itemsize += -(-8 * (3 * effective_bins + 6) // len(ordering_idx))
+            weights = profile_weights(ordering_idx, window, effective_bins)
+            noise = np.empty((n_features, 2 * effective_bins + 6), dtype=np.float64)
+            mean_expression = np.empty(n_features, dtype=np.float64)
         offset = 0
         tested = 0
         for item in self.iter_normed_feature_wise(
@@ -1116,7 +1131,7 @@ class Assay:
             batch_size,
             "Binning over cell-ordering",
             False,
-            scratch_itemsize=AGGREGATION_SCRATCH_ITEMSIZE,
+            scratch_itemsize=scratch_itemsize,
             resident_bytes=resident_bytes,
             **norm_params,
         ):

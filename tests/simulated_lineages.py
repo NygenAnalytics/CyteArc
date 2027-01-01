@@ -1,8 +1,8 @@
-"""A small store of cells along a trunk that parts into two ends, with genes planted that change along it.
+"""Small stores of cells along a trajectory: one whose trunk parts into two ends, with genes planted that change along it, and one of few cells, many genes and many ends.
 
-The genes of each kind change where their kind says and nowhere else, and
-every cell expects the same total, so that library-size normalization makes
-no other gene change with them.
+In the first, the genes of each kind change where their kind says and nowhere
+else, and every cell expects the same total, so that library-size
+normalization makes no other gene change with them.
 """
 
 from dataclasses import dataclass
@@ -35,17 +35,23 @@ _BRANCH_POINT = 0.4
 
 
 @dataclass(frozen=True)
-class SimulatedLineages:
-    """The store, its pseudotime and fate map, and what is known of its cells and genes.
-
-    ``time``, ``stages`` and ``counts`` are in the order of the store's cells,
-    and ``kinds`` names the kind of each gene.
-    """
+class StoredTrajectory:
+    """A store of cells, with their pseudotime, their fate map and the selection of all its genes."""
 
     store: "DataStore"
     pseudotime: "ArtifactRef"
     fate: "ArtifactRef"
     genes: "ArtifactRef"
+
+
+@dataclass(frozen=True)
+class SimulatedLineages(StoredTrajectory):
+    """A stored trajectory and what is known of its cells and genes.
+
+    ``time``, ``stages`` and ``counts`` are in the order of the store's cells,
+    and ``kinds`` names the kind of each gene.
+    """
+
     time: np.ndarray
     stages: np.ndarray
     counts: np.ndarray
@@ -120,45 +126,102 @@ def _simulated_counts(
     return time, stages.astype(str), counts, np.append(kinds, "filler")
 
 
-def simulate_lineages(folder: Path, n_cells: int = _N_CELLS) -> SimulatedLineages:
-    """Store the simulated cells and the fate map of their own graph."""
+def _stored_trajectory(
+    folder: Path,
+    counts: np.ndarray,
+    stages: np.ndarray,
+    gene_ids: list[str],
+    sinks: list[str],
+    **graph: int,
+) -> tuple[StoredTrajectory, np.ndarray]:
+    """Store cells and the pseudotime and fate map of their own graph, from the cells of the stage "root" to the ``sinks``.
+
+    Returns the stored trajectory, and the place in ``counts`` of each cell of
+    the store.
+    """
     from cytearc.writers import SparseToZarr
     from tests.fixtures_datastore import build_neighborhood_graph
 
-    time, stages, counts, kinds = _simulated_counts(n_cells)
-    path = str(folder / "lineages.zarr")
-    ids = pd.Index([f"cell{cell}" for cell in range(n_cells)])
+    path = str(folder / "trajectory.zarr")
+    ids = pd.Index([f"cell{cell}" for cell in range(len(counts))])
     SparseToZarr(
         csr_matrix(counts.astype(np.uint32)),
         path,
         cell_ids=ids.tolist(),
-        feature_ids=[f"{kind}{gene}" for gene, kind in enumerate(kinds)],
+        feature_ids=gene_ids,
         nthreads=1,
     ).dump()
     store = open_store(path, nthreads=2)
     store.cells.insert("stage", pd.Series(stages, index=ids))
     cells = store.snapshot_cell_selection()
     labels = store.snapshot_cluster_labels("stage", cell_selection=cells)
-    graph = build_neighborhood_graph(
+    neighbors = build_neighborhood_graph(
         store,
         cell_selection=cells,
         features=store.features.hvgs(
             cells, top_n=150, show_plot=False, min_cells=5, max_cells=np.inf
         ),
+        local_cache=False,
+        **graph,
+    )
+    pseudotime = store.trajectory.pseudotime(
+        neighbors, source_sink=labels, sources=["root"], sinks=sinks
+    )
+    trajectory = StoredTrajectory(
+        store=store,
+        pseudotime=pseudotime,
+        fate=store.trajectory.fate(pseudotime, labels, sinks=sinks),
+        genes=store.features.universe(from_assay="RNA"),
+    )
+    return trajectory, ids.get_indexer(store.cells.fetch_all("ids").astype(str))
+
+
+def simulate_many_ends(folder: Path) -> StoredTrajectory:
+    """Store 60 cells of 6,000 genes along one path, whose last cells take turns among five ends.
+
+    What the analyses hold of each gene along each lineage is then as large as
+    the values of the gene in the cells.
+    """
+    rng = np.random.default_rng(3)
+    time = np.sort(rng.random(60))
+    highest = rng.uniform(1e-3, 3e-3, 6_000)
+    shares = np.tile(highest, (60, 1))
+    shares[:, :150] *= 6.0 * np.clip(1.0 - time, 0.05, 1.0)[:, np.newaxis]
+    shares[:, 150:300] *= 6.0 * np.clip(time, 0.05, 1.0)[:, np.newaxis]
+    counts = rng.poisson(3000.0 * shares / shares.sum(axis=1, keepdims=True))
+    ends = [f"end {cell % 5}" for cell in range(60)]
+    stages = np.where(time < 0.1, "root", np.where(time > 0.8, ends, "between"))
+    trajectory, _ = _stored_trajectory(
+        folder,
+        counts,
+        stages.astype(str),
+        [f"gene{gene}" for gene in range(6_000)],
+        sorted({stage for stage in stages.tolist() if stage.startswith("end")}),
+        dims=8,
+        k=10,
+        n_centroids=10,
+    )
+    return trajectory
+
+
+def simulate_lineages(folder: Path, n_cells: int = _N_CELLS) -> SimulatedLineages:
+    """Store the simulated cells and the fate map of their own graph."""
+    time, stages, counts, kinds = _simulated_counts(n_cells)
+    trajectory, order = _stored_trajectory(
+        folder,
+        counts,
+        stages,
+        [f"{kind}{gene}" for gene, kind in enumerate(kinds)],
+        list(LINEAGES),
         dims=8,
         k=15,
         n_centroids=50,
-        local_cache=False,
     )
-    pseudotime = store.trajectory.pseudotime(
-        graph, source_sink=labels, sources=["root"], sinks=list(LINEAGES)
-    )
-    order = ids.get_indexer(store.cells.fetch_all("ids").astype(str))
     return SimulatedLineages(
-        store=store,
-        pseudotime=pseudotime,
-        fate=store.trajectory.fate(pseudotime, labels, sinks=list(LINEAGES)),
-        genes=store.features.universe(from_assay="RNA"),
+        store=trajectory.store,
+        pseudotime=trajectory.pseudotime,
+        fate=trajectory.fate,
+        genes=trajectory.genes,
         time=time[order],
         stages=stages[order],
         counts=counts[order],

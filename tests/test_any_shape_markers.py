@@ -5,8 +5,7 @@ genes planted that change along one end, along both or nowhere. What they save
 is compared with what the counts of the cells give.
 """
 
-import gc
-import tracemalloc
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -20,8 +19,7 @@ from cytearc.trajectory.lineage_changes import (
     lineage_weights,
     stream_lineage_noise,
 )
-from cytearc.utils.memory_budget import MemoryBudgetError
-from tests.memory_helpers import held_within_charge
+from tests.memory_helpers import climb_refusals, held_within_charge, traced_charge
 from tests.simulated_lineages import (
     KINDS,
     LINEAGES,
@@ -388,54 +386,43 @@ def test_each_method_keeps_its_own_result(simulated_lineages, lineages):
 # What the searches refuse
 
 
-@pytest.mark.parametrize("search", ["pseudotime", "both lineages", "one lineage"])
+@pytest.mark.parametrize("search", ["pseudotime", "every lineage", "one lineage"])
 def test_a_search_runs_within_the_budget_that_its_refusals_name(
-    simulated_lineages, monkeypatch, search
+    many_ends, monkeypatch, search
 ):
-    cells = simulated_lineages
-    store = cells.store
-    settings = {"features": cells.genes, "method": "any_shape"}
+    store = many_ends.store
+    settings = {
+        "features": many_ends.genes,
+        "method": "any_shape",
+        "invalidate_cache": True,
+    }
 
-    def run():
-        if search == "pseudotime":
-            return store.trajectory.markers(
-                cells.pseudotime, invalidate_cache=True, **settings
-            )
-        lineages = ["B end"] if search == "one lineage" else None
-        return store.trajectory.lineage_markers(
-            cells.fate, lineages=lineages, invalidate_cache=True, **settings
-        )
-
-    # Each refusal names a budget that runs the search, or at which a later
-    # step refuses and names more, before the search saves anything.
-    saved = store.artifacts.list(from_assay="RNA")
-    budget, refused = 1, []
-    for _ in range(5):
+    def run(budget: int):
         resources = ResourceBudget(budget, 1)
         monkeypatch.setattr(store, "memoryBytes", budget)
         monkeypatch.setattr(store, "resources", resources)
         monkeypatch.setattr(store.RNA, "resources", resources)
-        try:
-            run()
-            break
-        except MemoryBudgetError as refusal:
-            assert store.artifacts.list(from_assay="RNA") == saved
-            assert refusal.needed_bytes > budget
-            budget = refusal.needed_bytes
-            refused.append(refusal.item)
-    assert len(store.artifacts.list(from_assay="RNA")) == len(saved) + 1
-    if search == "both lineages":
-        assert "what the test holds of the features beside the fate weights" in refused
+        if search == "pseudotime":
+            return store.trajectory.markers(many_ends.pseudotime, **settings)
+        lineages = ["end 1"] if search == "one lineage" else None
+        return store.trajectory.lineage_markers(
+            many_ends.fate, lineages=lineages, **settings
+        )
 
-    gc.collect()
-    tracemalloc.start()
-    try:
-        before, _ = tracemalloc.get_traced_memory()
-        run()
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-    assert held_within_charge(peak - before, budget)
+    # Each refusal names a budget that runs the search, or at which a later
+    # step refuses and names more, before the search saves anything.
+    saved = len(store.artifacts.list(from_assay="RNA"))
+    refusals, _ = climb_refusals(run, at_needs=True)
+    assert len(store.artifacts.list(from_assay="RNA")) == saved + 1
+    assert any(refusal.item.startswith("what the test holds") for refusal in refusals)
+
+    # At the least budget the genes are read one by one. More memory is filled
+    # with more genes at once, which have to fit with what the test holds of
+    # each.
+    for share in (1.1, 1.25, 1.5):
+        budget = int(refusals[-1].needed_bytes * share)
+        held = traced_charge(lambda _ledger, budget=budget: run(budget)).held
+        assert held_within_charge(held, budget), (share, held, budget)
 
 
 @pytest.mark.parametrize("method", ["any", "Correlation", None])
@@ -448,3 +435,32 @@ def test_an_unknown_method_is_refused_before_anything_is_read(
         trajectory.markers("pseudotime", features="genes", method=method)
     with pytest.raises(ValueError, match=message):
         trajectory.lineage_markers("fate", features="genes", method=method)
+
+
+def test_cells_too_few_for_a_profile_are_refused(simulated_lineages, monkeypatch):
+    cells = simulated_lineages
+    store = cells.store
+    scored = type(store)._pseudotime_feature_cells
+
+    def first(n_cells: int) -> None:
+        def narrowed(self, *args, **options):
+            axes = scored(self, *args, **options)
+            return replace(
+                axes,
+                cell_indices=axes.cell_indices[:n_cells],
+                ordering=axes.ordering[:n_cells],
+            )
+
+        monkeypatch.setattr(type(store), "_pseudotime_feature_cells", narrowed)
+
+    settings = {"features": cells.genes, "method": "any_shape", "min_cells": 1}
+    first(2)
+    with pytest.raises(
+        ValueError,
+        match="method='any_shape' needs at least 3 scored cells; the pseudotime "
+        "scores 2",
+    ):
+        store.trajectory.markers(cells.pseudotime, **settings)
+    first(3)
+    markers = store.trajectory.markers(cells.pseudotime, **settings)
+    assert store.trajectory.load_markers(markers).method == "any_shape"
