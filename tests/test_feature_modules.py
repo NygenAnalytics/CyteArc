@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 
 from cytearc.clustering import profile_modules
-from cytearc.trajectory import feature_modules
 from cytearc.trajectory.feature_modules import (
     distinct_modules,
     distinct_modules_bytes,
@@ -402,8 +401,7 @@ def test_modules_refuse_profiles_without_shapes(profiles, message):
 
 
 def _kernel(name: str, compiled: bool) -> Any:
-    search = hasattr(profile_modules, name)
-    kernel = getattr(profile_modules if search else feature_modules, name)
+    kernel = getattr(profile_modules, name)
     return kernel if compiled else getattr(kernel, "py_func", kernel)
 
 
