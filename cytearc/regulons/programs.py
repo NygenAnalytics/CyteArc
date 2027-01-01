@@ -344,11 +344,11 @@ def gene_programs(
     With ``parameters.maxProgramCorrelation``, the profiles set the number.
     Programs are added one at a time, each where it brings the genes closest
     to their programs' averages, for as long as one fits: no two averages
-    correlate above the limit, and each program holds 2% of the genes. Smaller
-    programs, down to ``minSize`` genes, are then found among genes that still
-    correlate with each other beyond what their programs explain, and that
-    follow each other more closely than their programs. The same genes give the
-    same programs in any order. Gene programs shade into each other, so the
+    correlate above the limit, and each program holds at least 2% of the genes.
+    Smaller programs, down to ``minSize`` genes, are then found among genes
+    that still correlate with each other beyond what their programs explain,
+    and that follow each other more closely than their programs. The same genes
+    give the same programs in any order. Gene programs shade into each other, so the
     number says how many averages differ by at least the limit, not how many
     separate programs exist.
 
