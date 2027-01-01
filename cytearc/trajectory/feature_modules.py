@@ -35,7 +35,8 @@ __all__ = [
 ]
 
 #: The false discovery rate among the features whose profiles change. At 5%,
-#: the noise that passes can form small modules of its own.
+#: the noise that passes can form small modules of its own. Saved results are
+#: read with this rate, so another one needs a new revision of their records.
 CHANGING_PROFILE_FDR = 0.01
 # With two bins every correlation of two profiles is 1 or -1.
 _MIN_BINS = 3

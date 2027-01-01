@@ -2576,7 +2576,12 @@ def test_found_modules_saved_without_their_statistics_are_computed_anew(
     shutil.copytree(datastore.zarr_loc, tmp_path / "copy.zarr")
     copied = DataStore(str(tmp_path / "copy.zarr"), default_assay="RNA")
     group = artifact_group(copied.zw, saved)
-    for name in CHANGE_STATISTICS:
+    del group[CHANGE_STATISTICS[0]]
+    # One that lost a single array is damaged, whatever version saved it.
+    with pytest.raises(ValueError, match="payload") as damaged:
+        copied.trajectory.load_aggregation(saved)
+    assert "earlier version" not in str(damaged.value)
+    for name in CHANGE_STATISTICS[1:]:
         del group[name]
     group.attrs["payload_fingerprint"] = fingerprint_stored_arrays(
         group, AGGREGATION_PAYLOAD

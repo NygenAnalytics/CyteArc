@@ -22,6 +22,7 @@ from ..storage.geometry import array_geometry
 from ..storage.partition import row_band, scan_band
 from ..storage.selections import validate_cell_selection
 from ..storage.types import as_zarr_array
+from .feature_modules import CHANGING_PROFILE_FDR
 from .parameters import (
     AGGREGATION_ANN_PARAMETER_NAMES,
     AGGREGATION_ANN_STATIC_PARAMETER_NAMES,
@@ -988,10 +989,8 @@ def aggregation_payload(n_clusters: int | str) -> tuple[str, ...]:
     return FOUND_AGGREGATION_PAYLOAD if n_clusters == "auto" else AGGREGATION_PAYLOAD
 
 
-def _change_statistics_are_valid(
-    statistics: Mapping[str, np.ndarray], changing: np.ndarray
-) -> bool:
-    """Check a block of :data:`CHANGE_STATISTICS` against which features change.
+def _change_statistics_are_valid(statistics: Mapping[str, np.ndarray]) -> bool:
+    """Check a block of :data:`CHANGE_STATISTICS`.
 
     A tested feature has both p-values, the adjusted one no smaller, a peak,
     and a fold change of at least 1, unless it has no ratio.
@@ -1003,7 +1002,6 @@ def _change_statistics_are_valid(
     tested = ~np.isnan(p_values)
     return bool(
         np.isfinite(statistics["mean_expression"]).all()
-        and not changing[~tested].any()
         and all(
             np.isnan(values[~tested]).all() for values in (adjusted, changes, peaks)
         )
@@ -1175,7 +1173,10 @@ def aggregation_payload_is_valid(
                 name: np.asarray(array[start:stop], dtype=np.float64)
                 for name, array in statistics_arrays.items()
             }
-            if not _change_statistics_are_valid(statistics, valid):
+            changing = statistics["p_value_adjusted"] <= CHANGING_PROFILE_FDR
+            if not _change_statistics_are_valid(statistics) or not np.array_equal(
+                changing, valid
+            ):
                 return False
     if valid_count < 2:
         return False

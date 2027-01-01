@@ -753,7 +753,7 @@ table = ds.trajectory.load_aggregation(ref).table
 changing = table[table["status"] == "changes"].sort_values("log2_fold_change", ascending=False)
 ```
 
-The size compares the highest and the lowest point of the profile that the result returns, after the profile is drawn toward its mean by the share of its variance that noise explains. A plain ratio of the two points is large, or infinite, for rarely seen features that do not change. An aggregation with a fixed number of modules has no table, because its features are not tested.
+The size compares the highest and the lowest point of the smoothed profile, which `z_scale=False` returns, after the profile is drawn toward its mean by the share of its variance that noise explains. A plain ratio of the two points is large, or infinite, for rarely seen features that do not change. An aggregation with a fixed number of modules has no table, because its features are not tested.
 
 {py:meth}`~cytearc.datastore.namespaces.IntegrationAccessor.modalities` is the public SNN/WNN graph integration entry point.
 WNN requires two or more cell-aligned assays and stores one per-cell weight for each assay.

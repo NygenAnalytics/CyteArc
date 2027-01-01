@@ -2088,6 +2088,20 @@ def test_aggregation_payload_of_found_modules_numbers_them_without_a_gap(
         (2, {"peak_pseudotime": np.inf}, False),
         (2, {"log2_fold_change": -0.5}, False),
         (2, {"log2_fold_change": np.inf}, False),
+        # The features with a module are those whose adjusted p-value is at
+        # most 0.01.
+        (0, {"p_value_adjusted": 0.01}, True),
+        (0, {"p_value_adjusted": 0.0101}, False),
+        (
+            1,
+            {
+                "p_value": 0.005,
+                "p_value_adjusted": 0.01,
+                "log2_fold_change": 1.0,
+                "peak_pseudotime": 0.5,
+            },
+            False,
+        ),
     ],
 )
 def test_aggregation_payload_of_found_modules_checks_how_its_features_change(

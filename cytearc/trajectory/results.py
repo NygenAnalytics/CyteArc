@@ -238,11 +238,11 @@ class PseudotimeAggregationResult(_PseudotimeAggregationIdentityCarrier):
       makes the profile vary as much, and that probability adjusted by
       Benjamini-Hochberg over the tested features.
     - ``log2_fold_change``: the log2 ratio of the highest to the lowest value
-      of the smoothed profile, after the profile is drawn toward its mean by
-      the share of its variance that noise explains. It is 0 where noise
-      explains all of it, and NaN for a profile that falls below zero, such as
-      one of Pearson residuals. With ``log_transform=True`` the ratio is that
-      of the values plus 1.
+      of the smoothed profile, which ``z_scale=False`` returns, after it is
+      drawn toward its mean by the share of its variance that noise explains.
+      It is 0 where noise explains all of it, and NaN for a profile that falls
+      below zero, such as one of Pearson residuals. With
+      ``log_transform=True`` the ratio is that of the values plus 1.
     - ``peak_pseudotime``: the mean pseudotime of the cells in the bin where
       the profile is highest.
     - ``module``: the feature's module, missing for a feature without one.

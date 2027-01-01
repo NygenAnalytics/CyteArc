@@ -6320,11 +6320,10 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         ]
         group = record.group
         tested = parameters["n_clusters"] == "auto"
-        missing = [name for name in _CHANGE_STATISTICS if name not in group]
-        if tested and missing:
+        if tested and not any(name in group for name in _CHANGE_STATISTICS):
             raise ValueError(
                 "This pseudotime aggregation was saved by an earlier version of "
-                f"CyteArc, without the arrays {', '.join(missing)}; call "
+                f"CyteArc, without the arrays {', '.join(_CHANGE_STATISTICS)}; call "
                 "ds.trajectory.aggregation with the same arguments again, which "
                 "saves it anew"
             )
