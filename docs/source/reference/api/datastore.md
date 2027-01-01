@@ -727,8 +727,6 @@ ATAC TF-IDF, raises `ValueError` ({doc}`assays`). The artifact records the resol
 
 {py:meth}`cytearc.datastore.namespaces.TrajectoryAccessor.markers` leaves untested features with `r_value` 0.0 and `NaN` for `p_value` and `p_value_adjusted`, and adjusts p-values over tested features only.
 
-(any_shape_markers)=
-
 `trajectory.markers` and `trajectory.lineage_markers` correlate features with pseudotime by default, which finds steady trends. A feature that rises and then falls can have a correlation near zero. With `method="any_shape"`, both find the features that change along pseudotime in any way:
 
 ```python

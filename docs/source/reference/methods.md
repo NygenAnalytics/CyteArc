@@ -238,7 +238,7 @@ Along the lineages of a fate map, each cell counts in every lineage by its fate 
 
 The p-values are adjusted within each lineage, so a lineage's results don't depend on which others are requested. A gene that changes before the lineages part changes along each lineage that shares that stretch.
 
-`log2_fold_change` is the log2 ratio of the highest to the lowest point of the profile, after the profile is drawn toward its mean by the share of its variance that noise explains. The plain ratio is large or infinite for rarely seen genes that don't change. On simulated counts of 5,000 cells, sizes followed the true ones with a rank correlation of 0.94, against 0.46 for the plain ratio, and 95% of the genes that don't change had a size below 1.
+`log2_fold_change` is the log2 ratio of the highest to the lowest point of the profile, after the profile is drawn toward its mean by the share of its variance that noise explains. The plain ratio is large or infinite for rarely seen genes that don't change. On simulated counts of 5,000 cells, sizes followed the true ones with a rank correlation of 0.94, against 0.46 for the plain ratio, and 95% of the genes that don't change had a size of about 1 or less.
 
 ### Comparison with other tests
 
@@ -246,12 +246,12 @@ Four tests ran on the same genes, pseudotime and fate probabilities, those of th
 
 | Test | Rising genes found | Genes that rise and fall found | Highest share of false calls in a lineage | Calls with the cells shuffled | Time for 3,000 genes on 8 cores |
 | :-- | --: | --: | --: | --: | --: |
-| `method="any_shape"` | 70%, 90% | 67%, 76% | 5%, 4% | 0, 0 | 0.3 s, 0.4 s |
-| `method="correlation"` | 76%, 96% | 61%, 66% | 11%, 24% | 0, 24 | 0.1 s, 0.1 s |
+| `method="any_shape"` | 70%, 90% | 67%, 76% | 5%, 4% | 0, 0 | 0.2 s, 0.4 s |
+| `method="correlation"` | 76%, 96% | 61%, 66% | 10%, 24% | 0, 24 | 0.1 s, 0.1 s |
 | tradeSeq `associationTest` | 42%, 85% | 29%, 68% | 14%, 24% | 0, 20 | 192 s, 209 s |
 | Weighted additive model | 92%, 98% | 79%, 93% | 59%, 76% | 420, 1,286 | 156 s, 215 s |
 
-Most false calls are markers of one end that a test also calls along the others, because cells of undecided fate express them. Without its step for cells of other lineages, `any_shape` would make up to 15% and 24% false calls. Real genes show the same: of the 494 genes at least eight times higher in one intestinal end than in any other cell type, `any_shape` called 98 to 100% along their own lineage and 5 to 32% along each other one, the correlation 22 to 55%, tradeSeq 17 to 52% and the additive model 53 to 83%.
+Most false calls of the first three tests are genes of one end that are also called along other lineages, because cells of undecided fate express them. The additive model makes more of these calls, and also calls 10% and 29% of the genes that don't change. Without its step for cells of other lineages, `any_shape` would make up to 15% and 23% false calls. Real genes show the same: 494 genes are at least eight times higher in one intestinal end than in any other cell type. `any_shape` called 98 to 100% of each end's genes along their own lineage and 5 to 32% along each other one. Along the other lineages, the correlation called 21 to 55%, tradeSeq 17 to 52% and the additive model 53 to 83%.
 
 The test takes the pseudotime as known and the cells as the sample. Genes that shaped the pseudotime change along it by construction, and a p-value describes these cells rather than other donors.
 
