@@ -539,17 +539,19 @@ def test_cells_without_counts_change_nothing(simulated, table, tmp_path):
     np.testing.assert_allclose(found["p_value"], table["p_value"], rtol=1e-9)
 
 
-def test_a_gene_in_proportion_to_the_totals_does_not_vary(tmp_path):
-    # What is left of their differences is rounding, which is not noise.
-    depth = np.r_[np.arange(1, 37), 150, 230, 310, 410]
-    counts = depth[:, None] * np.array([1, 3, 6, 11, 29, 31])
+def test_genes_in_proportion_to_the_totals_do_not_vary(tmp_path):
+    # What is left of their differences is rounding, which is not noise. Few of
+    # many genes would show it.
+    rng = np.random.default_rng(3)
+    shares = rng.integers(1, 60, 150)
+    counts = np.r_[rng.integers(1, 40, 396), 150, 230, 310, 410][:, None] * shares
     path = tmp_path / "even.zarr"
     write_count_store(str(path), {"RNA": counts}, "uint16")
     store = _open(path)
 
-    table = store.regulons.varying_genes(_label(store, np.arange(40) % 8))
+    table = store.regulons.varying_genes(_label(store, np.arange(400) % 20))
 
-    assert table["p_value"].tolist() == [1] * 6
+    assert table["p_value"].tolist() == [1] * 150
 
 
 @pytest.mark.parametrize(
