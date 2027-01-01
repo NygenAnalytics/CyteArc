@@ -76,6 +76,28 @@ def _repeats_cell_cycle_gene(
     return False
 
 
+def _scores_one_gene_per_phase(
+    kind: str,
+    parameters: Mapping[str, Any],
+    inputs: Mapping[str, Any],
+) -> bool:
+    """Select unlogged cell-cycle scores of one S gene and one G2M gene.
+
+    The record names no normalizer, and Pearson residuals are never logged.
+    """
+    if parameters.get("log_transform") is not False:
+        return False
+    for key in ("s_gene_indices", "g2m_gene_indices"):
+        indices = parameters.get(key)
+        if (
+            not isinstance(indices, list)
+            or not all(type(index) is int for index in indices)
+            or len(set(indices)) != 1
+        ):
+            return False
+    return True
+
+
 def _fitted_by_incremental_pca(
     _kind: str,
     parameters: Mapping[str, Any],
@@ -284,6 +306,17 @@ _OPERATION_REVISIONS: dict[str, tuple[OperationRevision, ...]] = {
                 "change."
             ),
             applies=_repeats_cell_cycle_gene,
+        ),
+        OperationRevision(
+            revision=3,
+            release="1.10.0",
+            change=(
+                "In a merge of sources that measured different genes, the Pearson "
+                "residuals of a single gene take its own share of the counts "
+                "instead of every gene's; only unlogged scores of one S gene and "
+                "one G2M gene can change."
+            ),
+            applies=_scores_one_gene_per_phase,
         ),
     ),
     "run_hto_demultiplexing": (
