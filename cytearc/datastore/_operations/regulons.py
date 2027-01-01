@@ -678,8 +678,12 @@ class _RegulonOperationsMixin(_RegulonOperationsBase):
         group's depth, as Pearson's chi-squared test does. The noise of a cell
         grows with its depth and with the gene's own burstiness, so neither
         groups of few counts nor bursty genes pass for a pattern, and a single
-        cell with many counts never makes a gene vary. The groups may be made
-        from the same counts.
+        cell with many counts never makes a gene vary.
+
+        Groups that are made from the same counts, such as metacells, follow a
+        little of the genes' noise. In cells without any structure, about 1 in
+        100 genes passes among thousands, too few to form a program, and most
+        genes of a panel of a few hundred do.
 
         With many cells, most expressed genes vary a little. The test says that
         a gene differs between groups, not by how much.
