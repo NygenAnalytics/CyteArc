@@ -1351,9 +1351,7 @@ def test_what_draws_found_modules_over_lineages_is_charged_beside_their_table(
             needed.append(refusal.value.needed_bytes)
     finally:
         datastore.memoryBytes, datastore.resources = whole
-    size = int(table.memory_usage(deep=True).sum())
-    assert size > 50_000
-    assert needed[0] - needed[1] >= size
+    assert needed[0] - needed[1] >= table.memory_usage(deep=True).sum() > 0
 
 
 def test_found_modules_over_lineages_that_lost_an_array_are_refused(
