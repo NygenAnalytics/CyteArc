@@ -1125,9 +1125,12 @@ def test_the_table_of_found_modules_holds_what_its_estimate_states(
     )
 
 
-@pytest.mark.parametrize(("every", "n_lineages"), [(1, 2), (10, 5)])
+@pytest.mark.parametrize(
+    ("every", "n_lineages", "pad"),
+    [(1, 2, "0"), (10, 5, "0"), (1, 2, "\N{MATHEMATICAL ITALIC SMALL ALPHA}")],
+)
 def test_the_table_of_found_modules_over_lineages_holds_what_its_estimate_states(
-    tmp_path, every: int, n_lineages: int
+    tmp_path, every: int, n_lineages: int, pad: str
 ) -> None:
     from types import SimpleNamespace
 
@@ -1146,6 +1149,7 @@ def test_the_table_of_found_modules_over_lineages_holds_what_its_estimate_states
         n_bins=1,
         width=15,
         every=every,
+        pad=pad,
     )
     selected = arguments["selected_features"]
     lineages = tuple(f"end {number}" for number in range(n_lineages))
