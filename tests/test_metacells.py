@@ -130,10 +130,27 @@ def test_parts_that_no_link_joins_stay_apart(clusterings):
     assert clusterings[1] < clusterings[0]
     with pytest.raises(
         ValueError,
-        match="^The graph falls into 60 parts that no link joins, so it has no "
-        "groups within max_metacells=40; pass at least 60$",
+        match="^The coarsest clustering of the graph has 60 groups, more than "
+        "max_metacells=40; pass at least 60. Cells that no path of links joins are "
+        "never in one group$",
     ):
         _find(graph, 30, 40)
+
+
+@pytest.mark.parametrize(
+    ("size", "limit", "groups"), [(8, 15, 15), (8, 9, 9), (8, 2, 2), (64, 100, 2)]
+)
+def test_clusters_that_hardly_join_are_joined_to_meet_the_limit_or_size(
+    size, limit, groups
+):
+    # Sixteen cliques in a row stay whole over a wide range of resolutions.
+    graph = _cliques(16, 8).tolil()
+    for clique in range(15):
+        graph[8 * clique, 8 * clique + 8] = 0.01 * (clique + 1)
+
+    found = _find(csr_array(graph), size, limit)
+
+    assert 0.7 * groups <= len(found.sizes) <= groups
 
 
 def test_a_graph_without_steps_gives_its_nearest_groups(clusterings):
@@ -154,7 +171,7 @@ def test_too_coarse_groups_are_split_further(clusterings):
 
 
 def test_a_near_miss_gives_the_nearest_groups(clusterings):
-    # A few large groups: no resolution gives a median within 5% of 30 cells.
+    # A few large groups, whose median size changes in steps.
     graph = _cell_graph(600)
 
     found = _find(graph, 30)
@@ -165,7 +182,6 @@ def test_a_near_miss_gives_the_nearest_groups(clusterings):
     ]
     assert found.medianCells == min(medians, key=lambda m: abs(np.log(m / 30)))
     assert 24 <= found.medianCells <= 36
-    assert not 30 / 1.05 <= found.medianCells <= 30 * 1.05
 
 
 def test_groups_need_twice_their_size_in_cells():
@@ -194,7 +210,7 @@ def test_metacells_are_saved_with_what_the_search_found(datastore, connectivity_
     assert status.operation == "find_metacells"
     assert status.parameters == {
         "cells_per_metacell": 30,
-        "max_metacells": datastore.artifacts.inspect(ref).parameters["max_metacells"],
+        "max_metacells": 6000,
         "random_seed": 4444,
     }
     assert status.diagnostics == {

@@ -10,6 +10,7 @@ from math import exp, log
 
 import numpy as np
 from scipy.sparse import sparray, spmatrix
+from scipy.sparse.csgraph import connected_components
 
 from ..utils.logging import logger
 from ..utils.shutdown import shutdown_checkpoint
@@ -109,6 +110,7 @@ def find_metacells(
     coarse: tuple[float, float] | None = None
     fine: tuple[float, float] | None = None
     last = np.nan
+    stride = 1.0
     for _ in range(_MAX_CLUSTERINGS):
         resolution = exp(step)
         labels = np.asarray(
@@ -142,15 +144,24 @@ def find_metacells(
             # Interpolate between the nearest clusterings on either side.
             share = -coarse[1] / (fine[1] - coarse[1])
             step = coarse[0] + min(max(share, 0.1), 0.9) * (fine[0] - coarse[0])
-        elif error == last > 0:
-            # These are the parts of the graph that no link joins.
-            break
         else:
-            step -= error / _SIZE_POWER
+            if error == last:
+                # The groups stay the same over a range of resolutions. No lower
+                # one joins them if no link does.
+                if error > 0 and n_groups == _linked_parts(graph):
+                    break
+                stride *= 2
+            step -= stride * error / _SIZE_POWER
         last = error
     if found is None:
         raise ValueError(
-            f"The graph falls into {n_groups} parts that no link joins, so it has no "
-            f"groups within max_metacells={max_metacells}; pass at least {n_groups}"
+            f"The coarsest clustering of the graph has {n_groups} groups, more than "
+            f"max_metacells={max_metacells}; pass at least {n_groups}. Cells that no "
+            "path of links joins are never in one group"
         )
     return found
+
+
+def _linked_parts(graph: spmatrix | sparray) -> int:
+    """The number of parts of a graph that no link joins."""
+    return int(connected_components(graph, directed=False, return_labels=False))
