@@ -247,7 +247,7 @@ Four tests ran on the same genes, pseudotime and fate probabilities, those of th
 | Test | Rising genes found | Genes that rise and fall found | Highest share of false calls in a lineage | Calls with the cells shuffled | Time for 3,000 genes on 8 cores |
 | :-- | --: | --: | --: | --: | --: |
 | `method="any_shape"` | 70%, 90% | 67%, 76% | 5%, 4% | 0, 0 | 0.2 s, 0.4 s |
-| `method="correlation"` | 76%, 96% | 61%, 66% | 10%, 24% | 0, 24 | 0.1 s, 0.1 s |
+| `method="correlation"` | 76%, 96% | 61%, 66% | 10%, 24% | 0, 24 | under 0.1 s, 0.1 s |
 | tradeSeq `associationTest` | 42%, 85% | 29%, 68% | 14%, 24% | 0, 20 | 192 s, 209 s |
 | Weighted additive model | 92%, 98% | 79%, 93% | 59%, 76% | 420, 1,286 | 156 s, 215 s |
 
