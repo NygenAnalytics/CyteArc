@@ -478,9 +478,9 @@ The comparison of potency scores in [Methods and limitations](https://docs.nygen
 | Germ cells, mouse | Garcia-Alonso et al. (2022), Nature 607:540-547, doi:10.1038/s41586-022-04918-4, as `garciaalonso_2022_mouse_mouse_germ_cells_5695d556` | CC BY 4.0 |
 | Testis | The Tabula Sapiens Consortium (2024), bioRxiv, doi:10.1101/2024.12.03.626516: the testis cells of `tabula_2022_tabula_sapiens_all_cells_53d208b0`, the release credited as `tabula_sapiens` under "Example datasets" | CC BY 4.0, and the Tabula Sapiens Data Release Policy, as for that example |
 
-## Data that validated the pseudotime gene modules
+## Data that validated the genes and modules along trajectories
 
-`n_clusters="auto"` of `ds.trajectory.aggregation` was compared with other tests and other ways to group genes on these datasets. The repository holds none of them, and neither the tests nor the documentation download them.
+`n_clusters="auto"` of `ds.trajectory.aggregation` was compared with other tests and other ways to group genes on these datasets, and `method="any_shape"` of `ds.trajectory.lineage_markers` with other tests on the pancreas and the small intestine. The repository holds none of them, and neither the tests nor the documentation download them.
 
 | Validation | Source | License or terms |
 | --- | --- | --- |
@@ -488,6 +488,7 @@ The comparison of potency scores in [Methods and limitations](https://docs.nygen
 | Erythroid lineage | Pijuan-Sala et al. (2019), Nature 566:490-495, doi:10.1038/s41586-019-0933-9, as scVelo's `erythroid_lineage.h5ad` (figshare, doi:10.6084/m9.figshare.14465562.v2) | The figshare record states no license |
 | Dentate gyrus | Hochgerner et al. (2018), Nature Neuroscience 21:290-299, doi:10.1038/s41593-017-0056-2, as `data/DentateGyrus/10X43_1.h5ad` of <https://github.com/theislab/scvelo_notebooks> | No license file |
 | Myeloid progenitors | Paul et al. (2015), Cell 163:1663-1677, doi:10.1016/j.cell.2015.11.013, as Scanpy's `paul15.h5` | Scanpy states no license for the file |
+| Small intestine, mouse | Haber et al. (2017), Nature 551:333-339, doi:10.1038/nature24489; GEO GSE92332 (`GSE92332_SalmHelm_UMIcounts.txt.gz`: epithelial cells of healthy mice and of mice infected with *Salmonella* or *Heligmosomoides polygyrus*) | GEO; no license stated |
 
 ## Data that validated LocalMAP
 
