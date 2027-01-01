@@ -377,6 +377,8 @@ def test_the_limit_sets_how_alike_programs_may_be():
     assert 0.85 < most_alike[2] <= 0.95
 
 
+# A module that no gene follows has no average to compare.
+@pytest.mark.filterwarnings("error::RuntimeWarning")
 @pytest.mark.parametrize("unprogrammed", [50, 8])
 def test_members_follow_the_other_genes_of_their_program(unprogrammed):
     # Fifty genes of no program form a module that no gene follows, and eight
@@ -422,6 +424,51 @@ def test_genes_leave_their_program_for_one_that_they_follow_more_closely(shared,
     assert programs["source"].nunique() == count
     sets = programs.groupby("source")["target"].apply(frozenset).tolist()
     assert (frozenset(f"G{index}" for index in follows) in sets) == (count == 3)
+
+
+def test_genes_join_a_small_program_for_what_their_own_leaves_unexplained():
+    # Forty genes follow the large program weakly, and hold a little of what the
+    # genes of the small one share beyond it.
+    rng = np.random.default_rng(2)
+    factors = np.linalg.qr(rng.normal(size=(150, 2)))[0] * np.sqrt(150)
+    shares = np.repeat([[0.8, 0], [0.6, 0.6], [0.35, 0.25]], [3000, 15, 40], axis=0)
+    noise = rng.normal(size=(150, 3055)) * np.sqrt(1 - (shares**2).sum(axis=1))
+    profiles = pd.DataFrame(factors @ shares.T + noise).add_prefix("G")
+
+    programs = gene_programs(profiles, parameters=_DISTINCT)
+
+    large, small = (group for _, group in programs.groupby("source")["target"])
+    assert (
+        {f"G{i}" for i in range(3000, 3015)} < set(small) < set(profiles.columns[3000:])
+    )
+    values = (profiles - profiles.mean()) / profiles.std()
+    average = values[large].mean(axis=1)
+    beyond = values[small].sub(
+        np.outer(average, average @ values[small]) / (average @ average)
+    )
+    beyond /= beyond.std()
+    shared = [
+        beyond[gene].corr(beyond.drop(columns=gene).mean(axis=1)) for gene in small
+    ]
+    # The least that 3,055 genes over 150 samples ask for.
+    assert min(shared) >= np.tanh(4.154 / np.sqrt(147)) - 0.005
+
+
+@pytest.mark.parametrize("seed", [1, 2])
+def test_genes_alike_to_a_program_join_it_when_too_few_for_their_own(seed):
+    # The search groups nine genes that follow the large program with nine weak
+    # ones, so that their average is distinct. The weak ones follow no program,
+    # and without them the nine are too few for one and alike to the large one.
+    rng = np.random.default_rng(seed)
+    factors = np.linalg.qr(rng.normal(size=(200, 2)))[0] * np.sqrt(200)
+    shares = np.repeat([[0.9, 0], [0.87, 0.42], [0, 0.25]], [100, 9, 9], axis=0)
+    noise = rng.normal(size=(200, 118)) * np.sqrt(1 - (shares**2).sum(axis=1))
+    profiles = pd.DataFrame(factors @ shares.T + noise).add_prefix("G")
+
+    programs = gene_programs(profiles, parameters=_DISTINCT)
+
+    assert programs["source"].unique().tolist() == ["P1"]
+    assert set(programs["target"]) == set(profiles.columns[:109])
 
 
 def _profiles_with_pathways(seed):

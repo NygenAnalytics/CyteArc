@@ -272,7 +272,7 @@ def _distinct_programs(
 
     programs = [members(genes) for genes in programs]
     while True:
-        programs = [genes for genes in programs if len(genes) >= parameters.minSize]
+        programs = [genes for genes in programs if len(genes)]
         if len(programs) < 2:
             return programs
         alike = np.corrcoef([unit[:, genes].mean(axis=1) for genes in programs])
