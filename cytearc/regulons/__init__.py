@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     )
     from .programs import (
         GeneProgramParameters as GeneProgramParameters,
+        closest_programs as closest_programs,
+        coexpression_links as coexpression_links,
         gene_programs as gene_programs,
         program_regulators as program_regulators,
         program_scores as program_scores,
@@ -65,6 +67,8 @@ __all__ = [
     "RankingDatabase",
     "binding_cistromes",
     "cistromes_from_motifs",
+    "closest_programs",
+    "coexpression_links",
     "compute_aucell",
     "connection_specificity",
     "gc_content",
@@ -103,6 +107,8 @@ __getattr__, __dir__ = _lazy_facade(
         "RankingDatabase": ".databases",
         "binding_cistromes": ".cistromes",
         "cistromes_from_motifs": ".cistromes",
+        "closest_programs": ".programs",
+        "coexpression_links": ".programs",
         "compute_aucell": "..features.enrichment.aucell",
         "connection_specificity": ".specificity",
         "gc_content": "..features.genomic.sequence",

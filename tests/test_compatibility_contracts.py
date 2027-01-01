@@ -57,6 +57,8 @@ _EXPECTED_REGULON_EXPORTS = (
     "RankingDatabase",
     "binding_cistromes",
     "cistromes_from_motifs",
+    "closest_programs",
+    "coexpression_links",
     "compute_aucell",
     "connection_specificity",
     "gc_content",
