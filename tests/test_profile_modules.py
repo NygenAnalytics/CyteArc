@@ -25,6 +25,18 @@ def test_modules_are_numbered_by_size():
     np.testing.assert_array_equal(modules, np.array([3, 1, 2])[truth])
 
 
+@pytest.mark.parametrize("min_size", [5, 20, 60])
+def test_modules_hold_the_least_number_of_profiles(min_size):
+    shapes = _gradual_shapes(300)
+
+    sizes = np.bincount(find_modules(shapes, 0.95, min_size=min_size))[1:]
+
+    assert sizes.sum() == 300
+    assert sizes.min() >= min_size
+    # Modules are added as long as one fits, so fewer fit of a larger size.
+    assert {5: 12, 20: 7, 60: 3}[min_size] <= len(sizes) <= 300 // min_size
+
+
 @pytest.mark.parametrize("n_features", [150, 600])
 def test_an_order_that_follows_the_features_gives_the_same_modules(n_features):
     shapes = _gradual_shapes(n_features)

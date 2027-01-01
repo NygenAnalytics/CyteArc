@@ -12,7 +12,7 @@ drive it, and overlap tests relate programs to regulons.
 """
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -69,8 +69,8 @@ class GeneProgramParameters:
         seed: Leiden random seed.
         maxProgramCorrelation: The highest Pearson correlation between the
             average profiles of two programs, between 0 and 1. It finds the
-            number of programs from the profiles, in place of the Leiden
-            partition and its ``resolution``, as ``gene_programs`` describes.
+            number of programs from the profiles, as ``gene_programs``
+            describes, and uses neither ``resolution`` nor ``minCorrelation``.
             A lower limit gives fewer, broader programs. None, the default,
             partitions the graph.
     """
@@ -155,15 +155,14 @@ def _least_membership(
 
 
 def _link_graph(
-    unit: np.ndarray, parameters: GeneProgramParameters, block_size: int
+    unit: np.ndarray, k: int, min_correlation: float, block_size: int
 ) -> csr_matrix:
-    """Link each gene to the genes it correlates with most, as a symmetric graph.
+    """Link each gene to the ``k`` genes it correlates with most, as a symmetric graph.
 
     ``unit`` holds standardized profiles, samples by genes, and ``block_size``
     genes are compared with all others at once.
     """
     n_genes = unit.shape[1]
-    k = parameters.nNeighbors
     if n_genes <= k:
         raise ValueError("Programs need more varying genes than nNeighbors")
     block_size = integer_argument(block_size, "block_size", minimum=1)
@@ -176,7 +175,7 @@ def _link_graph(
         block[np.arange(stop - start), np.arange(start, stop)] = -np.inf
         nearest = np.argpartition(-block, k, axis=1)[:, :k]
         values = np.take_along_axis(block, nearest, axis=1)
-        keep = values >= parameters.minCorrelation
+        keep = values >= min_correlation
         rows.append(np.repeat(np.arange(start, stop), k)[keep.reshape(-1)])
         columns.append(nearest.reshape(-1)[keep.reshape(-1)])
         weights.append(values.reshape(-1)[keep.reshape(-1)])
@@ -257,6 +256,7 @@ def _distinct_programs(
     modules = find_modules(
         _leading_coordinates(unit),
         limit,
+        min_size=parameters.minSize,
         order=np.arange(unit.shape[1]),
         nthreads=nthreads,
         description="Finding gene programs",
@@ -306,9 +306,7 @@ def _with_small_programs(
     for genes in programs:
         unexplained[:, genes] = _beyond_the_others(unit[:, genes])
         followed[genes] = _others_correlation(unit[:, genes])
-    links = _link_graph(
-        unexplained, replace(parameters, minCorrelation=least), block_size
-    )
+    links = _link_graph(unexplained, parameters.nNeighbors, least, block_size)
     # The more genes are linked, the more Leiden hides small groups in large ones.
     linked = np.count_nonzero(np.diff(links.indptr)) / len(followed)
     groups = leiden_membership(
@@ -359,8 +357,9 @@ def gene_programs(
     Args:
         profiles: Samples-by-genes expression named by gene, over independent
             samples such as the metacell or pseudobulk profiles of
-            ``ds.regulons.profiles``. Smoothed or overlapping cells share their
-            counts, which inflates every correlation and admits chance
+            ``ds.regulons.profiles``, where ``size_factor="median"`` keeps
+            genes with few counts steady. Smoothed or overlapping cells share
+            their counts, which inflates every correlation and admits chance
             programs. Constant genes are skipped.
         parameters: Discovery settings.
         block_size: Genes whose correlations are computed at once.
@@ -386,16 +385,19 @@ def gene_programs(
 
         unit, varying = _standardize(profiles.to_numpy(dtype=np.float64))
         names = names[varying]
-        graph = _link_graph(unit, parameters, block_size)
+        graph = _link_graph(
+            unit, parameters.nNeighbors, parameters.minCorrelation, block_size
+        )
         labels = leiden_membership(graph, parameters.resolution, parameters.seed)
         groups = [np.flatnonzero(labels == label) for label in np.unique(labels)]
         least = _least_membership(parameters, len(names), len(profiles))
     else:
-        # In the order of their names, so that the order of the columns does
-        # not matter.
-        by_name = np.argsort(names)
-        unit, varying = _standardize(_finite_values(profiles)[:, by_name])
-        names = names[by_name][varying]
+        # In an order that the genes' values set, so that neither the order of
+        # the columns nor the names of the genes matter.
+        values = _finite_values(profiles)
+        order = np.lexsort((names, np.square(values).sum(axis=0), values.sum(axis=0)))
+        unit, varying = _standardize(np.take(values, order, axis=1))
+        names = names[order][varying]
         groups = []
         if len(names) >= parameters.minSize:
             least = _least_membership(parameters, len(names), len(profiles))
@@ -426,11 +428,13 @@ def coexpression_links(
     parameters: GeneProgramParameters = GeneProgramParameters(),
     block_size: int = 2048,
 ) -> pd.DataFrame:
-    """Return the links between genes that ``gene_programs`` partitions.
+    """Return the links between each gene and the genes it correlates with most.
 
     Each gene is linked to the ``nNeighbors`` genes it correlates with most,
     as far as they reach ``minCorrelation``. A gene can have more links, since
-    other genes link to it too.
+    other genes link to it too. ``gene_programs`` partitions these links by
+    default. With ``maxProgramCorrelation`` it finds the programs from the
+    profiles instead, and the links show which of their genes are most alike.
 
     Args:
         profiles: Samples-by-genes expression named by gene, as
@@ -452,7 +456,10 @@ def coexpression_links(
     names = _gene_names(profiles)
     unit, varying = _standardize(_finite_values(profiles))
     names = names[varying]
-    links = triu(_link_graph(unit, parameters, block_size), k=1).tocoo()
+    graph = _link_graph(
+        unit, parameters.nNeighbors, parameters.minCorrelation, block_size
+    )
+    links = triu(graph, k=1).tocoo()
     order = np.lexsort((links.col, links.row, -links.data))
     return pd.DataFrame(
         {

@@ -397,6 +397,7 @@ def find_modules(
     shapes: np.ndarray,
     max_correlation: float,
     *,
+    min_size: int = _MODULE_FEATURES,
     order: np.ndarray | None = None,
     nthreads: int = 1,
     description: str | None = None,
@@ -407,8 +408,9 @@ def find_modules(
     From one module, modules are added one at a time, each where it lowers the
     profiles' scatter about their modules' averages most among the places
     where it fits: no two averages then correlate above ``max_correlation``,
-    and every module holds at least 2% of the profiles, five at least. The
-    search ends when no further module fits. There are at most 50.
+    and every module holds at least 2% of the profiles, and no fewer than five
+    or ``min_size``. The search ends when no further module fits. There are at
+    most 50.
 
     Which modules a search finds depends on the profiles that it starts from,
     so 15 starts search on their own. The modules of the one that agrees best
@@ -423,9 +425,9 @@ def find_modules(
             returns them, or other coordinates of them that add up to zero.
         max_correlation: The highest Pearson correlation between the averages
             of two modules, between 0 and 1.
-        order: The rows in an order that does not depend on theirs, such as
-            that of the features' names, from which the starts draw. The
-            order of the profiles' values when omitted.
+        min_size: The fewest profiles of a module.
+        order: The rows in an order that does not depend on theirs, from which
+            the starts draw. The order of the profiles' values when omitted.
         nthreads: The threads that compare profiles.
         description: What a progress bar over the starts says. Omitted, there
             is none.
@@ -436,7 +438,7 @@ def find_modules(
     # Up to this many profiles, each is a group of its own, so that every
     # start would be the same.
     n_starts = _STARTS if len(shapes) > _SEED_GROUPS else 1
-    least = max(_MODULE_FEATURES, _MODULE_SHARE * len(shapes))
+    least = max(_MODULE_FEATURES, min_size, _MODULE_SHARE * len(shapes))
     if order is None:
         order = np.lexsort(shapes.T)
     starts: Iterable[int] = range(n_starts)

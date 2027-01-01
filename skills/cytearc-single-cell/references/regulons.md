@@ -47,8 +47,8 @@ gene programs. Docs: <https://docs.nygen.io/CyteArc/tutorials/regulons>,
   profiles=rna)` runs cisTarget on each program and correlates each factor's expression with it. Rows come sorted by membership, so `head(200)` keeps the genes that follow a large program most closely, which name known factors more often than all its genes.
   `set_overlaps(programs, regulons, genes)` relates programs to regulons.
   `closest_programs(rna, programs, candidates=genes)` gives the program that every measured gene follows most closely (`closest_program`, `correlation`), also for genes that the programs were found without, and a `status` that says why a gene is in none: `constant`, `not_candidate`, `weak`, or `missed` (it follows one closely enough, but the search left it out).
-  `coexpression_links(rna[genes])` gives the gene pairs that `gene_programs` groups, for a network plot. Pass both the `parameters` that `gene_programs` was given. Without `maxProgramCorrelation`, `gene_programs` splits
-  its gene graph with Leiden's default backend (`"cytearc"`), so programs from earlier releases,
+  `coexpression_links(rna[genes])` links each gene to the genes it correlates with most, for a network plot. Pass both the `parameters` that `gene_programs` was given. Without `maxProgramCorrelation`, `gene_programs` splits
+  these links with Leiden's default backend (`"cytearc"`), so programs from earlier releases,
   whose default was `"igraph"`, can differ from new ones.
 - Region-to-gene links: `link_regions_to_genes(peak_ids, read_gene_annotation(gtf), upstream=...,
   downstream=..., anchor="tss" or "gene_body")` gives candidate pairs, which
