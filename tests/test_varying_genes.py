@@ -514,6 +514,13 @@ def test_genes_that_share_a_name_are_left_out(simulated, tmp_path):
     assert table["gene"].tolist() == [n for n in names if n != names[3]]
     assert table.index.tolist() == list(range(len(names) - 2))
     assert table["gene"].tolist() == store.regulons.profiles("group").columns.tolist()
+    # Nor do the two genes count among those that the p-values are adjusted for.
+    assert (counts[:, [3, 1400]] > 0).mean(axis=0).min() > 0.01
+    tested = table["p_value"].notna()
+    np.testing.assert_allclose(
+        table["adjusted_p_value"][tested],
+        false_discovery_control(table["p_value"][tested]),
+    )
 
 
 def test_cells_without_counts_change_nothing(simulated, table, tmp_path):
