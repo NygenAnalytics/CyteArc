@@ -713,9 +713,10 @@ def test_sizes_are_those_of_the_profiles_without_the_noise_of_each_bin():
     centers = profiles.mean(1, keepdims=True)
     drawn = centers + patterns / (patterns + noise) * (profiles - centers)
     sizes = np.log2(drawn.max(1) / drawn.min(1))
+    # With the same noise in every bin, half of the errors would be above 0.006.
     errors = np.abs(changes.log2_fold_change[:, 0] - sizes)
-    assert np.median(errors) < 0.02
-    assert np.quantile(errors, 0.95) < 0.2
+    assert np.median(errors) < 0.003
+    assert np.quantile(errors, 0.95) < 0.1
     # So they are close to the changes that the features have.
     found = [np.median(part) for part in np.split(sizes, [200, 300])]
     np.testing.assert_allclose(found, np.log2([1.0, 4.0, 6.0]), atol=0.25)
@@ -774,6 +775,25 @@ def test_log_transformed_profiles_have_differences_as_sizes():
     spans = np.ptp(noise.profiles, axis=2) / np.log(2.0)
     shares = changes.log2_fold_change / spans
     assert ((shares > 0.8) & (shares < 1.0)).all()
+
+
+def test_a_profile_that_falls_below_zero_has_no_size():
+    # Residuals of features with ever higher means, of which noise takes some
+    # below zero in a bin, though not in a profile without that noise.
+    rng = np.random.default_rng(25)
+    time, _, fates = _branching(1500, (1.0,))
+    values = rng.normal(np.linspace(0.02, 0.6, 300)[:, np.newaxis], 1.0, (300, 1500))
+    weights = lineage_weights(time, fates, np.array([0]), 50, 2.0)
+    noise = _noise(values, weights)
+
+    changes = lineage_profile_changes(
+        noise, weights, tested=np.ones((300, 1), dtype=bool), log_transform=False
+    )
+
+    below = noise.profiles.min(axis=2) < 0.0
+    assert 50 < below.sum() < 250
+    np.testing.assert_array_equal(np.isnan(changes.log2_fold_change), below)
+    assert np.isfinite(changes.p_value).all()
 
 
 def test_p_values_are_adjusted_within_each_lineage_over_its_tested_features():
