@@ -407,7 +407,7 @@
   "tests/test_regulons_grn.py": 3.7,
   "tests/test_regulons_links.py": 0.4,
   "tests/test_regulons_motif_rankings.py": 2.7,
-  "tests/test_regulons_programs.py": 55.4,
+  "tests/test_regulons_programs.py": 66.9,
   "tests/test_regulons_pruning.py": 0.4,
   "tests/test_renorm_subset.py": 0.6,
   "tests/test_repack_zarr.py": 40.9,
