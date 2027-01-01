@@ -374,6 +374,9 @@ Treat every regulon as a hypothesis about regulation, not as evidence of binding
   them onto your peaks.
 - Region-to-gene links need RNA and ATAC from the same cells. Links from metacells are
   associations, so report them as candidate enhancers.
+- Choose the genes of gene programs with `regulons.varying_genes`, which keeps every gene that
+  differs between metacells more than noise explains. With many cells most expressed genes pass,
+  so read its result as "differs", not as "differs much".
 - Gene programs group genes that co-vary across metacells. Build them from independent samples
   (metacells or pseudobulk), never from smoothed cells, whose shared counts inflate correlations;
   the membership threshold screens chance groupings but is not a calibrated test of a program.

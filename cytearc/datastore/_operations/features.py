@@ -3352,6 +3352,65 @@ class _FeatureOperationsMixin(_FeatureOperationsBase):
         self._refresh_workspace_group()
         logger.info(f"Removed the interrupted assay {assay_label!r}")
 
+    def _bulk_group_labels(
+        self,
+        source: ArtifactRef | str,
+        expected_selection: ArtifactRef | None,
+        live_idx: NDArray[np.int64] | None,
+    ) -> tuple[
+        NDArray[Any] | pd.Categorical,
+        ArtifactRef | None,
+        NDArray[np.int64],
+        NDArray[np.bool_],
+    ]:
+        """Read the cells of a grouping, for ``compare.compute_bulk`` and what reads groups as it does.
+
+        Returns:
+            The cells' labels, their selection, or None for the cells of the
+            live ``I`` column, the cells, and which of them have a label.
+        """
+        # A metadata grouping without a selection reads the cells of the
+        # live I column, live_idx, without a snapshot, so compare.compute_bulk
+        # writes nothing. A categorical column is read as its cells' codes,
+        # which the bulk columns compare by code.
+        if isinstance(source, str):
+            grouping: ArtifactRef | CellField = CellField(source)
+        elif isinstance(source, ArtifactRef):
+            grouping = source
+        else:
+            raise TypeError("groups must be an ArtifactRef or column name")
+        if live_idx is not None and isinstance(source, str):
+            labels = read_metadata_label_rows(self.cells, source, live_idx)
+            if not isinstance(labels, pd.Categorical):
+                labels = np.asarray(labels)
+            missing = read_metadata_missing_rows(self.cells, source, live_idx)
+            valid = valid_category_mask(labels, missing_mask=missing)
+            return labels, None, live_idx, valid
+        resolved = resolve_grouping(
+            self.zw,
+            self.cells,
+            grouping,
+            cell_selection=expected_selection,
+            categorical=True,
+        )
+        valid = valid_category_mask(
+            resolved.labels,
+            missing_mask=resolved.missing_mask,
+        )
+        if live_idx is not None:
+            # An artifact sub-grouping of the live cells is read over its
+            # own cells, which must hold them.
+            rows = np.searchsorted(resolved.cell_idx, live_idx)
+            if bool((rows >= len(resolved.cell_idx)).any()) or not np.array_equal(
+                resolved.cell_idx[rows], live_idx
+            ):
+                raise ValueError(
+                    "The cells of the live I column must be a subset of the "
+                    "artifact cell selection; pass cell_selection"
+                )
+            return np.asarray(resolved.labels)[rows], None, live_idx, valid[rows]
+        return resolved.labels, resolved.cell_selection, resolved.cell_idx, valid
+
     @validation_scoped
     def _compare_compute_bulk(
         self,
@@ -3455,58 +3514,6 @@ class _FeatureOperationsMixin(_FeatureOperationsBase):
             remove_empty_columns, "remove_empty_columns"
         )
 
-        def resolve_groups(
-            source: ArtifactRef | str,
-            expected_selection: ArtifactRef | None,
-            live_idx: NDArray[np.int64] | None,
-        ) -> tuple[
-            NDArray[Any] | pd.Categorical,
-            ArtifactRef | None,
-            NDArray[np.int64],
-            NDArray[np.bool_],
-        ]:
-            # A metadata grouping without a selection reads the cells of the
-            # live I column, live_idx, without a snapshot, so compare.compute_bulk
-            # writes nothing. A categorical column is read as its cells' codes,
-            # which the bulk columns compare by code.
-            if isinstance(source, str):
-                grouping: ArtifactRef | CellField = CellField(source)
-            elif isinstance(source, ArtifactRef):
-                grouping = source
-            else:
-                raise TypeError("groups must be an ArtifactRef or column name")
-            if live_idx is not None and isinstance(source, str):
-                labels = read_metadata_label_rows(self.cells, source, live_idx)
-                if not isinstance(labels, pd.Categorical):
-                    labels = np.asarray(labels)
-                missing = read_metadata_missing_rows(self.cells, source, live_idx)
-                valid = valid_category_mask(labels, missing_mask=missing)
-                return labels, None, live_idx, valid
-            resolved = resolve_grouping(
-                self.zw,
-                self.cells,
-                grouping,
-                cell_selection=expected_selection,
-                categorical=True,
-            )
-            valid = valid_category_mask(
-                resolved.labels,
-                missing_mask=resolved.missing_mask,
-            )
-            if live_idx is not None:
-                # An artifact sub-grouping of the live cells is read over its
-                # own cells, which must hold them.
-                rows = np.searchsorted(resolved.cell_idx, live_idx)
-                if bool((rows >= len(resolved.cell_idx)).any()) or not np.array_equal(
-                    resolved.cell_idx[rows], live_idx
-                ):
-                    raise ValueError(
-                        "The cells of the live I column must be a subset of the "
-                        "artifact cell selection; pass cell_selection"
-                    )
-                return np.asarray(resolved.labels)[rows], None, live_idx, valid[rows]
-            return resolved.labels, resolved.cell_selection, resolved.cell_idx, valid
-
         from ...features.aggregation import (
             aggregate_bulk_profiles,
             bulk_column_rows,
@@ -3535,7 +3542,7 @@ class _FeatureOperationsMixin(_FeatureOperationsBase):
             if isinstance(groups, str) and cell_selection is None
             else None
         )
-        group_values, resolved_selection, active_idx, labeled = resolve_groups(
+        group_values, resolved_selection, active_idx, labeled = self._bulk_group_labels(
             groups,
             cell_selection,
             live_idx,
@@ -3546,7 +3553,7 @@ class _FeatureOperationsMixin(_FeatureOperationsBase):
         if secondary_groups is not None:
             # Sub-groups are read over the cells of the primary groups'
             # selection, in the same order.
-            sec_group_values, _selection, _cells, sec_valid = resolve_groups(
+            sec_group_values, _selection, _cells, sec_valid = self._bulk_group_labels(
                 secondary_groups, resolved_selection, live_idx
             )
             secondary = (sec_group_values, _held_labels(sec_group_values, sec_valid))

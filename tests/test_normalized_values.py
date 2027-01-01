@@ -159,6 +159,11 @@ _REFUSALS = {
         ),
         "Pseudobulk sums needs counts.*Use aggr_type='mean'",
     ),
+    "varying genes": (
+        lambda s, store: store.regulons.varying_genes("group", cell_selection=s.cells),
+        "Testing which genes vary needs counts: the noise of a cell follows from "
+        "its counts.*Store the raw counts as an assay",
+    ),
     "Pearson residuals": (
         lambda s, store: _normed(store, PearsonResidualNormalizer()),
         "Pearson residuals needs counts",

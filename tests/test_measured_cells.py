@@ -511,6 +511,18 @@ _ENTRIES = (
         _SELECTION_KEYWORD,
     ),
     _Entry(
+        "regulons.varying_genes",
+        "RNA",
+        lambda s, m: s.regulons.varying_genes(m.refs["labels_all"]),
+        lambda s, m: (
+            s.regulons.varying_genes(m.refs["labels_measured"]),
+            s.regulons.varying_genes(
+                m.refs["labels_all"], cell_selection=m.refs["measured_RNA"]
+            ),
+        ),
+        _SELECTION_KEYWORD,
+    ),
+    _Entry(
         "run_statistical_testing",
         "RNA",
         lambda s, m: s.compare.test(["RNA0"], m.refs["labels_all"]),
@@ -4445,6 +4457,33 @@ _GRN: dict[str, Any] = {
 def _links(store: DataStore, ref: ArtifactRef) -> pd.DataFrame:
     links = store.regulons.load_grn(ref).adjacencies
     return links.sort_values(["TF", "target"]).reset_index(drop=True)
+
+
+def test_varying_genes_leave_out_genes_that_a_source_of_their_cells_did_not_measure(
+    rna_sources,
+) -> None:
+    def tested(name: str = "merged") -> pd.DataFrame:
+        store = rna_sources.open(name)
+        # Each source's cells form two groups, by their names.
+        ids = store.cells.fetch_all("ids").astype(str)
+        half = np.char.add(
+            np.char.partition(ids, "__")[:, 0],
+            np.array([str(sum(map(ord, cell)) % 2) for cell in ids]),
+        )
+        store.cells.insert("half", by_cell_id(store.cells, half), overwrite=True)
+        return store.regulons.varying_genes("half")
+
+    with pytest.warns(UserWarning) as caught:
+        table = tested()
+    (message,) = _left_out(caught)
+    assert message.startswith(
+        "regulons.varying_genes leaves out 40 genes that some source of the cells "
+        "that it reads did not measure"
+    )
+    assert table["gene"].tolist() == _RNA_SHARED
+    # The totals hold no counts of the genes left out, so the shared genes'
+    # p-values are those of the intersection merge.
+    pd.testing.assert_frame_equal(table, tested("intersection"), rtol=1e-9)
 
 
 def test_grn_leaves_out_genes_that_a_source_of_their_cells_did_not_measure(

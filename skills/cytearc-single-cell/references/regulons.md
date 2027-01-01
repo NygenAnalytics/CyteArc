@@ -41,6 +41,7 @@ gene programs. Docs: <https://docs.nygen.io/CyteArc/tutorials/regulons>,
   a cisTarget `.tbl` uses its own IDs (`jaspar__MA0080.6`) and gives an empty table for JASPAR
   scans. `binding_cistromes({"SPI1": "peaks.narrowPeak"}, peak_ids)` for CUT&RUN/ChIP peaks.
 - Metacells: `ds.clusters.metacells(graph)` groups similar cells, about 30 in each, by searching for the Leiden resolution that gives that size, with at most `max_metacells` groups; `ds.artifacts.inspect(metacells).diagnostics` gives the `resolution`, the number of `metacells` and `medianCells`. `ds.regulons.profiles(metacells, from_assay=...)` gives metacells x features log counts, genes named by name and peaks by id. `size_factor="median"` adds one count at the metacells' median depth before the logarithm, which suits small groups, where the default, log counts per million, makes genes with few counts jump between zero and a high value.
+- Genes for programs: `ds.regulons.varying_genes(metacells)` tests every gene found in 1% of the cells (`min_cell_fraction`) for differing between metacells more than noise explains, at a false discovery rate of 1% (`fdr`), and returns `gene`, `cell_fraction`, `p_value`, `adjusted_p_value` and `varies`. Lower `min_cell_fraction` below the share of a rare cell type to keep its markers. In panels of a few hundred genes, metacells follow the genes' noise and nearly every gene passes.
 - Gene programs: `gene_programs(rna[genes])`; `program_regulators(programs, database, annotations,
   profiles=rna)` runs cisTarget on each program and correlates each factor's expression with it;
   `set_overlaps(programs, regulons, genes)` relates programs to regulons.
@@ -102,9 +103,8 @@ spi1 = ds.scores.chromvar(binding, cells, from_assay="ATAC", features=peaks,
 metacells = ds.clusters.metacells(run["connectivity_map"])  # about 30 cells each
 rna = ds.regulons.profiles(metacells, from_assay="RNA", size_factor="median")
 atac = ds.regulons.profiles(metacells, from_assay="ATAC", size_factor="median")
-names = np.asarray(ds.RNA.feats.fetch_all("names")).astype(str)
-variable = np.asarray(run.features.fetch_all("highly_variable_features"), dtype=bool)
-genes = [gene for gene in names[variable] if gene in rna.columns]
+varying = ds.regulons.varying_genes(metacells, from_assay="RNA")
+genes = varying.loc[varying["varies"], "gene"]
 programs = rg.gene_programs(rna[genes])
 program_tfs = rg.program_regulators(programs, database, annotations, profiles=rna)
 
@@ -112,7 +112,10 @@ annotation = rg.read_gene_annotation("gencode.v32.primary_assembly.annotation.gt
                                      gene_types={"protein_coding"})
 candidates = rg.link_regions_to_genes(peak_ids, annotation, upstream=150_000,
                                       downstream=150_000, anchor="gene_body")
-links = rg.region_gene_links(atac, rna, candidates[candidates["gene"].isin(genes)], nthreads=8)
+# One model per gene, so link the variable genes first.
+names = np.asarray(ds.RNA.feats.fetch_all("names")).astype(str)
+variable = names[np.asarray(run.features.fetch_all("highly_variable_features"), dtype=bool)]
+links = rg.region_gene_links(atac, rna, candidates[candidates["gene"].isin(variable)], nthreads=8)
 ```
 
 ## Pitfalls
