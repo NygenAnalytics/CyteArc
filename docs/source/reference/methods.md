@@ -238,7 +238,7 @@ Along the lineages of a fate map, each cell counts in every lineage by its fate 
 
 The p-values are adjusted within each lineage, so a lineage's results don't depend on which others are requested. A gene that changes before the lineages part changes along each lineage that shares that stretch.
 
-`log2_fold_change` is the log2 ratio of the highest to the lowest point of the profile, after the profile is drawn toward its mean by the share of its variance that noise explains. The plain ratio is large or infinite for rarely seen genes that don't change. On simulated counts of 5,000 cells, sizes followed the true ones with a rank correlation of 0.94, against 0.46 for the plain ratio, and 95% of the genes that don't change had a size of about 1 or less.
+`log2_fold_change` is the log2 ratio of the highest to the lowest point of the profile, after the profile is drawn toward its mean by the share of its variance that noise explains. The plain ratio is large or infinite for rarely seen genes that don't change. On simulated counts of 5,000 cells, sizes followed the true ones with a rank correlation of 0.95, against 0.46 for the plain ratio. Of the genes that don't change, 95% had a size of about 1 or less, and the plain ratio was infinite for a quarter of them.
 
 ### Comparison with other tests
 
