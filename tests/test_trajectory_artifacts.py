@@ -751,9 +751,9 @@ def _feature_payload(
         )
         names_stored = AGGREGATION_PAYLOAD
         if kind == "found_aggregation":
-            # The features without a profile were not tested for a change.
+            # The features with a profile change, and the others were not tested.
             for name in CHANGE_STATISTICS:
-                values = np.where(valid, 0.5, np.nan)
+                values = np.where(valid, 0.005, np.nan)
                 if name == "mean_expression":
                     values = np.where(valid, 0.5, 0.0)
                 group.create_array(
