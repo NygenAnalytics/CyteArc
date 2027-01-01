@@ -18,6 +18,7 @@ from cytearc.trajectory.curves import (
     projection_scratch_bytes,
     smooth_against_progress,
 )
+from tests.perturbation_helpers import python_kernel
 
 
 def _helix(t: np.ndarray) -> np.ndarray:
@@ -321,7 +322,7 @@ def test_accumulate_rank_bins_agrees_with_its_python_source():
     ranks[:4] = 1.0
     ordering = rng.uniform(size=30)
     outputs = []
-    for kernel in (_accumulate_rank_bins, _accumulate_rank_bins.py_func):
+    for kernel in (_accumulate_rank_bins, python_kernel(_accumulate_rank_bins)):
         mass = np.zeros((3, 8))
         rank_sums = np.zeros((3, 8))
         ordering_sums = np.zeros((3, 8))
@@ -368,7 +369,7 @@ def test_projection_kernel_matches_its_python_source_and_a_dense_search():
     inverse[lengths > 0] = 1.0 / lengths[lengths > 0]
     arguments = (rows, points[:-1].copy(), vectors, inverse, progress)
     compiled = _project_rows(*arguments)
-    python = _project_rows.py_func(*arguments)
+    python = python_kernel(_project_rows)(*arguments)
     np.testing.assert_allclose(compiled[0], python[0], atol=1e-12)
     np.testing.assert_allclose(compiled[1], python[1], atol=1e-12)
     # No point sampled densely along the polyline lies nearer than reported.

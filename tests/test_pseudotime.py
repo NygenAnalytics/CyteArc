@@ -29,6 +29,7 @@ from cytearc.trajectory.parameters import AGGREGATION_ANN_DEFAULTS
 from cytearc.trajectory.results import PseudotimeMarkerResult
 from tests.storage_helpers import by_cell_id, graph_rows
 from tests.memory_helpers import held_within_charge
+from tests.perturbation_helpers import use_python_kernels
 
 
 def _metadata_values(table):
@@ -1665,14 +1666,24 @@ def _every_distance_neighbors(monkeypatch, profiles, n_neighbors, **options):
         return nearest_feature_profiles(profiles, n_neighbors, **options)
 
 
+# The small case runs the search as Python, whose lines coverage sees.
 @pytest.mark.parametrize("space", ["l2", "ip", "cosine"])
 @pytest.mark.parametrize(
-    ("n_profiles", "n_bins", "n_neighbors", "nthreads"),
-    [(600, 50, 11, 4), (300, 2, 1, 1), (200, 7, 30, 3)],
+    ("n_profiles", "n_bins", "n_neighbors", "nthreads", "source"),
+    [
+        (600, 50, 11, 4, "jit"),
+        (300, 2, 1, 1, "jit"),
+        (200, 7, 30, 3, "jit"),
+        (40, 6, 2, 2, "python"),
+    ],
 )
 def test_nearest_feature_profiles_rank_candidates_from_blas_as_every_sum_ranks_them(
-    monkeypatch, space, n_profiles, n_bins, n_neighbors, nthreads
+    monkeypatch, space, n_profiles, n_bins, n_neighbors, nthreads, source
 ):
+    from cytearc.trajectory import feature_dynamics
+
+    if source == "python":
+        use_python_kernels(monkeypatch, feature_dynamics)
     profiles = np.random.default_rng(n_bins).normal(size=(n_profiles, n_bins))
 
     neighbors = nearest_feature_profiles(
@@ -1716,14 +1727,27 @@ def test_nearest_feature_profiles_keep_the_earliest_of_more_equal_profiles_than_
     )
 
 
-# Over 8,000 bins, the rounding of each sum grows with the bins.
+# Over 8,000 bins, the rounding of each sum grows with the bins. The small cases
+# run the search as Python.
 @pytest.mark.parametrize(
-    ("space", "n_profiles", "n_bins"),
-    [("l2", 300, 50), ("l2", 100, 8000), ("ip", 300, 50), ("cosine", 300, 50)],
+    ("space", "n_profiles", "n_bins", "source"),
+    [
+        ("l2", 300, 50, "jit"),
+        ("l2", 100, 8000, "jit"),
+        ("ip", 300, 50, "jit"),
+        ("cosine", 300, 50, "jit"),
+        ("l2", 40, 6, "python"),
+        ("ip", 40, 6, "python"),
+        ("cosine", 40, 6, "python"),
+    ],
 )
 def test_nearest_feature_profiles_rank_every_profile_that_blas_rounding_could_leave_out(
-    monkeypatch, space, n_profiles, n_bins
+    monkeypatch, space, n_profiles, n_bins, source
 ):
+    from cytearc.trajectory import feature_dynamics
+
+    if source == "python":
+        use_python_kernels(monkeypatch, feature_dynamics)
     # Rows of mean 2**26 put each squared norm near 2**52 times the bins,
     # where floats lie 32 apart for 50 bins and 4,096 for 8,000, farther than
     # the distances between the profiles, about a sixth of the bins, and than
