@@ -791,8 +791,18 @@ def _feature_payload(
 
 _FEATURE_CHECKS = {
     "markers": (marker_payload_is_valid, marker_check_bytes),
-    "aggregation": (aggregation_payload_is_valid, aggregation_check_bytes),
-    "found_aggregation": (aggregation_payload_is_valid, aggregation_check_bytes),
+    "aggregation": (
+        aggregation_payload_is_valid,
+        lambda group, n_selected: aggregation_check_bytes(
+            group, AGGREGATION_PAYLOAD, n_selected=n_selected
+        ),
+    ),
+    "found_aggregation": (
+        aggregation_payload_is_valid,
+        lambda group, n_selected: aggregation_check_bytes(
+            group, FOUND_AGGREGATION_PAYLOAD, n_selected=n_selected
+        ),
+    ),
     "lineage_markers": (
         lineage_marker_payload_is_valid,
         lambda group, n_selected: lineage_statistics_check_bytes(
@@ -817,10 +827,10 @@ _FEATURE_LOADS = {
         group, n_selected=n_selected
     ),
     "aggregation": lambda group, n_selected: aggregation_load_bytes(
-        group, n_selected=n_selected
+        group, AGGREGATION_PAYLOAD, n_selected=n_selected
     ),
     "found_aggregation": lambda group, n_selected: aggregation_load_bytes(
-        group, n_selected=n_selected
+        group, FOUND_AGGREGATION_PAYLOAD, n_selected=n_selected
     ),
     "lineage_markers": lambda group, n_selected: lineage_statistics_load_bytes(
         group, LINEAGE_MARKER_PAYLOAD, n_selected=n_selected, n_lineages=3
@@ -992,7 +1002,8 @@ def test_the_table_of_found_modules_holds_what_its_estimate_states(
 
     complete, held = _traced_check(built, group, {})
     assert complete
-    expected = aggregation_table_bytes(group, n_selected=len(selected))
+    names = FOUND_AGGREGATION_PAYLOAD
+    expected = aggregation_table_bytes(group, names, n_selected=len(selected))
     assert held_within_charge(held, expected)
     assert expected < 3 * held
     # A loader builds the table beside what it keeps of the valid features:
@@ -1008,7 +1019,7 @@ def test_the_table_of_found_modules_holds_what_its_estimate_states(
         )
     )
     assert held_within_charge(
-        held + kept, aggregation_load_bytes(group, n_selected=len(selected))
+        held + kept, aggregation_load_bytes(group, names, n_selected=len(selected))
     )
 
 

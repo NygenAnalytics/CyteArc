@@ -2578,9 +2578,13 @@ def test_found_modules_saved_without_their_statistics_are_computed_anew(
     group = artifact_group(copied.zw, saved)
     del group[CHANGE_STATISTICS[0]]
     # One that lost a single array is damaged, whatever version saved it.
-    with pytest.raises(ValueError, match="payload") as damaged:
-        copied.trajectory.load_aggregation(saved)
-    assert "earlier version" not in str(damaged.value)
+    for use in (
+        lambda: copied.trajectory.load_aggregation(saved),
+        lambda: copied.plots.pseudotime_heatmap(aggregation=saved, show=False),
+    ):
+        with pytest.raises(ValueError, match="payload") as damaged:
+            use()
+        assert "earlier version" not in str(damaged.value)
     for name in CHANGE_STATISTICS[1:]:
         del group[name]
     group.attrs["payload_fingerprint"] = fingerprint_stored_arrays(

@@ -497,6 +497,51 @@ def test_a_feature_analysis_computed_anew_is_not_refused_once_it_has_computed(
         assert result.kind == kind and result not in saved
 
 
+def test_saved_feature_analyses_load_without_looking_for_arrays_that_they_lack(
+    datastore,
+    pseudotime_scoring,
+    pseudotime_markers,
+    pseudotime_aggregation,
+    detected_features,
+    lineage_markers,
+    lineage_drivers,
+    lineage_aggregation,
+    monkeypatch,
+) -> None:
+    # Looking up an array that a Zarr group lacks reads the store in vain, and
+    # the error keeps the arrays of each caller until the garbage collector runs.
+    lookup = zarr.Group.__getitem__
+    lacking: list[str] = []
+
+    def recorded(group: zarr.Group, path: str) -> Any:
+        try:
+            return lookup(group, path)
+        except KeyError:
+            lacking.append(path)
+            raise
+
+    monkeypatch.setattr(zarr.Group, "__getitem__", recorded)
+    trajectory = datastore.trajectory
+    trajectory.load_markers(pseudotime_markers)
+    trajectory.load_aggregation(pseudotime_aggregation)
+    trajectory.load_lineage_markers(lineage_markers)
+    trajectory.load_drivers(lineage_drivers)
+    trajectory.load_lineage_aggregation(lineage_aggregation)
+    datastore.plots.pseudotime_heatmap(
+        aggregation=pseudotime_aggregation, show=False
+    ).close()
+    reused = trajectory.aggregation(
+        pseudotime_scoring,
+        features=detected_features,
+        n_clusters=15,
+        window_size=50,
+        chunk_size=10,
+    )
+
+    assert reused == pseudotime_aggregation
+    assert lacking == []
+
+
 def _artifacts_of(datastore: Any, kind: str) -> list[ArtifactRef]:
     from cytearc.storage.artifacts import list_artifacts
 

@@ -5551,13 +5551,13 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         input_names: frozenset[str],
         validate_parameters: Callable[[Mapping[str, Any]], dict[str, Any]],
         work: str,
-        load_bytes: Callable[[Any, int, int], int],
+        load_bytes: Callable[[Any, Mapping[str, Any], int, int], int],
         cell_bytes: int = _PSEUDOTIME_CELL_BYTES,
     ) -> _PseudotimeFeatureRecord:
         """Validate a saved pseudotime feature analysis's record and load its pseudotime.
 
-        ``load_bytes(group, n_selected, n_cells)`` is what checking and
-        loading the saved payload holds, and what the caller does with it,
+        ``load_bytes(group, parameters, n_selected, n_cells)`` is what checking
+        and loading the saved payload holds, and what the caller does with it,
         once the pseudotime is loaded, beside the positions of the selected
         features and ``cell_bytes`` for each of the ``n_cells`` cells of the
         pseudotime's graph; the check of that graph names it, as the saved
@@ -5581,7 +5581,7 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             later_bytes=lambda cells, _load: (
                 positions
                 + cell_bytes * cells
-                + load_bytes(group, len(head.feature_indices), cells)
+                + load_bytes(group, head.parameters, len(head.feature_indices), cells)
             ),
             later_item=_saved_table_item(len(head.feature_indices)),
             work=work,
@@ -5802,8 +5802,8 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
             input_names=_MARKER_INPUTS,
             validate_parameters=_validate_marker_parameters,
             work="Loading pseudotime markers",
-            load_bytes=lambda group, n_selected, _n_cells: _marker_load_bytes_impl(
-                group, n_selected=n_selected
+            load_bytes=lambda group, _parameters, n_selected, _n_cells: (
+                _marker_load_bytes_impl(group, n_selected=n_selected)
             ),
         )
         group = record.group
@@ -6124,7 +6124,9 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
                 + cell_indices.nbytes
                 + feature_indices.nbytes,
                 check_bytes=lambda group: _aggregation_check_bytes_impl(
-                    group, n_selected=len(feature_indices)
+                    group,
+                    _aggregation_payload(n_clusters),
+                    n_selected=len(feature_indices),
                 ),
                 check=lambda group: _aggregation_payload_is_valid(
                     group,
@@ -6261,13 +6263,16 @@ class _TrajectoryFeatureOperationsMixin(_TrajectoryFeatureOperationsBase):
         refusals.
         """
 
-        def load_bytes(group: Any, n_selected: int, n_cells: int) -> int:
-            loading = _aggregation_load_bytes_impl(group, n_selected=n_selected)
+        def load_bytes(
+            group: Any, parameters: Mapping[str, Any], n_selected: int, n_cells: int
+        ) -> int:
+            names = _aggregation_payload(parameters["n_clusters"])
+            loading = _aggregation_load_bytes_impl(group, names, n_selected=n_selected)
             if drawing_bytes is None:
                 return loading
             n_bins, label_bytes = _stored_profile_sizes_impl(group)
             drawing = drawing_bytes(n_selected, n_bins, label_bytes, n_cells)
-            table = _aggregation_table_bytes_impl(group, n_selected=n_selected)
+            table = _aggregation_table_bytes_impl(group, names, n_selected=n_selected)
             return max(loading, drawing + table)
 
         record = self._load_pseudotime_feature_record(

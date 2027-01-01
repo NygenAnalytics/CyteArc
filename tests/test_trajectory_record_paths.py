@@ -2082,7 +2082,17 @@ def test_aggregation_payload_of_found_modules_numbers_them_without_a_gap(
         # A tested one has both p-values, which are probabilities, and a peak.
         (2, {"p_value_adjusted": np.nan}, False),
         (2, {"p_value_adjusted": 5e-5}, False),
-        (2, {"p_value_adjusted": 1.5}, False),
+        (
+            1,
+            {
+                "mean_expression": 0.3,
+                "p_value": 0.5,
+                "p_value_adjusted": 1.5,
+                "log2_fold_change": 0.0,
+                "peak_pseudotime": 0.5,
+            },
+            False,
+        ),
         (2, {"p_value": -1e-4}, False),
         (2, {"peak_pseudotime": np.nan}, False),
         (2, {"peak_pseudotime": np.inf}, False),

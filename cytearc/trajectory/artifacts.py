@@ -1969,10 +1969,13 @@ def marker_load_bytes(group: Any, *, n_selected: int) -> int:
     return steps.most
 
 
-def aggregation_check_bytes(group: Any, *, n_selected: int) -> int:
+def aggregation_check_bytes(
+    group: Any, names: Sequence[str], *, n_selected: int
+) -> int:
     """Return the most bytes that :func:`aggregation_payload_is_valid` holds.
 
-    Beside fingerprinting the payload and stamping the frozen feature names
+    ``names`` are the payload's arrays, as :func:`aggregation_payload` lists
+    them. Beside fingerprinting them and stamping the frozen feature names
     and IDs, the check reads the ``n_selected`` selected features a block
     of stored chunk rows at a time: their positions, which it copies as
     int64, whether each is valid, their clusters as int64 and their
@@ -1982,8 +1985,8 @@ def aggregation_check_bytes(group: Any, *, n_selected: int) -> int:
     beside the clusters that the chunk's selected features give it, as int64,
     and their validity and positions.
     """
-    arrays = _payload_arrays(group, FOUND_AGGREGATION_PAYLOAD)
-    if not arrays.keys() >= set(AGGREGATION_PAYLOAD):
+    arrays = _payload_arrays(group, names)
+    if len(arrays) < len(names):
         return _check_bytes(arrays)
     statistics = [arrays[name] for name in CHANGE_STATISTICS if name in arrays]
     blockwise = [
@@ -2000,7 +2003,7 @@ def aggregation_check_bytes(group: Any, *, n_selected: int) -> int:
     return _check_bytes(arrays, selected, clusters)
 
 
-def aggregation_load_bytes(group: Any, *, n_selected: int) -> int:
+def aggregation_load_bytes(group: Any, names: Sequence[str], *, n_selected: int) -> int:
     """Return the most bytes that loading a saved pseudotime aggregation holds, beside its pseudotime.
 
     The payload is checked as :func:`aggregation_check_bytes` states, then
@@ -2010,10 +2013,10 @@ def aggregation_load_bytes(group: Any, *, n_selected: int) -> int:
     profiles stay on disk until they are read. Where the features were tested
     for a change, :func:`aggregation_table_bytes` more are held.
     """
-    arrays = _payload_arrays(group, AGGREGATION_PAYLOAD)
+    arrays = _payload_arrays(group, names)
     n_selected = int(n_selected)
-    check = aggregation_check_bytes(group, n_selected=n_selected)
-    if len(arrays) < len(AGGREGATION_PAYLOAD):
+    check = aggregation_check_bytes(group, names, n_selected=n_selected)
+    if len(arrays) < len(names):
         return check
     steps = _Steps()
     steps.step(check)
@@ -2027,20 +2030,25 @@ def aggregation_load_bytes(group: Any, *, n_selected: int) -> int:
         if name != "feature_indices":
             # The rows are copied, and the copy kept in their place.
             steps.step(n_selected * max(8, _row_bytes(arrays[name])))
-    steps.step(aggregation_table_bytes(group, n_selected=n_selected))
+    steps.step(aggregation_table_bytes(group, names, n_selected=n_selected))
     return steps.most
 
 
-def aggregation_table_bytes(group: Any, *, n_selected: int) -> int:
+def aggregation_table_bytes(
+    group: Any, names: Sequence[str], *, n_selected: int
+) -> int:
     """Return the most bytes that the table of a saved aggregation's ``n_selected`` selected features holds.
 
     The clusters, statistics, names and IDs of the features are read, and the
     table copies them, with the names and IDs as Python strings, beside each
-    feature's position, status and module. 0 without the statistics of the
-    features' test, which only modules whose number was found have.
+    feature's position, status and module. 0 where ``names`` has no statistics
+    of the features' test, which only modules whose number was found have, and
+    where an array is missing, which the payload's check refuses.
     """
-    arrays = _payload_arrays(group, FOUND_AGGREGATION_PAYLOAD)
-    if len(arrays) < len(FOUND_AGGREGATION_PAYLOAD):
+    if not set(CHANGE_STATISTICS) <= set(names):
+        return 0
+    arrays = _payload_arrays(group, names)
+    if len(arrays) < len(names):
         return 0
     steps = _Steps()
     text = 0
