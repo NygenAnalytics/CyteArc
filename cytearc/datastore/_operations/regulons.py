@@ -681,8 +681,8 @@ class _RegulonOperationsMixin(_RegulonOperationsBase):
         cell with many counts never makes a gene vary.
 
         Groups that are made from the same counts, such as metacells, follow a
-        little of the genes' noise. In cells without any structure, about 1 in
-        100 genes passes among thousands, too few to form a program, and most
+        little of the genes' noise. In cells without any structure, 1 to 5 in
+        100 genes pass among thousands, too few to form a program, and most
         genes of a panel of a few hundred do.
 
         With many cells, most expressed genes vary a little. The test says that

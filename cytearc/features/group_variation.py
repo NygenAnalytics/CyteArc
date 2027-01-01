@@ -25,8 +25,7 @@ from ..utils.numba import njit
 
 __all__ = ["group_variation"]
 
-# A feature whose squared counts all but follow from the cells' depths, by this
-# share, varies only by rounding.
+# Less variation than this, relative to what there could be, is only rounding.
 _ROUNDING = 1e-9
 
 
@@ -36,116 +35,167 @@ def _add_counts(
     selected: np.ndarray,
     group_codes: np.ndarray,
     totals: np.ndarray,
-    group_sums: np.ndarray,
-    cell_sums: np.ndarray,
+    sums: np.ndarray,
+    detected: np.ndarray,
 ) -> None:
     """Add a band of features-by-cells counts to the sums that the test needs.
 
-    For each feature and group, ``group_sums`` holds the sums of its cells'
-    counts, of their squares, and of the counts times the cells' totals. For
-    each feature, ``cell_sums`` holds the number of cells with counts and the
-    sums of ``x**3``, ``x**2 * total`` and ``x * total**2``.
+    For each feature and group, ``sums`` holds the sums of its cells' counts,
+    of their squares, and of the counts times the cells' totals. ``detected``
+    holds each feature's number of cells with counts.
     """
     for feature in prange(raw.shape[0]):  # type: ignore[no-untyped-call, attr-defined]
         for cell in range(len(selected)):
             count = np.float64(raw[feature, selected[cell]])
             if count == 0:
                 continue
-            total = totals[cell]
-            sums = group_sums[feature, group_codes[cell]]
-            sums[0] += count
-            sums[1] += count * count
-            sums[2] += count * total
-            cell_sums[feature, 0] += 1
-            cell_sums[feature, 1] += count * count * count
-            cell_sums[feature, 2] += count * count * total
-            cell_sums[feature, 3] += count * total * total
+            of_group = sums[feature, group_codes[cell]]
+            of_group[0] += count
+            of_group[1] += count * count
+            of_group[2] += count * totals[cell]
+            detected[feature] += 1
+
+
+@njit(cache=True, nogil=True)
+def _burstiness(
+    sums: np.ndarray, depths: np.ndarray, rate: float, counted: float
+) -> float:
+    """Return ``b`` of a feature whose counts have the variance ``counted * d + b * d**2``.
+
+    Here ``d`` is a cell's total, and the squared differences of each group's
+    cells from the counts expected at the ``rate`` tell ``b``. How surely they do
+    follows from ``b`` itself, so a first estimate gives the groups' weights in
+    the next ones. Without weights, a few deep cells would decide it.
+    """
+    bursts = 0.0
+    for weighted in (False, True, True):
+        above = 0.0
+        scale = 0.0
+        for group in range(len(depths)):
+            first, second, third, fourth = depths[group, :4]
+            if first == 0:
+                continue
+            noise = sums[group, 1] - 2 * rate * sums[group, 2] + rate * rate * second
+            weight = 1.0
+            if weighted:
+                weight = second / (
+                    counted * counted * second
+                    + 2 * counted * bursts * third
+                    + bursts * bursts * fourth
+                )
+            above += weight * (noise - rate * first)
+            scale += weight * second
+        bursts = max(0.0, above / scale)
+    return bursts
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def _variation_moments(
-    group_sums: np.ndarray, cell_sums: np.ndarray, depths: np.ndarray
-) -> np.ndarray:
+def _variation_moments(sums: np.ndarray, depths: np.ndarray) -> np.ndarray:
     """Return each feature's statistic, and its variance and third moment without a pattern.
 
-    ``depths`` holds for each group the sums of the first four powers of its
-    cells' totals.
+    ``depths`` holds for each group the sums of the first six powers of its
+    cells' totals. The third moment comes twice: for noise that is normal, and
+    with what the skewness of the counts adds.
     """
-    moments = np.zeros((group_sums.shape[0], 3), dtype=np.float64)
-    all_depths = depths.sum(axis=0)
-    depth = all_depths[0]
-    for feature in prange(group_sums.shape[0]):  # type: ignore[no-untyped-call, attr-defined]
+    moments = np.zeros((sums.shape[0], 4), dtype=np.float64)
+    depth = depths[:, 0].sum()
+    squared_depth = depths[:, 1].sum()
+    for feature in prange(sums.shape[0]):  # type: ignore[no-untyped-call, attr-defined]
         count = 0.0
         squares = 0.0
         products = 0.0
-        for group in range(depths.shape[0]):
-            count += group_sums[feature, group, 0]
-            squares += group_sums[feature, group, 1]
-            products += group_sums[feature, group, 2]
+        for group in range(len(depths)):
+            count += sums[feature, group, 0]
+            squares += sums[feature, group, 1]
+            products += sums[feature, group, 2]
         if count == 0:
             continue
-        # The feature's share of all counts, and the squared and cubed
-        # differences between the cells' counts and that share of their totals.
+        # The feature's share of all counts, and the squared differences between
+        # the cells' counts and that share of their totals.
         rate = count / depth
-        noise = squares - 2 * rate * products + rate * rate * all_depths[1]
+        noise = squares - 2 * rate * products + rate * rate * squared_depth
         if noise <= _ROUNDING * squares:
             continue
-        cubes = (
-            cell_sums[feature, 1]
-            - 3 * rate * cell_sums[feature, 2]
-            + 3 * rate * rate * cell_sums[feature, 3]
-            - rate * rate * rate * all_depths[2]
-        )
-        # A cell with the total d has the variance counted * d + bursts * d**2.
-        bursts = max(0.0, (noise - count) / all_depths[1])
+        # A cell with the total d has the variance counted * d + bursts * d**2
+        # and the third moment counted * d + 3 * bursts * d**2 + tail * d**3.
         counted = min(rate, noise / depth)
-        statistic = 0.0
-        groups = 0.0
-        shared = 0.0
-        inverse = 0.0
-        for group in range(depths.shape[0]):
-            first, second, third, fourth = depths[group]
+        bursts = _burstiness(sums[feature], depths, rate, counted)
+        tail = 2 * bursts * bursts / counted
+        # The rate again, with each group weighed by its noise.
+        information = 0.0
+        told = 0.0
+        for group in range(len(depths)):
+            first, second = depths[group, :2]
             if first == 0:
                 continue
             variance = counted * first + bursts * second
-            excess = group_sums[feature, group, 0] - rate * first
+            information += first * first / variance
+            told += first * sums[feature, group, 0] / variance
+        rate = told / information
+        statistic = 0.0
+        spread = 0.0
+        normal = 0.0
+        skewed = 0.0
+        for group in range(len(depths)):
+            first, second, third, fourth, fifth, sixth = depths[group]
+            if first == 0:
+                continue
+            variance = counted * first + bursts * second
+            excess = sums[feature, group, 0] - rate * first
             own = (
-                group_sums[feature, group, 1]
-                - 2 * rate * group_sums[feature, group, 2]
+                sums[feature, group, 1]
+                - 2 * rate * sums[feature, group, 2]
                 + rate * rate * second
             )
             # The rate is estimated from the same cells, which takes this from
             # the mean product of two cells.
             expected = (
-                2 * (counted * second + bursts * third) / depth
-                - 2 * first * variance / depth
-                + (first * first - second) * noise / (depth * depth)
-            )
+                2 * first * (counted * second + bursts * third) / variance
+                - first * first
+                - second
+            ) / information
             statistic += (excess * excess - own - expected) / variance
-            groups += 1
-            shared += first * first / (depth * depth) / variance
-            inverse += 1 / variance
-        # How far the cells' own squares, which the statistic leaves out, lower
-        # its variance.
-        left_out = 0.0
-        for group in range(depths.shape[0]):
-            first, second, third, fourth = depths[group]
-            if first == 0:
-                continue
-            variance = counted * first + bursts * second
-            squared = (
-                counted * counted * second
-                + 2 * counted * bursts * third
-                + bursts * bursts * fourth
+            # The share of the group's noise that the estimated rate leaves, and
+            # the sums of the second and third powers of each cell's share of it,
+            # for the squares that the statistic leaves out.
+            free = 1 - first * first / (variance * information)
+            pairs = (
+                counted**2 * second + 2 * counted * bursts * third + bursts**2 * fourth
+            ) / variance**2
+            triples = (
+                counted**3 * third
+                + 3 * counted**2 * bursts * fourth
+                + 3 * counted * bursts**2 * fifth
+                + bursts**3 * sixth
+            ) / variance**3
+            spread += 2 * free * (1 - free * pairs)
+            normal += 8 * free * (1 - 3 * free * pairs + 2 * free**2 * triples)
+            # The group's third moment, and the squares of its cells' own.
+            cubed = counted * first + 3 * bursts * second + tail * third
+            own_cubed = (
+                counted**2 * second
+                + 6 * counted * bursts * third
+                + (9 * bursts**2 + 2 * counted * tail) * fourth
+                + 6 * bursts * tail * fifth
+                + tail**2 * sixth
             )
-            share = 1 - 2 * first / depth + shared * variance
-            left_out += squared * share * share / (variance * variance)
-        spread = 2 * (groups - 2 + (shared * noise) ** 2 - left_out)
-        skew = cubes / noise
+            skewed += 4 * max(0.0, cubed**2 - own_cubed) / variance**3
         moments[feature, 0] = statistic
         moments[feature, 1] = spread
-        moments[feature, 2] = 4 * spread + 4 * skew * skew * inverse
+        moments[feature, 2] = normal
+        moments[feature, 3] = normal + skewed
     return moments
+
+
+def _upper_tail(
+    statistic: np.ndarray, variance: np.ndarray, third_moment: np.ndarray
+) -> np.ndarray:
+    """Return the tail of the chi-squared distribution that is shifted and scaled to mean 0 and these moments."""
+    skewness = np.maximum(third_moment / variance**1.5, 1e-3)
+    freedom = 8 / skewness**2
+    return np.asarray(
+        chi2.sf(freedom + statistic * np.sqrt(2 * freedom / variance), freedom)
+    )
 
 
 def group_variation(
@@ -166,7 +216,7 @@ def group_variation(
     the variance that the noise of the group's cells gives it. Two things suit
     it to single cells. The noise of a cell with the total ``d`` is
     ``a * d + b * d**2``, from counting and from bursts of expression, where
-    ``b`` follows from the feature's variance over all cells, so neither shallow
+    ``b`` follows from the feature's variance at each depth, so neither shallow
     groups nor bursty features pass for a pattern. And the squares of the cells
     themselves are left out, so that the sum holds products of two cells of a
     group only. Their mean is zero without a pattern, whatever the noise, and a
@@ -174,7 +224,9 @@ def group_variation(
 
     The p-value is the upper tail of the chi-squared distribution, shifted and
     scaled, that has the mean, variance and skewness of the statistic without a
-    pattern.
+    pattern. Rare large counts make that tail longer, which describes the
+    statistic far from its mean but not near it, so their skewness only raises
+    p-values.
 
     Args:
         counts_t: Features-by-cells counts.
@@ -201,7 +253,7 @@ def group_variation(
     depths = np.stack(
         [
             np.bincount(group_codes, cell_totals**power, minlength=n_groups)
-            for power in range(1, 5)
+            for power in range(1, 7)
         ],
         axis=1,
     )
@@ -210,25 +262,21 @@ def group_variation(
     def accumulate(band: FeatureCellBand) -> None:
         nonlocal added
         rows = slice(band.featEnd - band.featStart)
+        features = slice(band.featStart, band.featEnd)
         if added == 0:
-            group_sums[rows] = 0
-            cell_sums[rows] = 0
+            sums[rows] = 0
         _add_counts(
             band.values,
             band.selectedLocal,
             group_codes[band.selectedDestinations],
             cell_totals[band.selectedDestinations],
-            group_sums[rows],
-            cell_sums[rows],
+            sums[rows],
+            detected[features],
         )
         added += len(band.selectedLocal)
         if added == len(cell_idx):
             # The last cells of these features.
-            features = slice(band.featStart, band.featEnd)
-            detected[features] = cell_sums[rows, 0]
-            moments[features] = _variation_moments(
-                group_sums[rows], cell_sums[rows], depths
-            )
+            moments[features] = _variation_moments(sums[rows], depths)
             added = 0
 
     # The stream reads all cells of one range of features after another, so the
@@ -241,8 +289,8 @@ def group_variation(
         resources=resources,
         io=replace(io or DEFAULT_STORAGE_IO_POLICY, computeWorkers=1),
         progress="Testing which features vary",
-        scratchBytes=8 * widest * (3 * n_groups + 4 + 3)
-        + 8 * n_features * 4
+        scratchBytes=8 * widest * (3 * n_groups + 4)
+        + 8 * n_features * 5
         + depths.nbytes
         + cell_idx.nbytes
         + group_codes.nbytes
@@ -250,18 +298,17 @@ def group_variation(
         + band_cells * (group_codes.itemsize + cell_totals.itemsize),
         orderedCompute=True,
     )
-    group_sums = np.empty((widest, n_groups, 3), dtype=np.float64)
-    cell_sums = np.empty((widest, 4), dtype=np.float64)
+    sums = np.empty((widest, n_groups, 3), dtype=np.float64)
     detected = np.zeros(n_features, dtype=np.int64)
-    moments = np.zeros((n_features, 3), dtype=np.float64)
+    moments = np.zeros((n_features, 4), dtype=np.float64)
     for _ in bands:
         pass
-    statistic, variance, third_moment = moments.T
     p_values = np.ones(n_features, dtype=np.float64)
-    varies = variance > 0
-    spread = variance[varies]
-    freedom = 8 * spread**3 / third_moment[varies] ** 2
-    p_values[varies] = chi2.sf(
-        freedom + statistic[varies] * np.sqrt(2 * freedom / spread), freedom
+    # A single group with counts leaves no variance but rounding.
+    varies = moments[:, 1] > _ROUNDING
+    statistic, variance, normal, skewed = moments[varies].T
+    p_values[varies] = np.maximum(
+        _upper_tail(statistic, variance, normal),
+        _upper_tail(statistic, variance, skewed),
     )
     return detected, p_values
