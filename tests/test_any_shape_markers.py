@@ -13,8 +13,9 @@ import pytest
 
 from cytearc.storage.artifacts import artifact_group
 from cytearc.storage.budget import ResourceBudget
-from cytearc.trajectory.feature_changes import ProfileChanges
+from cytearc.trajectory.feature_changes import ProfileChanges, profile_noise_bytes
 from cytearc.trajectory.lineage_changes import (
+    lineage_noise_bytes,
     lineage_profile_changes,
     lineage_weights,
     stream_lineage_noise,
@@ -423,6 +424,58 @@ def test_a_search_runs_within_the_budget_that_its_refusals_name(
         budget = int(refusals[-1].needed_bytes * share)
         held = traced_charge(lambda _ledger, budget=budget: run(budget)).held
         assert held_within_charge(held, budget), (share, held, budget)
+
+
+def test_the_searches_reserve_every_array_that_stays_beside_the_genes_read(
+    simulated_lineages, monkeypatch
+):
+    cells = simulated_lineages
+    trajectory = cells.store.trajectory
+    assay_type = type(cells.store.RNA)
+    read = assay_type.iter_normed_feature_wise
+    reserved: list[int] = []
+
+    def recorded(self, *args, **options):
+        reserved.append(options["resident_bytes"])
+        return read(self, *args, **options)
+
+    monkeypatch.setattr(assay_type, "iter_normed_feature_wise", recorded)
+    settings = {
+        "features": cells.genes,
+        "method": "any_shape",
+        "invalidate_cache": True,
+    }
+    trajectory.markers(cells.pseudotime, **settings)
+    trajectory.lineage_markers(cells.fate, lineages=[LINEAGES[0]], **settings)
+    one_order, one_lineage = reserved
+
+    n_cells, n_genes = cells.counts.shape
+    n_ends = len(LINEAGES)
+    scored = trajectory.load_pseudotime(cells.pseudotime)
+    fate = trajectory.load_fate(cells.fate)
+    names = np.asarray(cells.store.RNA.feats.fetch_all("names")).astype(str)
+    # Along one order: the gene's positions, the loaded pseudotime, the cells
+    # and their pseudotime and order, each profile with its gene, and what
+    # the test holds.
+    assert one_order >= (
+        8 * n_genes
+        + (scored.values.nbytes + scored.valid.nbytes + scored.component.nbytes)
+        + 3 * 8 * n_cells
+        + n_genes * (8 * 50 + 8 + 1)
+        + profile_noise_bytes(
+            n_genes, n_cells, min(200, n_cells // 10), 50, cells.store.nthreads
+        )
+    )
+    # Along one lineage: the loaded fate map, the cells and their pseudotime,
+    # their probability of the lineage and of every one, the genes' names,
+    # and what the test holds.
+    assert one_lineage >= (
+        fate.values.nbytes
+        + fate.valid.nbytes
+        + 8 * n_cells * (2 + 1 + n_ends)
+        + names.nbytes
+        + lineage_noise_bytes(n_genes, n_cells, n_ends, 1, 50)
+    )
 
 
 @pytest.mark.parametrize("method", ["any", "Correlation", None])
