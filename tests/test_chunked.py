@@ -350,6 +350,111 @@ class TestNumpySemantics:
         assert np.shares_memory(np.asarray(reduction), reduction.compute())
 
 
+class TestRowAndColumnValues:
+    """A function of each block's row and column values keeps them aligned.
+
+    Every expected value is computed one at a time from the value's own row and
+    column, so it holds whichever rows and columns a selection keeps.
+    """
+
+    @staticmethod
+    def _function(values, rows, columns):
+        # Swapped or misaligned arrays change the result.
+        return (values - rows * columns) / (rows + 2 * columns)
+
+    def _pair(self, array, dense):
+        rows = np.linspace(1.0, 2.0, dense.shape[0])
+        columns = np.geomspace(3.0, 50.0, dense.shape[1])
+        expected = np.empty(dense.shape)
+        for row, column in np.ndindex(dense.shape):
+            expected[row, column] = self._function(
+                float(dense[row, column]), float(rows[row]), float(columns[column])
+            )
+        deferred = array._with_row_and_column_values(self._function, rows, columns)
+        return deferred, expected
+
+    @pytest.mark.parametrize(
+        "columns",
+        [
+            slice(None),
+            slice(None, None, -1),
+            slice(20, 45),
+            np.array([41, 3, 69, 3]),
+            np.arange(70) % 3 == 0,
+            np.array([12]),
+            np.array([], dtype=np.int64),
+        ],
+        ids=["every", "reversed", "run", "unordered", "mask", "one", "none"],
+    )
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            slice(None),
+            slice(100, 190),
+            np.array([5, 64, 65, 229]),
+            np.arange(230) % 7 == 0,
+            np.array([130]),
+            np.array([], dtype=np.int64),
+        ],
+        ids=["every", "run", "listed", "mask", "one", "none"],
+    )
+    def test_selections_keep_the_values_of_their_rows_and_columns(
+        self, backed_pair, rows, columns
+    ):
+        counts, dense = backed_pair
+        for array in (counts, ChunkedArray.from_numpy(dense, block_size=50)):
+            deferred, expected = self._pair(array, dense)
+            selected = expected[rows][:, columns]
+            for picked in (deferred[rows, columns], deferred[:, columns][rows]):
+                assert picked.dtype == np.float64
+                np.testing.assert_array_equal(picked.compute(), selected)
+                np.testing.assert_allclose(
+                    picked.sum(axis=1).compute(), selected.sum(axis=1), rtol=1e-12
+                )
+
+    def test_later_selections_and_operations_follow_earlier_ones(self, backed_pair):
+        counts, dense = backed_pair
+        deferred, expected = self._pair(counts, dense)
+        offsets = np.arange(70.0)
+        first, second = np.array([60, 2, 31, 8]), np.array([3, 1])
+
+        shifted = (deferred - offsets)[:, first][10:200][:, second]
+
+        np.testing.assert_array_equal(
+            shifted.compute(), (expected - offsets)[10:200][:, first[second]]
+        )
+        blocks = list(deferred[:, first].stream_blocks(nthreads=1))
+        assert len(blocks) > 1
+        np.testing.assert_array_equal(np.vstack(blocks), expected[:, first])
+
+    @pytest.mark.parametrize("shape", [(1, 1), (1, 4), (4, 1), (4, 4)])
+    def test_matrices_of_one_row_or_column_do_not_confuse_the_axes(self, shape):
+        dense = np.arange(1.0, 1 + np.prod(shape)).reshape(shape)
+        deferred, expected = self._pair(
+            ChunkedArray.from_numpy(dense, block_size=1), dense
+        )
+        np.testing.assert_array_equal(deferred.compute(), expected)
+        for kept in ([], [0], [shape[0] - 1]):
+            np.testing.assert_array_equal(deferred[kept].compute(), expected[kept])
+        for kept in ([], [0], [shape[1] - 1]):
+            np.testing.assert_array_equal(
+                deferred[:, kept].compute(), expected[:, kept]
+            )
+
+    def test_memory_plans_count_both_arrays(self, backed_pair):
+        counts, _ = backed_pair
+        rows, columns = np.ones(230), np.ones(70)
+        deferred = counts._with_row_and_column_values(self._function, rows, columns)
+        held = deferred._resident_bytes() - counts._resident_bytes()
+        assert held == rows.nbytes + columns.nbytes
+
+    def test_arrays_of_other_lengths_are_refused(self, backed_pair):
+        counts, _ = backed_pair
+        for rows, columns in ((np.ones(70), np.ones(230)), (np.ones(230), np.ones(1))):
+            with pytest.raises(ValueError, match="cannot reshape array"):
+                counts._with_row_and_column_values(self._function, rows, columns)
+
+
 class TestStreamedMoments:
     """Means and variances neither overflow nor cancel, whatever the blocks."""
 

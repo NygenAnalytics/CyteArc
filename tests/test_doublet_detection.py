@@ -2258,9 +2258,10 @@ def test_lsi_projection_holds_its_loadings_and_charges_each_doublet():
     [
         # Library-size values with their scaled and centered copies.
         (norm_lib_size, {}, 3),
-        # Pearson residuals hold their expected counts, residuals and three
-        # temporaries of their square roots beside those copies.
-        (norm_pearson_residuals, {"pearson_feature_fractions": np.full(5, 0.2)}, 7),
+        # Residuals with the same copies, beside each feature's fitted share.
+        (norm_pearson_residuals, {"pearson_feature_fractions": np.full(5, 0.2)}, 3),
+        # CLR charges three arrays of its own beside those copies.
+        (norm_clr, {"clr_feature_scales": np.full(5, 2.0)}, 5),
     ],
 )
 def test_pca_projection_charges_its_model_and_each_doublet_by_hand(

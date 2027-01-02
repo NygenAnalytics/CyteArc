@@ -14,6 +14,7 @@ import pytest
 
 import cytearc.storage.operation_revisions as operation_revisions
 from cytearc import DataStore
+from cytearc.assay import norm_lib_size, norm_pearson_residuals
 from cytearc.assay.feature_summary import (
     ensure_feature_summary,
     feature_summary_selected_count,
@@ -28,7 +29,10 @@ from cytearc.quality_control.cell_cycle_genes import (
     s_phase_genes,
 )
 from cytearc.storage import feature_major_rows
-from cytearc.storage.operation_revisions import _repeats_cell_cycle_gene
+from cytearc.storage.operation_revisions import (
+    _repeats_cell_cycle_gene,
+    _scores_one_gene_per_phase,
+)
 from cytearc.storage.schema import create_cell_data, create_zarr_count_assay
 from cytearc.storage.stores import load_zarr
 from cytearc.utils.logging import logger
@@ -326,6 +330,58 @@ def test_scores_of_revision_1_are_recomputed_only_when_they_repeat_a_gene(
         f"Recomputing run_cell_cycle_scoring: artifact "
         f"{legacy_repeated.artifact_id[:12]} is revision 1, current 2: A gene index"
     )
+
+
+def test_one_gene_predicate_is_total_over_recorded_parameters():
+    scored = {"s_gene_indices": [4], "g2m_gene_indices": [9], "log_transform": False}
+    for parameters in (scored, {**scored, "s_gene_indices": [4, 4]}):
+        assert _scores_one_gene_per_phase("cell_cycle", parameters, {})
+    for changed in (
+        {"log_transform": True},
+        {"log_transform": None},
+        {"s_gene_indices": [4, 5]},
+        {"g2m_gene_indices": [9, 3]},
+        {"g2m_gene_indices": []},
+        {"g2m_gene_indices": None},
+        {"s_gene_indices": "4"},
+        {"s_gene_indices": [4.0]},
+        {"s_gene_indices": [True]},
+        {"s_gene_indices": [[4]]},
+    ):
+        assert not _scores_one_gene_per_phase("cell_cycle", {**scored, **changed}, {})
+    for missing in scored:
+        parameters = {name: scored[name] for name in scored if name != missing}
+        assert not _scores_one_gene_per_phase("cell_cycle", parameters, {})
+
+
+def test_unlogged_scores_of_one_gene_per_phase_are_recomputed(
+    current_template, tmp_path, monkeypatch
+):
+    store = _copy(current_template, tmp_path)
+    cells = store.snapshot_cell_selection("I")
+    one_gene = {"s_genes": ["MCM5"], "g2m_genes": ["HMGB2"]}
+    with monkeypatch.context() as earlier:
+        earlier.setattr(
+            operation_revisions, "OPERATION_REVISIONS", MappingProxyType({})
+        )
+        logged = store.scores.cell_cycle(cells, **one_gene)
+        store.RNA.normMethod = norm_pearson_residuals
+        unlogged = store.scores.cell_cycle(cells, **one_gene)
+        several_genes = store.scores.cell_cycle(cells)
+    assert store.artifacts.inspect(unlogged).revision == 1
+
+    current = store.scores.cell_cycle(cells, **one_gene)
+
+    assert current != unlogged
+    assert store.artifacts.inspect(current).revision == 3
+    superseded = store.artifacts.inspect(unlogged)
+    assert not superseded.is_current
+    assert [entry.revision for entry in superseded.superseded_by] == [3]
+    # Residuals of several genes, which a merge of sources with different genes
+    # refused, and logged scores, which are never residuals, are reused.
+    assert store.scores.cell_cycle(cells) == several_genes
+    store.RNA.normMethod = norm_lib_size
+    assert store.scores.cell_cycle(cells, **one_gene) == logged
 
 
 # One pass over the counts

@@ -679,24 +679,54 @@ norm_tf_idf.artifact_identity = (  # type: ignore[attr-defined]
 )
 
 
+@njit(cache=True, nogil=True, error_model="numpy")
+def _write_pearson_residuals(
+    counts: np.ndarray,
+    totals: np.ndarray,
+    fractions: np.ndarray,
+    theta: float,
+    clip: float,
+    out: np.ndarray,
+) -> None:
+    """Write the clipped Pearson residuals of counts of any dtype into ``out``.
+
+    Each residual is computed alone in float64, so a block holds no array of
+    its expected counts beside ``out``. An expected count of 0, of a cell or a
+    feature without counts, gives 0.
+    """
+    for row in range(counts.shape[0]):
+        for column in range(counts.shape[1]):
+            expected = totals[row] * fractions[column]
+            residual = 0.0
+            if expected > 0.0:
+                residual = (np.float64(counts[row, column]) - expected) / np.sqrt(
+                    expected + expected * expected / theta
+                )
+                residual = min(max(residual, -clip), clip)
+            out[row, column] = residual
+
+
 def _pearson_residual_block(
     counts: np.ndarray,
     totals: np.ndarray,
-    *,
     fractions: np.ndarray,
+    *,
     theta: float,
     clip: float,
 ) -> NDArray[np.float64]:
     """Return the clipped Pearson residuals of one block of cells in float64."""
-    expected = np.asarray(totals, dtype=np.float64).reshape(-1, 1) * fractions
-    residuals: NDArray[np.float64] = np.subtract(counts, expected, dtype=np.float64)
-    positive = expected > 0
-    residuals[positive] /= np.sqrt(
-        expected[positive] + expected[positive] * expected[positive] / theta
+    n_cells, n_features = counts.shape
+    residuals: NDArray[np.float64] = np.empty(counts.shape, dtype=np.float64)
+    _write_pearson_residuals(
+        counts,
+        # The kernel checks no bounds. Reshaping refuses totals or fractions of
+        # other cells or features than the block's.
+        np.asarray(totals, dtype=np.float64).reshape(n_cells),
+        fractions.reshape(n_features),
+        theta,
+        clip,
+        residuals,
     )
-    # An expected count of 0, of a cell or a feature without counts, gives 0.
-    residuals[~positive] = 0.0
-    np.clip(residuals, -clip, clip, out=residuals)
     return residuals
 
 
@@ -713,9 +743,7 @@ class PearsonResidualFit:
     fractions: NDArray[np.float64]
     theta: float
     clip: float
-    # The expected counts and residuals, beside the temporaries of their
-    # square roots over the positive expectations.
-    held_values: ClassVar[int] = 5
+    held_values: ClassVar[int] = 1
     # The array in which a mapping reference saves the fractions.
     array_name: ClassVar[str] = "pearson_feature_fractions"
 
@@ -723,15 +751,10 @@ class PearsonResidualFit:
         return PearsonResidualFit(self.fractions[indices], self.theta, self.clip)
 
     def apply(self, counts: Any, totals: ArrayLike) -> Any:
-        residuals = partial(
-            _pearson_residual_block,
-            fractions=self.fractions.reshape(1, -1),
-            theta=self.theta,
-            clip=self.clip,
-        )
+        residuals = partial(_pearson_residual_block, theta=self.theta, clip=self.clip)
         if isinstance(counts, ChunkedArray):
-            return counts._binary(residuals, np.reshape(totals, (-1, 1)), "left")
-        return residuals(np.asarray(counts), np.asarray(totals))
+            return counts._with_row_and_column_values(residuals, totals, self.fractions)
+        return residuals(np.asarray(counts), np.asarray(totals), self.fractions)
 
     def denominators(self, totals: NDArray[np.float64], source: str) -> Any:
         # The check refuses negative and non-finite totals; zeros stay.

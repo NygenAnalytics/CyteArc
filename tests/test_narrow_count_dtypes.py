@@ -22,6 +22,7 @@ from cytearc.assay.normalization import (
     norm_clr,
     norm_lib_size,
     norm_lib_size_log,
+    norm_pearson_residuals,
     tfidf_values,
 )
 from cytearc.datastore.datastore import DataStore
@@ -64,6 +65,15 @@ def _clr_reference(values: np.ndarray) -> np.ndarray:
     counts = np.asarray(values, dtype=np.float64)
     scale = np.exp(np.log1p(counts).sum(axis=0) / len(counts))
     return np.log1p(counts / scale[None, :])
+
+
+def _pearson_residual_reference(values: np.ndarray) -> np.ndarray:
+    """Residuals for a theta of 100, clipped at the square root of the cells."""
+    counts = np.asarray(values, dtype=np.float64)
+    expected = np.outer(counts.sum(axis=1), counts.sum(axis=0)) / counts.sum()
+    residuals = (counts - expected) / np.sqrt(expected + expected**2 / 100)
+    limit = np.sqrt(len(counts))
+    return np.clip(residuals, -limit, limit)
 
 
 def _tfidf_reference(
@@ -506,6 +516,14 @@ def test_normalizers_compute_float64_values_for_every_dtype(dtype, block_size):
     exact = norm_clr(assay, ChunkedArray.from_numpy(widened, block_size=block_size))
     np.testing.assert_array_equal(clr, exact.compute())
     np.testing.assert_allclose(clr, _clr_reference(widened), rtol=1e-14)
+    residuals = norm_pearson_residuals(assay, counts).compute()
+    exact = norm_pearson_residuals(
+        assay, ChunkedArray.from_numpy(widened, block_size=block_size)
+    )
+    np.testing.assert_array_equal(residuals, exact.compute())
+    np.testing.assert_allclose(
+        residuals, _pearson_residual_reference(widened), rtol=1e-10, atol=1e-12
+    )
     idf = inverse_document_frequency(len(values), np.count_nonzero(values, axis=0))
     np.testing.assert_array_equal(
         tfidf_values(counts, totals, idf).compute(), tfidf_values(widened, totals, idf)
@@ -528,7 +546,12 @@ def test_float32_counts_normalize_as_their_float64_values():
     widened = fractional.astype(np.float64)
     assay = SimpleNamespace(sf=SIZE_FACTOR, scalar=widened.sum(axis=1))
 
-    for method in (norm_lib_size, norm_lib_size_log, norm_clr):
+    for method in (
+        norm_lib_size,
+        norm_lib_size_log,
+        norm_clr,
+        norm_pearson_residuals,
+    ):
         np.testing.assert_array_equal(
             method(assay, ChunkedArray.from_numpy(fractional)).compute(),
             method(assay, ChunkedArray.from_numpy(widened)).compute(),

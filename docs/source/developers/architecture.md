@@ -1389,15 +1389,7 @@ CyteArc validates persisted data and public arguments against the following cont
   boolean column takes numbers, a text column text, and other columns no bounds. A mismatch raises
   `TypeError` naming the column instead of a NumPy comparison error. Bounds stay exclusive unless
   `keep_bounds=True`, unlike scanpy's `filter_cells`.
-- Cell-cycle scoring and `Assay.score_features` count a repeated target feature once, at its first
-  position. The recorded `s_gene_indices` and `g2m_gene_indices` keep the repeats, and revision 2
-  of `run_cell_cycle_scoring` applies only to scores that record a repeated index, so other scores
-  keep their identities and results. A default gene that its symbol misses matches its previous
-  HGNC symbol, from `cytearc.quality_control.cell_cycle_previous_symbols`, and the artifact
-  records such matches as the `gene_aliases` parameter, which is omitted when empty. Matched
-  aliases change the recorded indices, so they change identities without a revision. S and G2M
-  scores read their genes and controls in one pass, from `countsT` when its bands touch fewer chunk
-  bytes, with bit-identical results.
+- Cell-cycle scoring and `Assay.score_features` count a repeated target feature once, at its first position. The recorded `s_gene_indices` and `g2m_gene_indices` keep the repeats, and revision 2 of `run_cell_cycle_scoring` applies only to scores that record a repeated index. Revision 3 applies only to unlogged scores of one S gene and one G2M gene, whose Pearson residuals were wrong in a merge of sources that measured different genes. Other scores keep their identities and results. A default gene that its symbol misses matches its previous HGNC symbol, from `cytearc.quality_control.cell_cycle_previous_symbols`, and the artifact records such matches as the `gene_aliases` parameter, which is omitted when empty. Matched aliases change the recorded indices, so they change identities without a revision. S and G2M scores read their genes and controls in one pass, from `countsT` when its bands touch fewer chunk bytes, with bit-identical results.
 - `qc.feature_percentage` reads only the selected features and divides by the prepared
   `<assay>_nCounts` instead of summing every count of each cell (see
   {ref}`stable_identity_result_changes`).
